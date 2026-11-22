@@ -13,4 +13,6 @@ mod terminal;
 
 pub use palette::Palette;
 pub use snapshot::{Cursor, CursorShape, Run, Snapshot};
-pub use terminal::{default_shell, SpawnOptions, TermError, TermEvent, Terminal};
+pub use terminal::{
+    default_shell, RemoteFeed, RemoteInput, SpawnOptions, TermError, TermEvent, Terminal,
+};

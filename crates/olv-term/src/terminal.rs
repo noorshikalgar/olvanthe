@@ -10,6 +10,7 @@ use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::tty;
+use alacritty_terminal::vte::ansi::Processor;
 
 use crate::{Palette, Snapshot};
 
@@ -107,14 +108,43 @@ impl Dimensions for Size {
     }
 }
 
-/// Receives events from the parser thread.
+/// Input for a remote program (an SSH shell): what the user typed, or a new size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteInput {
+    Bytes(Vec<u8>),
+    Resize { cols: u16, rows: u16 },
+}
+
+/// Where keys and resizes go.
+#[derive(Clone)]
+enum Sink {
+    /// A local PTY, driven by alacritty's event loop thread.
+    Local(EventLoopSender),
+    /// A remote program; the app's SSH task reads these.
+    Remote(tokio::sync::mpsc::UnboundedSender<RemoteInput>),
+}
+
+impl Sink {
+    fn send_bytes(&self, bytes: Cow<'static, [u8]>) {
+        match self {
+            Sink::Local(s) => {
+                let _ = s.send(Msg::Input(bytes));
+            }
+            Sink::Remote(s) => {
+                let _ = s.send(RemoteInput::Bytes(bytes.into_owned()));
+            }
+        }
+    }
+}
+
+/// Receives events from the parser.
 #[derive(Clone)]
 struct Listener {
     events: Arc<Mutex<Vec<TermEvent>>>,
     dirty: Arc<AtomicBool>,
-    /// Set right after the event loop starts, so replies (e.g. to a
+    /// Set right after the terminal is wired up, so replies (e.g. to a
     /// cursor-position query) can be written back to the program.
-    sender: Arc<OnceLock<EventLoopSender>>,
+    sender: Arc<OnceLock<Sink>>,
 }
 
 impl EventListener for Listener {
@@ -132,7 +162,7 @@ impl EventListener for Listener {
             }
             Event::PtyWrite(text) => {
                 if let Some(s) = self.sender.get() {
-                    let _ = s.send(Msg::Input(Cow::Owned(text.into_bytes())));
+                    s.send_bytes(Cow::Owned(text.into_bytes()));
                 }
             }
             _ => {}
@@ -140,31 +170,99 @@ impl EventListener for Listener {
     }
 }
 
-/// A program running on a PTY, with its screen state.
+/// A program running on a PTY (or over SSH), with its screen state.
 pub struct Terminal {
     term: Arc<FairMutex<Term<Listener>>>,
-    sender: EventLoopSender,
+    sink: Sink,
     listener: Listener,
     size: Size,
     exited: bool,
 }
 
+/// The output side of a remote terminal: the SSH task feeds received bytes
+/// here, and they go through the same parser a local PTY uses.
+#[derive(Clone)]
+pub struct RemoteFeed {
+    term: Arc<FairMutex<Term<Listener>>>,
+    parser: Arc<Mutex<Processor>>,
+    listener: Listener,
+}
+
+impl RemoteFeed {
+    pub fn feed(&self, bytes: &[u8]) {
+        let mut parser = self.parser.lock().unwrap();
+        let mut term = self.term.lock();
+        parser.advance(&mut *term, bytes);
+        self.listener.dirty.store(true, Ordering::Release);
+    }
+
+    /// The remote program ended (or the connection dropped).
+    pub fn exited(&self, code: Option<i32>) {
+        self.listener
+            .events
+            .lock()
+            .unwrap()
+            .push(TermEvent::Exited(code));
+        self.listener.dirty.store(true, Ordering::Release);
+    }
+}
+
+fn new_term(size: Size) -> (Arc<FairMutex<Term<Listener>>>, Listener) {
+    let listener = Listener {
+        events: Arc::new(Mutex::new(Vec::new())),
+        dirty: Arc::new(AtomicBool::new(true)),
+        sender: Arc::new(OnceLock::new()),
+    };
+    let config = Config {
+        scrolling_history: SCROLLBACK,
+        ..Config::default()
+    };
+    (
+        Arc::new(FairMutex::new(Term::new(config, &size, listener.clone()))),
+        listener,
+    )
+}
+
 impl Terminal {
+    /// A terminal for a remote program. Feed its output to the returned
+    /// [`RemoteFeed`]; send what arrives on the receiver to the program.
+    pub fn remote(
+        cols: u16,
+        rows: u16,
+    ) -> (
+        Self,
+        RemoteFeed,
+        tokio::sync::mpsc::UnboundedReceiver<RemoteInput>,
+    ) {
+        let size = Size {
+            cols: cols.max(2) as usize,
+            rows: rows.max(2) as usize,
+        };
+        let (term, listener) = new_term(size);
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let sink = Sink::Remote(tx);
+        let _ = listener.sender.set(sink.clone());
+        let feed = RemoteFeed {
+            term: term.clone(),
+            parser: Arc::new(Mutex::new(Processor::new())),
+            listener: listener.clone(),
+        };
+        let t = Self {
+            term,
+            sink,
+            listener,
+            size,
+            exited: false,
+        };
+        (t, feed, rx)
+    }
+
     pub fn spawn(opts: SpawnOptions) -> Result<Self, TermError> {
         let size = Size {
             cols: opts.cols.max(2) as usize,
             rows: opts.rows.max(2) as usize,
         };
-        let listener = Listener {
-            events: Arc::new(Mutex::new(Vec::new())),
-            dirty: Arc::new(AtomicBool::new(true)),
-            sender: Arc::new(OnceLock::new()),
-        };
-        let config = Config {
-            scrolling_history: SCROLLBACK,
-            ..Config::default()
-        };
-        let term = Arc::new(FairMutex::new(Term::new(config, &size, listener.clone())));
+        let (term, listener) = new_term(size);
 
         let mut env = opts.env.clone();
         env.insert("TERM".into(), "xterm-256color".into());
@@ -185,13 +283,13 @@ impl Terminal {
         let pty = tty::new(&pty_opts, window_size(size), 0).map_err(spawn_err)?;
         let event_loop =
             EventLoop::new(term.clone(), listener.clone(), pty, true, false).map_err(spawn_err)?;
-        let sender = event_loop.channel();
-        let _ = listener.sender.set(sender.clone());
+        let sink = Sink::Local(event_loop.channel());
+        let _ = listener.sender.set(sink.clone());
         event_loop.spawn();
 
         Ok(Self {
             term,
-            sender,
+            sink,
             listener,
             size,
             exited: false,
@@ -210,7 +308,7 @@ impl Terminal {
     pub fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
         // Typing snaps the view back to the live screen.
         self.term.lock().scroll_display(Scroll::Bottom);
-        let _ = self.sender.send(Msg::Input(bytes.into()));
+        self.sink.send_bytes(bytes.into());
     }
 
     /// Pastes text, wrapped in bracketed-paste markers when the program asked
@@ -241,10 +339,20 @@ impl Terminal {
         }
         self.size = size;
         self.term.lock().resize(size);
-        let mut ws = window_size(size);
-        ws.cell_width = cell_width;
-        ws.cell_height = cell_height;
-        let _ = self.sender.send(Msg::Resize(ws));
+        match &self.sink {
+            Sink::Local(s) => {
+                let mut ws = window_size(size);
+                ws.cell_width = cell_width;
+                ws.cell_height = cell_height;
+                let _ = s.send(Msg::Resize(ws));
+            }
+            Sink::Remote(s) => {
+                let _ = s.send(RemoteInput::Resize {
+                    cols: size.cols as u16,
+                    rows: size.rows as u16,
+                });
+            }
+        }
         self.listener.dirty.store(true, Ordering::Release);
     }
 
@@ -284,7 +392,10 @@ impl Terminal {
 
 impl Drop for Terminal {
     fn drop(&mut self) {
-        let _ = self.sender.send(Msg::Shutdown);
+        // A remote terminal's channel closes when its sender is dropped.
+        if let Sink::Local(s) = &self.sink {
+            let _ = s.send(Msg::Shutdown);
+        }
     }
 }
 
@@ -410,5 +521,44 @@ mod debug_tests {
         let shown = format!("{o:?}");
         assert!(shown.contains("PGPASSWORD"));
         assert!(!shown.contains("s3cret"));
+    }
+}
+
+#[cfg(test)]
+mod remote_tests {
+    use super::*;
+
+    #[test]
+    fn remote_output_is_parsed_and_input_is_forwarded() {
+        let (mut t, feed, mut rx) = Terminal::remote(80, 24);
+        feed.feed(b"login ok\r\n\x1b[31mred\x1b[0m done");
+        assert!(t.take_dirty());
+        let snap = t.snapshot(&Palette::dark());
+        assert_eq!(snap.line_text(0), "login ok");
+        assert_eq!(snap.line_text(1), "red done");
+        assert_eq!(snap.lines[1][0].fg, Palette::dark().ansi[1]);
+
+        t.write(b"ls\r".to_vec());
+        assert_eq!(rx.try_recv().unwrap(), RemoteInput::Bytes(b"ls\r".to_vec()));
+
+        t.resize(100, 30, 8, 16);
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            RemoteInput::Resize {
+                cols: 100,
+                rows: 30
+            }
+        );
+
+        // A cursor-position query from the program is answered back to it.
+        feed.feed(b"\x1b[6n");
+        match rx.try_recv().unwrap() {
+            RemoteInput::Bytes(b) => assert!(String::from_utf8_lossy(&b).ends_with('R')),
+            other => panic!("expected a reply, got {other:?}"),
+        }
+
+        feed.exited(Some(0));
+        assert_eq!(t.take_events(), vec![TermEvent::Exited(Some(0))]);
+        assert!(t.has_exited());
     }
 }
