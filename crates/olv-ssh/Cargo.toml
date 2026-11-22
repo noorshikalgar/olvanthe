@@ -1,9 +1,16 @@
 [package]
 name = "olv-ssh"
-description = "SSH sessions, jump chains and tunnels (v0.2)"
+description = "SSH sessions, host key checks, shells and port forwards"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
 
 [dependencies]
+russh = { version = "0.65", default-features = false, features = ["ring", "rsa", "flate2"] }
+tokio.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util"] }
+tempfile = "3"
