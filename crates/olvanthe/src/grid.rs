@@ -81,3 +81,113 @@ impl TableDelegate for ResultDelegate {
         Some(self.result.cell_text(row_ix, col_ix).into())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    //! v0.1 gate: a 1,000,000-row result must scroll without dropped frames.
+    //! Heavy (about 300 MB of rows), so it is ignored by default. Run with:
+    //! `cargo test --release -p olvanthe grid_scrolls_a_million_rows -- --ignored --nocapture`
+
+    use std::time::{Duration, Instant};
+
+    use gpui_kit::component::table::{DataTable, TableState};
+    use gpui_kit::component::Sizable;
+    use gpui_kit::{
+        size, App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render,
+        Styled as _, TestAppContext, Window,
+    };
+    use olv_drivers::{Column, Value};
+
+    use super::ResultDelegate;
+
+    const ROWS: usize = 1_000_000;
+    const FRAMES: usize = 300;
+
+    struct GridView {
+        table: Entity<TableState<ResultDelegate>>,
+    }
+
+    impl Render for GridView {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            gpui_kit::div().size_full().child(
+                DataTable::new(&self.table)
+                    .small()
+                    .stripe(true)
+                    .bordered(false),
+            )
+        }
+    }
+
+    fn million_rows() -> ResultDelegate {
+        let mut d = ResultDelegate::default();
+        d.reset(vec![
+            Column::new("id", "int8"),
+            Column::new("status", "text"),
+            Column::new("amount", "numeric"),
+            Column::new("email", "text"),
+            Column::new("created_at", "timestamptz"),
+        ]);
+        let statuses = ["paid", "pending", "cancelled"];
+        let rows = (0..ROWS)
+            .map(|i| {
+                vec![
+                    Value::Int(i as i64),
+                    Value::Text(statuses[i % 3].into()),
+                    Value::Float((i % 997) as f64 * 1.37),
+                    if i % 11 == 0 {
+                        Value::Null
+                    } else {
+                        Value::Text(format!("user{i}@example.com"))
+                    },
+                    Value::Text(format!("2026-01-{:02} 10:{:02}:00", i % 28 + 1, i % 60)),
+                ]
+            })
+            .collect();
+        d.push_rows(rows);
+        d
+    }
+
+    #[gpui::test]
+    #[ignore]
+    fn grid_scrolls_a_million_rows(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let window = cx.add_window(|window, cx| GridView {
+            table: cx.new(|cx| TableState::new(million_rows(), window, cx)),
+        });
+        cx.simulate_window_resize(window.into(), size(gpui_kit::px(1440.), gpui_kit::px(900.)));
+        cx.run_until_parked();
+        let table = window.update(cx, |v, _, _| v.table.clone()).unwrap();
+
+        let mut times: Vec<Duration> = Vec::with_capacity(FRAMES);
+        for frame in 0..FRAMES + 20 {
+            // `update_window` does not lease the root view, so drawing it is allowed.
+            cx.update_window(window.into(), |_, window, cx: &mut App| {
+                // Jump around the whole range, like dragging the scrollbar.
+                let row = (frame * 7_919 * 131) % (ROWS - 40);
+                table.update(cx, |t, cx| t.scroll_to_row(row, cx));
+                window.refresh();
+                let start = Instant::now();
+                window.draw(cx).clear(cx);
+                if frame >= 20 {
+                    times.push(start.elapsed());
+                }
+            })
+            .unwrap();
+        }
+        times.sort();
+        let median = times[times.len() / 2];
+        let p95 = times[times.len() * 95 / 100];
+        let worst = *times.last().unwrap();
+        println!(
+            "1M-row grid, {FRAMES} frames: median {:.2} ms, p95 {:.2} ms, worst {:.2} ms",
+            median.as_secs_f64() * 1e3,
+            p95.as_secs_f64() * 1e3,
+            worst.as_secs_f64() * 1e3
+        );
+        // A 60 fps frame is 16.7 ms; drawing must fit well inside it.
+        assert!(
+            p95 < Duration::from_millis(16),
+            "p95 frame {p95:?} is over budget"
+        );
+    }
+}
