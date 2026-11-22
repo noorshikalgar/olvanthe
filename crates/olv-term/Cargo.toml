@@ -1,9 +1,11 @@
 [package]
 name = "olv-term"
-description = "Terminal emulation and PTYs (v0.2)"
+description = "Terminal emulation (alacritty_terminal) on a PTY, with a render-ready snapshot"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
 
 [dependencies]
+alacritty_terminal = "0.26"
+thiserror.workspace = true
