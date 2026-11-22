@@ -8,7 +8,9 @@ use std::time::Instant;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
 use gpui_kit::component::table::{DataTable, TableState};
-use gpui_kit::component::{h_flex, v_flex, Disableable, Icon, Sizable, TitleBar};
+use gpui_kit::component::{
+    h_flex, h_resizable, resizable_panel, v_flex, v_resizable, Disableable, Icon, Sizable, TitleBar,
+};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use olv_core::{
@@ -970,7 +972,7 @@ impl Workspace {
         }
 
         v_flex()
-            .w(px(280.))
+            .size_full()
             .h_full()
             .flex_shrink_0()
             .bg(colors::bg_panel())
@@ -1544,7 +1546,7 @@ impl Workspace {
         };
 
         v_flex()
-            .h(px(360.))
+            .size_full()
             .flex_shrink_0()
             .border_t_1()
             .border_color(colors::border())
@@ -1688,23 +1690,45 @@ impl Render for Workspace {
                     .flex_1()
                     .min_h_0()
                     .child(self.render_activity_bar(cx))
-                    .when(self.show_side, |d| {
-                        d.child(self.render_side_panel(window, cx))
-                    })
                     .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .child(self.render_tab_bar())
-                            .child(self.render_toolbar(cx))
+                        // Drag the edge to resize; Ctrl+B hides the side panel.
+                        h_resizable("main-split")
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .child(Editor::new(&self.editor).h_full().bordered(false)),
+                                resizable_panel()
+                                    .visible(self.show_side)
+                                    .size(px(280.))
+                                    .size_range(px(200.)..px(520.))
+                                    .fixed()
+                                    .child(self.render_side_panel(window, cx)),
                             )
-                            .when(self.show_output, |d| d.child(self.render_output(cx))),
+                            .child(
+                                resizable_panel().child(
+                                    v_flex()
+                                        .size_full()
+                                        .min_w_0()
+                                        .child(self.render_tab_bar())
+                                        .child(self.render_toolbar(cx))
+                                        .child(
+                                            // Drag the divider; Ctrl+J hides the output panel.
+                                            v_resizable("editor-split")
+                                                .child(
+                                                    resizable_panel().child(
+                                                        Editor::new(&self.editor)
+                                                            .h_full()
+                                                            .bordered(false),
+                                                    ),
+                                                )
+                                                .child(
+                                                    resizable_panel()
+                                                        .visible(self.show_output)
+                                                        .size(px(360.))
+                                                        .size_range(px(120.)..px(900.))
+                                                        .fixed()
+                                                        .child(self.render_output(cx)),
+                                                ),
+                                        ),
+                                ),
+                            ),
                     ),
             )
             .child(self.render_status_bar())
