@@ -10,7 +10,7 @@ use futures::StreamExt;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
 use gpui_kit::component::table::{DataTable, TableState};
-use gpui_kit::component::{h_flex, v_flex, Disableable, IconName, Sizable, TitleBar};
+use gpui_kit::component::{h_flex, v_flex, Disableable, Icon, Sizable, TitleBar};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use olv_core::{
@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use crate::actions::*;
 use crate::grid::ResultDelegate;
-use crate::{colors, demo, runtime::rt};
+use crate::{colors, demo, icons, runtime::rt};
 
 /// Rows kept in the grid for one statement. More stay on the server.
 const FETCH_LIMIT: usize = 200_000;
@@ -795,7 +795,7 @@ impl Workspace {
     }
 
     fn render_activity_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let item = |id: &'static str, icon: IconName, tip: &'static str, active: bool| {
+        let item = |id: &'static str, icon: Icon, tip: &'static str, active: bool| {
             Button::new(id)
                 .ghost()
                 .icon(icon)
@@ -815,7 +815,7 @@ impl Workspace {
             .child(
                 item(
                     "act-connections",
-                    IconName::HardDrive,
+                    icons::database(),
                     "Connections (Ctrl+B)",
                     self.show_side,
                 )
@@ -823,18 +823,30 @@ impl Workspace {
             )
             .child(item(
                 "act-terminal",
-                IconName::SquareTerminal,
+                icons::terminal(),
                 "Terminal tabs arrive in v0.2",
                 false,
             ))
             .child(item(
                 "act-tunnels",
-                IconName::Network,
+                icons::tunnels(),
                 "SSH tunnels arrive in v0.2",
                 false,
             ))
+            .child(item(
+                "act-macros",
+                icons::macros(),
+                "Macros arrive in v0.4",
+                false,
+            ))
+            .child(item(
+                "act-history",
+                icons::history(),
+                "Query history arrives in v0.3",
+                false,
+            ))
             .child(div().flex_1())
-            .child(item("act-settings", IconName::Settings, "Settings", false))
+            .child(item("act-settings", icons::settings(), "Settings", false))
     }
 
     fn render_side_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -861,7 +873,9 @@ impl Workspace {
                     .mt_1()
                     .text_size(px(12.))
                     .font_weight(FontWeight::SEMIBOLD)
+                    .gap_1p5()
                     .text_color(colors::text_muted())
+                    .child(icons::chevron_down().size(px(12.)))
                     .child(env.label()),
             );
             for c in conns {
@@ -899,7 +913,7 @@ impl Workspace {
         }
 
         let mut schema = v_flex().px_1p5().text_size(px(12.5));
-        if let Some(cfg) = self.active_config() {
+        if self.active_config().is_some() {
             if matches!(self.conn, ConnState::Connected { .. }) {
                 for t in &self.tables {
                     let qualified = match &t.schema {
@@ -917,15 +931,14 @@ impl Workspace {
                             .cursor_pointer()
                             .hover(|d| d.bg(colors::bg_elevated()))
                             .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(colors::text_muted())
-                                    .w(px(28.))
-                                    .child(if t.kind == TableKind::View {
-                                        "view"
+                                div().text_color(colors::text_muted()).child(
+                                    if t.kind == TableKind::View {
+                                        icons::view()
                                     } else {
-                                        "table"
-                                    }),
+                                        icons::table()
+                                    }
+                                    .size(px(13.)),
+                                ),
                             )
                             .child(div().truncate().child(qualified.clone()))
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -936,8 +949,6 @@ impl Workspace {
                 if self.tables.is_empty() {
                     schema = schema.child(div().px_2().child(small_text("No tables yet.")));
                 }
-            } else {
-                let _ = cfg;
             }
         }
 
@@ -965,7 +976,7 @@ impl Workspace {
                         Button::new("new-conn")
                             .ghost()
                             .small()
-                            .icon(IconName::Plus)
+                            .icon(icons::plus())
                             .tooltip(format!("New connection ({}+N)", mod_key()))
                             .on_click(
                                 cx.listener(|this, _, w, cx| this.open_form(&NewConnection, w, cx)),
@@ -1150,7 +1161,7 @@ impl Workspace {
                     Button::new("run")
                         .primary()
                         .small()
-                        .icon(IconName::Play)
+                        .icon(icons::play())
                         .label("Run")
                         .tooltip(format!("Run statement ({m}+Enter)"))
                         .on_click(
@@ -1161,6 +1172,7 @@ impl Workspace {
                 .child(
                     Button::new("run-script")
                         .small()
+                        .icon(icons::run_script())
                         .label("Run script")
                         .tooltip(format!("Run all statements ({m}+Shift+Enter)"))
                         .on_click(cx.listener(|this, _, w, cx| this.run_script(&RunScript, w, cx))),
@@ -1171,7 +1183,7 @@ impl Workspace {
                     Button::new("cancel")
                         .danger()
                         .small()
-                        .icon(IconName::Square)
+                        .icon(icons::stop())
                         .label("Cancel")
                         .tooltip(format!("Cancel query ({m}+.)"))
                         .on_click(
@@ -1183,6 +1195,7 @@ impl Workspace {
             .child(
                 Button::new("commit-mode")
                     .small()
+                    .icon(icons::commit_mode())
                     .label(if manual {
                         "Manual commit"
                     } else {
@@ -1198,7 +1211,7 @@ impl Workspace {
                     Button::new("commit")
                         .success()
                         .small()
-                        .icon(IconName::Check)
+                        .icon(icons::commit())
                         .label("Commit")
                         .tooltip(format!("Commit ({m}+Alt+Enter)"))
                         .on_click(cx.listener(|this, _, w, cx| this.commit(&Commit, w, cx))),
@@ -1206,7 +1219,7 @@ impl Workspace {
                 .child(
                     Button::new("rollback")
                         .small()
-                        .icon(IconName::Undo2)
+                        .icon(icons::rollback())
                         .label("Rollback")
                         .tooltip(format!("Rollback ({m}+Alt+Backspace)"))
                         .on_click(cx.listener(|this, _, w, cx| this.rollback(&Rollback, w, cx))),
@@ -1214,7 +1227,13 @@ impl Workspace {
             })
             .child(div().flex_1())
             .when(cfg.is_some_and(|c| c.is_read_only()), |d| {
-                d.child(small_text("Read-only"))
+                d.child(
+                    h_flex()
+                        .gap_1()
+                        .text_color(colors::text_muted())
+                        .child(icons::lock().size(px(12.)))
+                        .child(small_text("Read-only")),
+                )
             })
             .when(prod, |d| {
                 d.child(
@@ -1290,7 +1309,7 @@ impl Workspace {
                     .child(
                         div()
                             .text_color(colors::error_text())
-                            .child(IconName::TriangleAlert),
+                            .child(icons::warning()),
                     )
                     .child(
                         div()
@@ -1346,6 +1365,11 @@ impl Workspace {
     fn render_output(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = |id: &'static str, label: String, t: OutputTab| {
             let active = self.output_tab == t;
+            let icon = match t {
+                OutputTab::Results => icons::results(),
+                OutputTab::Messages => icons::messages(),
+                OutputTab::Log => icons::log(),
+            };
             h_flex()
                 .id(id)
                 .h_full()
@@ -1362,6 +1386,7 @@ impl Workspace {
                         .border_color(colors::accent())
                 })
                 .when(!active, |d| d.text_color(colors::text_soft()))
+                .child(icon.size(px(14.)))
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.output_tab = t;
@@ -1389,7 +1414,7 @@ impl Workspace {
                             h_flex()
                                 .gap_2()
                                 .text_color(colors::error_text())
-                                .child(IconName::CircleX)
+                                .child(icons::error())
                                 .child(e.code.clone().unwrap_or_else(|| "Error".into())),
                         )
                         .child(div().text_size(px(13.)).child(e.message.clone()))
@@ -1562,6 +1587,7 @@ impl Workspace {
             .children(cfg.map(|c| {
                 h_flex()
                     .gap_1p5()
+                    .child(icons::plug().size(px(12.)))
                     .child(env_dot(
                         c.environment,
                         matches!(self.conn, ConnState::Connected { .. }),

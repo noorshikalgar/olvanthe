@@ -1,0 +1,45 @@
+//! Lucide icons (https://lucide.dev, ISC licence), embedded by
+//! `gpui_kit::assets::AllAssets`. Each icon takes the current text colour.
+
+use gpui_kit::component::Icon;
+
+fn lucide(name: &str) -> Icon {
+    Icon::empty().path(format!("icons/{name}.svg"))
+}
+
+macro_rules! icons {
+    ($($fn_name:ident => $file:literal),* $(,)?) => {
+        $(pub fn $fn_name() -> Icon { lucide($file) })*
+    };
+}
+
+icons! {
+    // Activity bar
+    database => "database",
+    terminal => "square-terminal",
+    tunnels => "cable",
+    macros => "zap",
+    history => "clock",
+    settings => "settings",
+    // Tree
+    plus => "plus",
+    chevron_down => "chevron-down",
+    table => "table-2",
+    view => "eye",
+    // Toolbar
+    play => "play",
+    run_script => "file-play",
+    stop => "square",
+    commit => "check",
+    rollback => "undo-2",
+    commit_mode => "git-commit-horizontal",
+    lock => "lock",
+    // Output panel
+    results => "rows-3",
+    messages => "message-square-warning",
+    log => "list-checks",
+    // Status
+    plug => "plug",
+    warning => "triangle-alert",
+    error => "circle-x",
+}

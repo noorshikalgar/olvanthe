@@ -6,6 +6,7 @@ mod actions;
 mod colors;
 mod demo;
 mod grid;
+mod icons;
 mod runtime;
 mod workspace;
 
@@ -15,11 +16,11 @@ use gpui_kit::*;
 fn main() {
     runtime::init();
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
-            colors::apply_to_theme(Theme::global_mut(cx));
+            Theme::update(cx, colors::apply_to_theme);
             actions::bind_keys(cx);
 
             let options = WindowOptions {
