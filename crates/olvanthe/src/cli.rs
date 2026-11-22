@@ -1,0 +1,227 @@
+//! "Open in terminal": the engine's own command-line client, already
+//! signed in. Credentials go through environment variables, never the
+//! command line, so they do not show up in process lists or shell history.
+
+use std::path::{Path, PathBuf};
+
+use olv_core::{ConnectionConfig, Engine};
+use olv_term::SpawnOptions;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CliError {
+    /// The client program is not on PATH.
+    Missing {
+        tool: &'static str,
+        hint: &'static str,
+    },
+    NotSupported(Engine),
+}
+
+impl std::fmt::Display for CliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CliError::Missing { tool, hint } => {
+                write!(f, "{tool} is not installed or not on PATH. {hint}")
+            }
+            CliError::NotSupported(e) => write!(
+                f,
+                "Open in terminal is not available for {} yet.",
+                e.label()
+            ),
+        }
+    }
+}
+
+/// The terminal command for a connection. `find` looks a program up on PATH
+/// (tests pass their own).
+pub fn command_for(
+    config: &ConnectionConfig,
+    password: Option<&str>,
+    find: impl Fn(&str) -> Option<PathBuf>,
+) -> Result<(String, SpawnOptions), CliError> {
+    match config.engine {
+        Engine::Postgres => {
+            let psql = find("psql").ok_or(CliError::Missing {
+                tool: "psql",
+                hint: "Install the PostgreSQL command-line tools, e.g. `winget install PostgreSQL.PostgreSQL`, then restart Olvanthe.",
+            })?;
+            let mut opts = SpawnOptions::new(psql.to_string_lossy(), Vec::new());
+            let env = &mut opts.env;
+            env.insert(
+                "PGHOST".into(),
+                config.host.clone().unwrap_or_else(|| "localhost".into()),
+            );
+            env.insert("PGPORT".into(), config.port.unwrap_or(5432).to_string());
+            if let Some(u) = &config.user {
+                env.insert("PGUSER".into(), u.clone());
+            }
+            if let Some(db) = &config.database {
+                env.insert("PGDATABASE".into(), db.clone());
+            }
+            if let Some(p) = password {
+                env.insert("PGPASSWORD".into(), p.to_owned());
+            }
+            env.insert("PGAPPNAME".into(), "olvanthe-psql".into());
+            if config.is_read_only() {
+                env.insert(
+                    "PGOPTIONS".into(),
+                    "-c default_transaction_read_only=on".into(),
+                );
+            }
+            Ok((format!("{} · psql", config.name), opts))
+        }
+        Engine::Sqlite => {
+            let sqlite = find("sqlite3").ok_or(CliError::Missing {
+                tool: "sqlite3",
+                hint: "Install it with `winget install SQLite.SQLite`, then restart Olvanthe.",
+            })?;
+            let mut args = Vec::new();
+            if config.is_read_only() {
+                args.push("-readonly".to_owned());
+            }
+            args.push(config.path.clone().unwrap_or_default());
+            Ok((
+                format!("{} · sqlite3", config.name),
+                SpawnOptions::new(sqlite.to_string_lossy(), args),
+            ))
+        }
+        other => Err(CliError::NotSupported(other)),
+    }
+}
+
+/// Finds a program on PATH, trying Windows' executable extensions.
+pub fn find_on_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    let exts: Vec<String> = if cfg!(windows) {
+        std::env::var("PATHEXT")
+            .unwrap_or_else(|_| ".EXE;.CMD;.BAT".into())
+            .split(';')
+            .map(|e| e.to_ascii_lowercase())
+            .collect()
+    } else {
+        vec![String::new()]
+    };
+    std::env::split_paths(&path).find_map(|dir| {
+        exts.iter()
+            .map(|e| dir.join(format!("{name}{e}")))
+            .find(|p| is_file(p))
+    })
+}
+
+fn is_file(p: &Path) -> bool {
+    p.is_file()
+}
+
+/// A URL for the connection, without any password.
+pub fn connection_url(config: &ConnectionConfig) -> String {
+    match config.engine {
+        Engine::Sqlite => format!(
+            "sqlite:///{}",
+            config.path.clone().unwrap_or_default().replace('\\', "/")
+        ),
+        engine => {
+            let scheme = match engine {
+                Engine::Postgres => "postgres",
+                Engine::Mysql => "mysql",
+                Engine::SqlServer => "sqlserver",
+                Engine::ClickHouse => "clickhouse",
+                Engine::Databricks => "databricks",
+                Engine::MongoDb => "mongodb",
+                Engine::Ssh => "ssh",
+                Engine::Sqlite => unreachable!(),
+            };
+            let user = config
+                .user
+                .as_ref()
+                .map(|u| format!("{u}@"))
+                .unwrap_or_default();
+            let host = config.host.clone().unwrap_or_else(|| "localhost".into());
+            let port = config.port.map(|p| format!(":{p}")).unwrap_or_default();
+            let db = config
+                .database
+                .as_ref()
+                .map(|d| format!("/{d}"))
+                .unwrap_or_default();
+            format!("{scheme}://{user}{host}{port}{db}")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use olv_core::Environment;
+
+    use super::*;
+
+    fn pg() -> ConnectionConfig {
+        let mut c = ConnectionConfig::new("prod-orders", Engine::Postgres);
+        c.host = Some("db-1.internal".into());
+        c.user = Some("app_rw".into());
+        c.database = Some("orders".into());
+        c
+    }
+
+    fn found(name: &str) -> Option<PathBuf> {
+        Some(PathBuf::from(format!("C:/tools/{name}.exe")))
+    }
+
+    #[test]
+    fn psql_gets_credentials_through_the_environment() {
+        let (title, opts) = command_for(&pg(), Some("s3cret"), found).unwrap();
+        assert_eq!(title, "prod-orders · psql");
+        assert!(opts.args.is_empty(), "nothing secret on the command line");
+        assert_eq!(opts.env["PGHOST"], "db-1.internal");
+        assert_eq!(opts.env["PGPORT"], "5432");
+        assert_eq!(opts.env["PGUSER"], "app_rw");
+        assert_eq!(opts.env["PGDATABASE"], "orders");
+        assert_eq!(opts.env["PGPASSWORD"], "s3cret");
+        assert!(!opts.env.contains_key("PGOPTIONS"));
+    }
+
+    #[test]
+    fn prod_psql_is_read_only() {
+        let mut c = pg();
+        c.environment = Environment::Prod;
+        let (_, opts) = command_for(&c, None, found).unwrap();
+        assert_eq!(opts.env["PGOPTIONS"], "-c default_transaction_read_only=on");
+        assert!(!opts.env.contains_key("PGPASSWORD"));
+    }
+
+    #[test]
+    fn sqlite3_opens_the_file() {
+        let mut c = ConnectionConfig::sqlite("app", r"C:\data\app.sqlite");
+        let (_, opts) = command_for(&c, None, found).unwrap();
+        assert_eq!(opts.args, vec![r"C:\data\app.sqlite".to_string()]);
+        c.read_only = Some(true);
+        let (_, opts) = command_for(&c, None, found).unwrap();
+        assert_eq!(opts.args[0], "-readonly");
+    }
+
+    #[test]
+    fn missing_tool_says_how_to_get_it() {
+        let err = command_for(&pg(), None, |_| None).unwrap_err();
+        assert!(err.to_string().contains("psql is not installed"));
+        let ch = ConnectionConfig::new("ch", Engine::ClickHouse);
+        assert_eq!(
+            command_for(&ch, None, found).unwrap_err(),
+            CliError::NotSupported(Engine::ClickHouse)
+        );
+    }
+
+    #[test]
+    fn urls_never_carry_passwords() {
+        assert_eq!(
+            connection_url(&pg()),
+            "postgres://app_rw@db-1.internal:5432/orders"
+        );
+        let c = ConnectionConfig::sqlite("app", r"C:\data\app.sqlite");
+        assert_eq!(connection_url(&c), "sqlite:///C:/data/app.sqlite");
+    }
+
+    #[test]
+    fn finds_programs_on_path() {
+        let shell = if cfg!(windows) { "cmd" } else { "sh" };
+        assert!(find_on_path(shell).is_some());
+        assert!(find_on_path("definitely-not-a-real-program-olv").is_none());
+    }
+}

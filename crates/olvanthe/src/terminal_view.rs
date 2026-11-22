@@ -69,6 +69,7 @@ impl TerminalView {
         self.focus.focus(window, cx);
     }
 
+    #[cfg(test)]
     pub fn snapshot(&self) -> &Snapshot {
         &self.snapshot
     }

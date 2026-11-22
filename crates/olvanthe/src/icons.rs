@@ -45,5 +45,8 @@ icons! {
     sun => "sun",
     sql_file => "file-code",
     close => "x",
+    copy => "copy",
+    unplug => "unplug",
+    reconnect => "refresh-cw",
     moon => "moon",
 }

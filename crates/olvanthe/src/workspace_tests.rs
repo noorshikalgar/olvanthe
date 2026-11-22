@@ -291,3 +291,52 @@ fn close_terminal_tab(cx: &mut TestAppContext) {
         assert_eq!(w.active_tab, 0);
     });
 }
+
+// ---- connection actions -----------------------------------------------------
+
+#[gpui::test]
+fn disconnect_and_reconnect_shortcuts(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    f.cx.simulate_keystrokes("ctrl-shift-d");
+    assert!(f
+        .ws
+        .read_with(&f.cx, |w, _| matches!(w.conn, ConnState::Disconnected)));
+    f.cx.simulate_keystrokes("ctrl-r");
+    wait(&mut f, "reconnected", |w| {
+        matches!(w.conn, ConnState::Connected { .. })
+    });
+}
+
+#[gpui::test]
+fn copy_connection_url_shortcut(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    f.cx.simulate_keystrokes("ctrl-alt-c");
+    let copied =
+        f.cx.read_from_clipboard()
+            .and_then(|c| c.text())
+            .unwrap_or_default();
+    assert!(copied.starts_with("sqlite:///"), "clipboard had {copied:?}");
+    assert!(copied.ends_with("t.sqlite"));
+}
+
+#[gpui::test]
+fn open_in_terminal_runs_the_cli_or_explains(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    f.cx.simulate_keystrokes("ctrl-shift-t");
+    f.cx.run_until_parked();
+    f.ws.read_with(&f.cx, |w, _| {
+        if crate::cli::find_on_path("sqlite3").is_some() {
+            assert_eq!(
+                w.tabs.len(),
+                2,
+                "sqlite3 is installed, so a tab should open"
+            );
+        } else {
+            assert_eq!(w.tabs.len(), 1);
+            assert!(w
+                .messages
+                .iter()
+                .any(|m| m.text.contains("sqlite3 is not installed")));
+        }
+    });
+}

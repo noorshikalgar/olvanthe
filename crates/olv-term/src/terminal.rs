@@ -44,6 +44,23 @@ pub struct SpawnOptions {
     pub rows: u16,
 }
 
+/// Shows the variable names but never their values: `env` can hold
+/// passwords (e.g. `PGPASSWORD`).
+impl std::fmt::Debug for SpawnOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut keys: Vec<&String> = self.env.keys().collect();
+        keys.sort();
+        f.debug_struct("SpawnOptions")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("cwd", &self.cwd)
+            .field("env", &keys)
+            .field("cols", &self.cols)
+            .field("rows", &self.rows)
+            .finish()
+    }
+}
+
 impl SpawnOptions {
     pub fn new(program: impl Into<String>, args: Vec<String>) -> Self {
         Self {
@@ -379,5 +396,19 @@ mod tests {
             .find(|r| r.text.contains("ERR"))
             .unwrap();
         assert_eq!(red.fg, Palette::dark().ansi[1]);
+    }
+}
+
+#[cfg(test)]
+mod debug_tests {
+    use super::SpawnOptions;
+
+    #[test]
+    fn debug_hides_env_values() {
+        let mut o = SpawnOptions::new("psql", vec![]);
+        o.env.insert("PGPASSWORD".into(), "s3cret".into());
+        let shown = format!("{o:?}");
+        assert!(shown.contains("PGPASSWORD"));
+        assert!(!shown.contains("s3cret"));
     }
 }

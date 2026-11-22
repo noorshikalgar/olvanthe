@@ -19,6 +19,10 @@ actions!(
         NewTerminal,
         CloseTab,
         NextTab,
+        OpenInTerminal,
+        Reconnect,
+        Disconnect,
+        CopyConnectionUrl,
     ]
 );
 
@@ -61,6 +65,10 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new(m!("w"), CloseTab, ctx),
             KeyBinding::new(m!("shift-w"), CloseTab, ctx),
             KeyBinding::new("ctrl-tab", NextTab, ctx),
+            KeyBinding::new(m!("shift-t"), OpenInTerminal, ctx),
+            KeyBinding::new(m!("r"), Reconnect, ctx),
+            KeyBinding::new(m!("shift-d"), Disconnect, ctx),
+            KeyBinding::new(m!("alt-c"), CopyConnectionUrl, ctx),
         ]);
     }
 
@@ -75,6 +83,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-j", gpui_kit::NoAction, Some("Terminal")),
         KeyBinding::new("ctrl-n", gpui_kit::NoAction, Some("Terminal")),
         KeyBinding::new("ctrl-w", gpui_kit::NoAction, Some("Terminal")),
+        KeyBinding::new("ctrl-r", gpui_kit::NoAction, Some("Terminal")),
         KeyBinding::new("ctrl-k ctrl-t", gpui_kit::NoAction, Some("Terminal")),
     ]);
 }

@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::table::{DataTable, TableState};
 use gpui_kit::component::{
     h_flex, h_resizable, resizable_panel, v_flex, v_resizable, Disableable, Icon, Sizable, TitleBar,
@@ -24,6 +25,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
 
 use crate::actions::*;
+use crate::cli;
 use crate::grid::ResultDelegate;
 use crate::io::{self, Mailbox};
 use crate::terminal_view::TerminalView;
@@ -747,6 +749,59 @@ fn is_ddl(sql: &str) -> bool {
     matches!(first.as_str(), "create" | "drop" | "alter")
 }
 
+/// The right-click menu on a connection. Each item acts on that connection;
+/// its action is there so the menu shows the matching shortcut.
+fn connection_menu(
+    ws: WeakEntity<Workspace>,
+    id: Uuid,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    type Handler = fn(&mut Workspace, Uuid, &mut Window, &mut Context<Workspace>);
+    move |menu, _, _| {
+        let item = |label: &'static str, icon: Icon, action: Box<dyn Action>, f: Handler| {
+            let ws = ws.clone();
+            PopupMenuItem::new(label)
+                .icon(icon)
+                .action(action)
+                .on_click(move |_, window, cx| {
+                    let _ = ws.update(cx, |this, cx| f(this, id, window, cx));
+                })
+        };
+        menu.item(item(
+            "Open SQL editor",
+            icons::sql_file(),
+            Box::new(FocusEditor),
+            Workspace::open_sql_for,
+        ))
+        .item(item(
+            "Open in terminal",
+            icons::terminal(),
+            Box::new(OpenInTerminal),
+            Workspace::open_cli_for,
+        ))
+        .separator()
+        .item(item(
+            "Connect / reconnect",
+            icons::reconnect(),
+            Box::new(Reconnect),
+            Workspace::reconnect_id,
+        ))
+        .item(item(
+            "Disconnect",
+            icons::unplug(),
+            Box::new(Disconnect),
+            |this, id, _, cx| {
+                this.disconnect_id(id, cx);
+            },
+        ))
+        .item(item(
+            "Copy connection URL",
+            icons::copy(),
+            Box::new(CopyConnectionUrl),
+            |this, id, _, cx| this.copy_url_for(id, cx),
+        ))
+    }
+}
+
 fn summary_line(s: &Summary) -> String {
     let ms = s.elapsed.as_secs_f64() * 1000.0;
     match s.rows_affected {
@@ -988,7 +1043,8 @@ impl Workspace {
                         .when(connecting, |d| d.child(small_text("connecting…")))
                         .on_click(
                             cx.listener(move |this, _, window, cx| this.connect(id, window, cx)),
-                        ),
+                        )
+                        .context_menu(connection_menu(cx.entity().downgrade(), id)),
                 );
             }
         }
@@ -1470,6 +1526,100 @@ impl Workspace {
         self.activate_tab(next.min(self.tabs.len() - 1), window, cx);
     }
 
+    // ---- connection actions (menu and shortcuts) --------------------------
+
+    /// Opens the connection's own CLI (psql, sqlite3) in a terminal tab.
+    fn open_cli_for(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(config) = self.store.get(id).cloned() else {
+            return;
+        };
+        let password = self.secrets.get(id).ok().flatten();
+        match cli::command_for(&config, password.as_deref(), cli::find_on_path) {
+            Ok((title, opts)) => self.open_terminal(title, opts, window, cx),
+            Err(e) => {
+                self.info(Level::Warning, e.to_string());
+                self.output_tab = OutputTab::Messages;
+                self.show_output = true;
+                cx.notify();
+            }
+        }
+    }
+
+    fn open_sql_for(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        self.connect(id, window, cx);
+        self.activate_tab(0, window, cx);
+    }
+
+    fn reconnect_id(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        if self.disconnect_id(id, cx) {
+            self.connect(id, window, cx);
+        }
+    }
+
+    /// Closes the session. Refuses while a transaction is open.
+    fn disconnect_id(&mut self, id: Uuid, cx: &mut Context<Self>) -> bool {
+        if self.active != Some(id) {
+            return true;
+        }
+        if self.tx_open {
+            self.info(
+                Level::Warning,
+                "Commit or roll back the open transaction before disconnecting.",
+            );
+            self.output_tab = OutputTab::Messages;
+            cx.notify();
+            return false;
+        }
+        self.conn = ConnState::Disconnected;
+        self.tables.clear();
+        cx.notify();
+        true
+    }
+
+    fn copy_url_for(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        let Some(config) = self.store.get(id) else {
+            return;
+        };
+        let url = cli::connection_url(config);
+        cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+        self.info(Level::Info, format!("Copied {url}"));
+        cx.notify();
+    }
+
+    fn open_in_terminal(
+        &mut self,
+        _: &OpenInTerminal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.active {
+            self.open_cli_for(id, window, cx);
+        }
+    }
+
+    fn reconnect(&mut self, _: &Reconnect, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.active {
+            self.reconnect_id(id, window, cx);
+        }
+    }
+
+    fn disconnect(&mut self, _: &Disconnect, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.active {
+            self.disconnect_id(id, cx);
+        }
+    }
+
+    fn copy_connection_url(
+        &mut self,
+        _: &CopyConnectionUrl,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.active {
+            self.copy_url_for(id, cx);
+        }
+    }
+
     fn close_active_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
         self.close_tab(self.active_tab, window, cx);
     }
@@ -1865,6 +2015,10 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::new_terminal))
             .on_action(cx.listener(Self::close_active_tab))
             .on_action(cx.listener(Self::next_tab))
+            .on_action(cx.listener(Self::open_in_terminal))
+            .on_action(cx.listener(Self::reconnect))
+            .on_action(cx.listener(Self::disconnect))
+            .on_action(cx.listener(Self::copy_connection_url))
             .bg(colors::bg_base())
             .text_color(colors::text())
             .font_family("Inter")
