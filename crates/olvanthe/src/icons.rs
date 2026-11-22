@@ -43,5 +43,7 @@ icons! {
     warning => "triangle-alert",
     error => "circle-x",
     sun => "sun",
+    sql_file => "file-code",
+    close => "x",
     moon => "moon",
 }

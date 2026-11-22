@@ -4817,6 +4817,7 @@ dependencies = [
  "olv-drivers",
  "olv-grid",
  "olv-sql",
+ "olv-term",
  "proptest",
  "rusqlite",
  "tempfile",

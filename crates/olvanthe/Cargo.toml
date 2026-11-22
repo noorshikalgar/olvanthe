@@ -12,6 +12,7 @@ olv-core.workspace = true
 olv-drivers.workspace = true
 olv-sql.workspace = true
 olv-grid.workspace = true
+olv-term.workspace = true
 tokio.workspace = true
 futures.workspace = true
 uuid.workspace = true

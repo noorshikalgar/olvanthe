@@ -9,6 +9,7 @@ mod grid;
 mod icons;
 mod io;
 mod runtime;
+mod terminal_view;
 mod workspace;
 
 use gpui_kit::*;

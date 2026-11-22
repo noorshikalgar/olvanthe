@@ -16,6 +16,9 @@ actions!(
         NewConnection,
         FocusEditor,
         ToggleTheme,
+        NewTerminal,
+        CloseTab,
+        NextTab,
     ]
 );
 
@@ -54,8 +57,26 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new(m!("n"), NewConnection, ctx),
             KeyBinding::new(m!("1"), FocusEditor, ctx),
             KeyBinding::new(m!("k", "t"), ToggleTheme, ctx),
+            KeyBinding::new(m!("shift-`"), NewTerminal, ctx),
+            KeyBinding::new(m!("w"), CloseTab, ctx),
+            KeyBinding::new(m!("shift-w"), CloseTab, ctx),
+            KeyBinding::new("ctrl-tab", NextTab, ctx),
         ]);
     }
+
+    // Inside a terminal these Ctrl keys belong to the shell (bash and zsh use
+    // Ctrl+W, Ctrl+B, Ctrl+N, Ctrl+K…), so the app's bindings step aside.
+    // On macOS the app uses Cmd, which shells never see, so nothing clashes.
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([
+        KeyBinding::new("ctrl-enter", gpui_kit::NoAction, Some("Terminal")),
+        KeyBinding::new("ctrl-.", gpui_kit::NoAction, Some("Terminal")),
+        KeyBinding::new("ctrl-b", gpui_kit::NoAction, Some("Terminal")),
+        KeyBinding::new("ctrl-j", gpui_kit::NoAction, Some("Terminal")),
+        KeyBinding::new("ctrl-n", gpui_kit::NoAction, Some("Terminal")),
+        KeyBinding::new("ctrl-w", gpui_kit::NoAction, Some("Terminal")),
+        KeyBinding::new("ctrl-k ctrl-t", gpui_kit::NoAction, Some("Terminal")),
+    ]);
 }
 
 /// "Ctrl" on Windows and Linux, "Cmd" on macOS, for shortcut hints.

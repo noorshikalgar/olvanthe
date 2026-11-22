@@ -14,6 +14,7 @@ olv-core = { path = "crates/olv-core" }
 olv-drivers = { path = "crates/olv-drivers" }
 olv-sql = { path = "crates/olv-sql" }
 olv-grid = { path = "crates/olv-grid" }
+olv-term = { path = "crates/olv-term" }
 
 gpui-kit = "=0.10.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }

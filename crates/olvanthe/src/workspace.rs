@@ -26,6 +26,7 @@ use uuid::Uuid;
 use crate::actions::*;
 use crate::grid::ResultDelegate;
 use crate::io::{self, Mailbox};
+use crate::terminal_view::TerminalView;
 use crate::{colors, demo, icons};
 
 /// Rows kept in the grid for one statement. More stay on the server.
@@ -133,6 +134,19 @@ pub struct Workspace {
     _ticker: Option<Task<()>>,
     /// `settings.toml`, next to `connections.toml`.
     settings_path: std::path::PathBuf,
+    /// Main-area tabs: the SQL tab first, then terminals.
+    tabs: Vec<MainTab>,
+    active_tab: usize,
+}
+
+enum MainTab {
+    Query,
+    Terminal(Entity<TerminalView>),
+}
+
+/// Where new terminals start: the user's home folder.
+fn dirs_home() -> Option<std::path::PathBuf> {
+    std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(Into::into)
 }
 
 impl Workspace {
@@ -206,6 +220,8 @@ impl Workspace {
             show_output: true,
             _ticker: None,
             settings_path: std::path::PathBuf::new(),
+            tabs: vec![MainTab::Query],
+            active_tab: 0,
         };
         this.settings_path = this
             .store
@@ -883,12 +899,15 @@ impl Workspace {
                 )
                 .on_click(cx.listener(|this, _, w, cx| this.toggle_side(&ToggleSidePanel, w, cx))),
             )
-            .child(item(
-                "act-terminal",
-                icons::terminal(),
-                "Terminal tabs arrive in v0.2",
-                false,
-            ))
+            .child(
+                item(
+                    "act-terminal",
+                    icons::terminal(),
+                    "New terminal (Ctrl+Shift+`)",
+                    matches!(self.tabs.get(self.active_tab), Some(MainTab::Terminal(_))),
+                )
+                .on_click(cx.listener(|this, _, w, cx| this.new_terminal(&NewTerminal, w, cx))),
+            )
             .child(item(
                 "act-tunnels",
                 icons::tunnels(),
@@ -1316,25 +1335,51 @@ impl Workspace {
             })
     }
 
-    fn render_tab_bar(&self) -> impl IntoElement {
+    fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let env = self.active_config().map(|c| c.environment);
-        h_flex()
+        let mut bar = h_flex()
+            .id("tab-bar")
             .h(px(36.))
             .flex_shrink_0()
+            .overflow_x_scroll()
             .bg(colors::bg_panel())
             .border_b_1()
-            .border_color(colors::border())
-            .child(
+            .border_color(colors::border());
+        for (ix, tab) in self.tabs.iter().enumerate() {
+            let active = ix == self.active_tab;
+            let (label, strip, closable): (String, Option<Environment>, bool) = match tab {
+                MainTab::Query => ("query.sql".into(), env, false),
+                MainTab::Terminal(t) => {
+                    let t = t.read(cx);
+                    let mut title = t.title.clone();
+                    if t.exited.is_some() {
+                        title.push_str(" (exited)");
+                    }
+                    (title, None, true)
+                }
+            };
+            let icon = match tab {
+                MainTab::Query => icons::sql_file(),
+                MainTab::Terminal(_) => icons::terminal(),
+            };
+            bar = bar.child(
                 h_flex()
+                    .id(("tab", ix))
                     .relative()
                     .h_full()
-                    .px_4()
-                    .bg(colors::bg_base())
+                    .pl_3()
+                    .pr(px(if closable { 6. } else { 14. }))
+                    .gap_2()
+                    .flex_shrink_0()
+                    .cursor_pointer()
                     .border_r_1()
                     .border_color(colors::border())
                     .text_size(px(13.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .children(env.map(|e| {
+                    .when(active, |d| {
+                        d.bg(colors::bg_base()).font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!active, |d| d.text_color(colors::text_muted()))
+                    .children(strip.map(|e| {
                         div()
                             .absolute()
                             .top_0()
@@ -1343,8 +1388,95 @@ impl Workspace {
                             .h(px(3.))
                             .bg(colors::env(e))
                     }))
-                    .child("query.sql"),
-            )
+                    .child(icon.size(px(13.)))
+                    .child(div().max_w(px(220.)).truncate().child(label))
+                    .when(closable, |d| {
+                        d.child(
+                            Button::new(("close-tab", ix))
+                                .ghost()
+                                .xsmall()
+                                .icon(icons::close())
+                                .tooltip(format!("Close ({}+W)", mod_key()))
+                                .on_click(
+                                    cx.listener(move |this, _, w, cx| this.close_tab(ix, w, cx)),
+                                ),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, w, cx| this.activate_tab(ix, w, cx))),
+            );
+        }
+        bar.child(
+            Button::new("new-terminal")
+                .ghost()
+                .small()
+                .icon(icons::plus())
+                .tooltip(format!("New terminal ({}+Shift+`)", mod_key()))
+                .on_click(cx.listener(|this, _, w, cx| this.new_terminal(&NewTerminal, w, cx))),
+        )
+    }
+
+    // ---- tabs ---------------------------------------------------------------
+
+    fn new_terminal(&mut self, _: &NewTerminal, window: &mut Window, cx: &mut Context<Self>) {
+        let (program, args) = olv_term::default_shell();
+        let title = std::path::Path::new(&program)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| program.clone());
+        let mut opts = olv_term::SpawnOptions::new(program, args);
+        opts.cwd = dirs_home();
+        self.open_terminal(title, opts, window, cx);
+    }
+
+    /// Opens a terminal tab running `opts` and focuses it.
+    pub fn open_terminal(
+        &mut self,
+        title: String,
+        opts: olv_term::SpawnOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.new(|cx| TerminalView::new(title, opts, window, cx));
+        cx.observe(&view, |_, _, cx| cx.notify()).detach();
+        self.tabs.push(MainTab::Terminal(view));
+        self.activate_tab(self.tabs.len() - 1, window, cx);
+    }
+
+    fn activate_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if ix >= self.tabs.len() {
+            return;
+        }
+        self.active_tab = ix;
+        match &self.tabs[ix] {
+            MainTab::Query => self.editor.update(cx, |e, cx| e.focus(window, cx)),
+            MainTab::Terminal(t) => {
+                let handle = t.read(cx).focus_handle(cx);
+                handle.focus(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.tabs.get(ix), Some(MainTab::Terminal(_))) {
+            return; // the SQL tab stays
+        }
+        self.tabs.remove(ix);
+        let next = if self.active_tab >= ix {
+            self.active_tab.saturating_sub(1)
+        } else {
+            self.active_tab
+        };
+        self.activate_tab(next.min(self.tabs.len() - 1), window, cx);
+    }
+
+    fn close_active_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_tab(self.active_tab, window, cx);
+    }
+
+    fn next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
+        let next = (self.active_tab + 1) % self.tabs.len();
+        self.activate_tab(next, window, cx);
     }
 
     fn render_danger(&self, p: &PendingDanger, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1710,6 +1842,11 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_terminal = match self.tabs.get(self.active_tab) {
+            Some(MainTab::Terminal(t)) => Some(t.clone()),
+            _ => None,
+        };
+        let query_active = active_terminal.is_none();
         v_flex()
             .size_full()
             .key_context("Workspace")
@@ -1725,6 +1862,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_form))
             .on_action(cx.listener(Self::focus_editor))
             .on_action(cx.listener(Self::toggle_theme))
+            .on_action(cx.listener(Self::new_terminal))
+            .on_action(cx.listener(Self::close_active_tab))
+            .on_action(cx.listener(Self::next_tab))
             .bg(colors::bg_base())
             .text_color(colors::text())
             .font_family("Inter")
@@ -1750,16 +1890,20 @@ impl Render for Workspace {
                                     v_flex()
                                         .size_full()
                                         .min_w_0()
-                                        .child(self.render_tab_bar())
-                                        .child(self.render_toolbar(cx))
+                                        .child(self.render_tab_bar(cx))
+                                        .when(query_active, |d| d.child(self.render_toolbar(cx)))
                                         .child(
                                             // Drag the divider; Ctrl+J hides the output panel.
                                             v_resizable("editor-split")
                                                 .child(
                                                     resizable_panel().child(
-                                                        Editor::new(&self.editor)
-                                                            .h_full()
-                                                            .bordered(false),
+                                                        match &active_terminal {
+                                                            Some(t) => t.clone().into_any_element(),
+                                                            None => Editor::new(&self.editor)
+                                                                .h_full()
+                                                                .bordered(false)
+                                                                .into_any_element(),
+                                                        },
                                                     ),
                                                 )
                                                 .child(

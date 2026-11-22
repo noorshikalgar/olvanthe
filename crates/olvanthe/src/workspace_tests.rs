@@ -214,3 +214,80 @@ fn theme_toggle_switches_and_saves(cx: &mut TestAppContext) {
     f.cx.simulate_keystrokes("ctrl-k ctrl-t");
     assert_eq!(crate::colors::is_light(), start);
 }
+
+// ---- terminal tabs ----------------------------------------------------------
+
+fn open_cmd(f: &mut Fixture) -> gpui_kit::Entity<crate::terminal_view::TerminalView> {
+    let opts = if cfg!(windows) {
+        olv_term::SpawnOptions::new("cmd.exe", vec!["/Q".into(), "/K".into()])
+    } else {
+        olv_term::SpawnOptions::new("/bin/sh", vec![])
+    };
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| {
+        ws.update(cx, |w, cx| w.open_terminal("cmd".into(), opts, window, cx));
+    });
+    f.ws.read_with(&f.cx, |w, _| match w.tabs.last() {
+        Some(super::MainTab::Terminal(t)) => t.clone(),
+        _ => panic!("terminal tab missing"),
+    })
+}
+
+fn terminal_text(f: &Fixture, t: &gpui_kit::Entity<crate::terminal_view::TerminalView>) -> String {
+    t.read_with(&f.cx, |t, _| t.snapshot().text())
+}
+
+#[gpui::test]
+fn new_terminal_shortcut_opens_a_tab(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    f.cx.simulate_keystrokes("ctrl-shift-`");
+    f.cx.run_until_parked();
+    f.ws.read_with(&f.cx, |w, _| {
+        assert_eq!(w.tabs.len(), 2);
+        assert_eq!(w.active_tab, 1);
+    });
+}
+
+#[gpui::test]
+fn typing_in_a_terminal_reaches_the_shell(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let t = open_cmd(&mut f);
+    f.cx.simulate_keystrokes("e c h o space u i - o k enter");
+    let t2 = t.clone();
+    for _ in 0..600 {
+        f.cx.executor().advance_clock(crate::io::TICK);
+        f.cx.run_until_parked();
+        if terminal_text(&f, &t2).matches("ui-ok").count() >= 2 {
+            break; // the echoed command line and its output
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let text = terminal_text(&f, &t);
+    assert!(text.matches("ui-ok").count() >= 2, "screen was:\n{text}");
+}
+
+#[gpui::test]
+fn shell_keys_do_not_trigger_app_shortcuts(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let _t = open_cmd(&mut f);
+    f.cx.simulate_keystrokes("ctrl-b ctrl-j");
+    f.ws.read_with(&f.cx, |w, _| {
+        assert!(w.show_side, "Ctrl+B belongs to the shell inside a terminal");
+        assert!(
+            w.show_output,
+            "Ctrl+J belongs to the shell inside a terminal"
+        );
+    });
+}
+
+#[gpui::test]
+fn close_terminal_tab(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let _t = open_cmd(&mut f);
+    f.cx.simulate_keystrokes("ctrl-shift-w");
+    f.cx.run_until_parked();
+    f.ws.read_with(&f.cx, |w, _| {
+        assert_eq!(w.tabs.len(), 1);
+        assert_eq!(w.active_tab, 0);
+    });
+}
