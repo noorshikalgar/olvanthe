@@ -15,6 +15,7 @@ actions!(
         ToggleOutputPanel,
         NewConnection,
         FocusEditor,
+        ToggleTheme,
     ]
 );
 
@@ -27,11 +28,17 @@ pub fn bind_keys(cx: &mut App) {
         ($k:literal) => {
             concat!("cmd-", $k)
         };
+        ($a:literal, $b:literal) => {
+            concat!("cmd-", $a, " cmd-", $b)
+        };
     }
     #[cfg(not(target_os = "macos"))]
     macro_rules! m {
         ($k:literal) => {
             concat!("ctrl-", $k)
+        };
+        ($a:literal, $b:literal) => {
+            concat!("ctrl-", $a, " ctrl-", $b)
         };
     }
     for ctx in [None, Some("Input")] {
@@ -46,6 +53,7 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new(m!("j"), ToggleOutputPanel, ctx),
             KeyBinding::new(m!("n"), NewConnection, ctx),
             KeyBinding::new(m!("1"), FocusEditor, ctx),
+            KeyBinding::new(m!("k", "t"), ToggleTheme, ctx),
         ]);
     }
 }

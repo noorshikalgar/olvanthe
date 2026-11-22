@@ -200,3 +200,17 @@ fn panel_toggles(cx: &mut TestAppContext) {
         assert!(!w.show_side);
     });
 }
+
+#[gpui::test]
+fn theme_toggle_switches_and_saves(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let start = crate::colors::is_light();
+    f.cx.simulate_keystrokes("ctrl-k ctrl-t");
+    assert_eq!(crate::colors::is_light(), !start);
+    let path = f.ws.read_with(&f.cx, |w, _| w.settings_path.clone());
+    let saved = olv_core::Settings::load(&path).unwrap();
+    assert_eq!(saved.theme == olv_core::ThemeChoice::Light, !start);
+    // Back to how it was, so other tests see the default.
+    f.cx.simulate_keystrokes("ctrl-k ctrl-t");
+    assert_eq!(crate::colors::is_light(), start);
+}

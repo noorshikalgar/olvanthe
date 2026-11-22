@@ -42,4 +42,6 @@ icons! {
     plug => "plug",
     warning => "triangle-alert",
     error => "circle-x",
+    sun => "sun",
+    moon => "moon",
 }

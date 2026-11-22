@@ -131,6 +131,8 @@ pub struct Workspace {
     show_side: bool,
     show_output: bool,
     _ticker: Option<Task<()>>,
+    /// `settings.toml`, next to `connections.toml`.
+    settings_path: std::path::PathBuf,
 }
 
 impl Workspace {
@@ -203,7 +205,14 @@ impl Workspace {
             show_side: true,
             show_output: true,
             _ticker: None,
+            settings_path: std::path::PathBuf::new(),
         };
+        this.settings_path = this
+            .store
+            .path()
+            .parent()
+            .map(|d| d.join("settings.toml"))
+            .unwrap_or_else(|| "settings.toml".into());
         // Start with the editor focused, so shortcuts work before any click.
         this.editor.update(cx, |e, cx| e.focus(window, cx));
         // Open the first connection so there is something to query right away.
@@ -796,9 +805,12 @@ fn badge(text: &'static str) -> Div {
 }
 
 impl Workspace {
-    fn render_title_bar(&self, _: &mut Context<Self>) -> impl IntoElement {
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let light = colors::is_light();
         TitleBar::new().child(
             h_flex()
+                .w_full()
+                .pr_2()
                 .gap_2()
                 .text_size(px(13.))
                 .child(
@@ -809,8 +821,39 @@ impl Workspace {
                         .border_color(colors::accent()),
                 )
                 .child(div().font_weight(FontWeight::SEMIBOLD).child("Olvanthe"))
-                .child(small_text("· Default workspace")),
+                .child(small_text("· Default workspace"))
+                .child(div().flex_1())
+                .child(
+                    Button::new("theme-toggle")
+                        .ghost()
+                        .small()
+                        .icon(if light { icons::moon() } else { icons::sun() })
+                        .tooltip(format!(
+                            "{} theme ({m}+K {m}+T)",
+                            if light { "Dark" } else { "Light" },
+                            m = mod_key()
+                        ))
+                        .on_click(
+                            cx.listener(|this, _, w, cx| this.toggle_theme(&ToggleTheme, w, cx)),
+                        ),
+                ),
         )
+    }
+
+    fn toggle_theme(&mut self, _: &ToggleTheme, _: &mut Window, cx: &mut Context<Self>) {
+        let light = !colors::is_light();
+        colors::apply(light, cx);
+        let settings = olv_core::Settings {
+            theme: if light {
+                olv_core::ThemeChoice::Light
+            } else {
+                olv_core::ThemeChoice::Dark
+            },
+        };
+        if let Err(e) = settings.save(&self.settings_path) {
+            self.info(Level::Warning, format!("Theme changed but not saved: {e}"));
+        }
+        cx.notify();
     }
 
     fn render_activity_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1681,6 +1724,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_output))
             .on_action(cx.listener(Self::open_form))
             .on_action(cx.listener(Self::focus_editor))
+            .on_action(cx.listener(Self::toggle_theme))
             .bg(colors::bg_base())
             .text_color(colors::text())
             .font_family("Inter")

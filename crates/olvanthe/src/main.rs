@@ -11,17 +11,19 @@ mod io;
 mod runtime;
 mod workspace;
 
-use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
+use olv_core::{Settings, ThemeChoice};
 
 fn main() {
     runtime::init();
+    let settings = olv_core::config_dir()
+        .and_then(|dir| Settings::load(&dir.join("settings.toml")))
+        .unwrap_or_default();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            Theme::change(ThemeMode::Dark, None, cx);
-            Theme::update(cx, colors::apply_to_theme);
+            colors::apply(settings.theme == ThemeChoice::Light, cx);
             actions::bind_keys(cx);
 
             let options = WindowOptions {
