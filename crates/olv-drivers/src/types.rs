@@ -1,0 +1,275 @@
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+
+/// One cell value. Engine types map onto these few shapes; anything else
+/// arrives as text.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
+impl Value {
+    pub fn is_null(&self) -> bool {
+        matches!(self, Value::Null)
+    }
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Value::Null => f.write_str("NULL"),
+            Value::Bool(b) => write!(f, "{b}"),
+            Value::Int(i) => write!(f, "{i}"),
+            Value::Float(x) => write!(f, "{x}"),
+            Value::Text(s) => f.write_str(s),
+            Value::Bytes(b) => {
+                f.write_str("0x")?;
+                for byte in b.iter().take(32) {
+                    write!(f, "{byte:02x}")?;
+                }
+                if b.len() > 32 {
+                    write!(f, "… ({} bytes)", b.len())?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Column {
+    pub name: String,
+    /// Engine type name as the server reports it, e.g. `int8`, `TEXT`.
+    pub type_name: String,
+    /// Numbers are right-aligned in the grid.
+    pub numeric: bool,
+}
+
+impl Column {
+    pub fn new(name: impl Into<String>, type_name: impl Into<String>) -> Self {
+        let type_name = type_name.into();
+        let numeric = is_numeric_type(&type_name);
+        Self {
+            name: name.into(),
+            type_name,
+            numeric,
+        }
+    }
+}
+
+/// True for integer, float and decimal type names across engines.
+pub fn is_numeric_type(type_name: &str) -> bool {
+    let t = type_name.to_ascii_lowercase();
+    [
+        "int", "real", "float", "double", "numeric", "decimal", "money", "serial",
+    ]
+    .iter()
+    .any(|k| t.contains(k))
+        && !t.contains("interval")
+        && !t.contains("point")
+}
+
+/// Receives a statement's output as it streams in.
+pub trait ResultSink: Send {
+    fn columns(&mut self, columns: Vec<Column>);
+    /// Returns `false` to stop: the driver then cancels the statement.
+    fn rows(&mut self, rows: Vec<Vec<Value>>) -> bool;
+}
+
+/// Collects everything in memory. Handy for tests and small queries.
+#[derive(Debug, Default)]
+pub struct CollectSink {
+    pub columns: Vec<Column>,
+    pub rows: Vec<Vec<Value>>,
+    /// Stop after this many rows, when set.
+    pub limit: Option<usize>,
+}
+
+impl ResultSink for CollectSink {
+    fn columns(&mut self, columns: Vec<Column>) {
+        self.columns = columns;
+    }
+    fn rows(&mut self, rows: Vec<Vec<Value>>) -> bool {
+        self.rows.extend(rows);
+        match self.limit {
+            Some(n) if self.rows.len() >= n => {
+                self.rows.truncate(n);
+                false
+            }
+            _ => true,
+        }
+    }
+}
+
+/// What a finished statement reports.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Summary {
+    /// Rows delivered to the sink.
+    pub rows: u64,
+    /// For INSERT, UPDATE, DELETE and similar.
+    pub rows_affected: Option<u64>,
+    pub elapsed: Duration,
+    /// True when the sink asked to stop before the end.
+    pub stopped_early: bool,
+    /// Server notices and warnings raised while it ran.
+    pub notices: Vec<String>,
+}
+
+/// Cancels the statement that is running on a session. Cheap to clone and
+/// safe to call from any thread, including when nothing is running.
+#[derive(Clone)]
+pub struct CancelHandle(Arc<dyn Fn() + Send + Sync>);
+
+impl CancelHandle {
+    pub fn new(f: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Arc::new(f))
+    }
+    pub fn cancel(&self) {
+        (self.0)()
+    }
+}
+
+impl fmt::Debug for CancelHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CancelHandle")
+    }
+}
+
+/// What a driver can do. The UI hides controls for missing capabilities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Capabilities {
+    pub transactions: bool,
+    pub cancel: bool,
+    pub explain: bool,
+    /// Schemas inside a database (PostgreSQL), not just tables (SQLite).
+    pub schemas: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TableKind {
+    Table,
+    View,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableRef {
+    pub schema: Option<String>,
+    pub name: String,
+    pub kind: TableKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorKind {
+    Connect,
+    Query,
+    Cancelled,
+}
+
+/// A driver error, shaped for the results panel: engine code, message,
+/// hint, and where in the statement it happened when the server says.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{message}")]
+pub struct DriverError {
+    pub kind: ErrorKind,
+    pub message: String,
+    pub code: Option<String>,
+    pub detail: Option<String>,
+    pub hint: Option<String>,
+    /// Character offset (0-based) into the statement.
+    pub position: Option<usize>,
+}
+
+impl DriverError {
+    pub fn connect(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Connect, message)
+    }
+    pub fn query(message: impl Into<String>) -> Self {
+        Self::new(ErrorKind::Query, message)
+    }
+    pub fn cancelled() -> Self {
+        Self::new(ErrorKind::Cancelled, "Cancelled")
+    }
+    fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            code: None,
+            detail: None,
+            hint: None,
+            position: None,
+        }
+    }
+}
+
+/// A live connection. One statement runs at a time.
+#[async_trait]
+pub trait Session: Send {
+    fn capabilities(&self) -> Capabilities;
+
+    /// Runs one statement and streams its output into `sink`.
+    async fn execute(
+        &mut self,
+        sql: &str,
+        sink: &mut dyn ResultSink,
+    ) -> Result<Summary, DriverError>;
+
+    fn cancel_handle(&self) -> CancelHandle;
+
+    async fn begin(&mut self) -> Result<(), DriverError>;
+    async fn commit(&mut self) -> Result<(), DriverError>;
+    async fn rollback(&mut self) -> Result<(), DriverError>;
+
+    /// Tables and views, for the schema tree and autocomplete.
+    async fn list_tables(&mut self) -> Result<Vec<TableRef>, DriverError>;
+
+    /// Server name and version, e.g. `PostgreSQL 16.4`.
+    async fn server_version(&mut self) -> Result<String, DriverError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numeric_type_detection() {
+        for t in [
+            "int8",
+            "INTEGER",
+            "numeric(10,2)",
+            "float8",
+            "DOUBLE PRECISION",
+            "bigserial",
+        ] {
+            assert!(is_numeric_type(t), "{t}");
+        }
+        for t in ["text", "interval", "timestamptz", "bool", "point"] {
+            assert!(!is_numeric_type(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn bytes_display_is_short() {
+        let v = Value::Bytes(vec![0xab; 40]);
+        assert!(v.to_string().starts_with("0xabab"));
+        assert!(v.to_string().ends_with("(40 bytes)"));
+    }
+
+    #[test]
+    fn collect_sink_respects_limit() {
+        let mut s = CollectSink {
+            limit: Some(3),
+            ..Default::default()
+        };
+        assert!(s.rows(vec![vec![Value::Int(1)], vec![Value::Int(2)]]));
+        assert!(!s.rows(vec![vec![Value::Int(3)], vec![Value::Int(4)]]));
+        assert_eq!(s.rows.len(), 3);
+    }
+}

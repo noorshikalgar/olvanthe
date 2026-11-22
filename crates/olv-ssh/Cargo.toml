@@ -1,0 +1,9 @@
+[package]
+name = "olv-ssh"
+description = "SSH sessions, jump chains and tunnels (v0.2)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]

@@ -1,0 +1,60 @@
+//! Actions and their default shortcuts (PRD section 6.7).
+
+use gpui_kit::{actions, App, KeyBinding};
+
+actions!(
+    olvanthe,
+    [
+        RunStatement,
+        RunScript,
+        CancelQuery,
+        Commit,
+        Rollback,
+        ToggleCommitMode,
+        ToggleSidePanel,
+        ToggleOutputPanel,
+        NewConnection,
+        FocusEditor,
+    ]
+);
+
+/// The editor binds Ctrl+Enter and Ctrl+. itself, so our bindings are also
+/// registered in its "Input" context. Bindings added later win.
+pub fn bind_keys(cx: &mut App) {
+    // Keystrokes must be 'static; `m!` picks Cmd on macOS and Ctrl elsewhere.
+    #[cfg(target_os = "macos")]
+    macro_rules! m {
+        ($k:literal) => {
+            concat!("cmd-", $k)
+        };
+    }
+    #[cfg(not(target_os = "macos"))]
+    macro_rules! m {
+        ($k:literal) => {
+            concat!("ctrl-", $k)
+        };
+    }
+    for ctx in [None, Some("Input")] {
+        cx.bind_keys([
+            KeyBinding::new(m!("enter"), RunStatement, ctx),
+            KeyBinding::new(m!("shift-enter"), RunScript, ctx),
+            KeyBinding::new(m!("."), CancelQuery, ctx),
+            KeyBinding::new(m!("alt-enter"), Commit, ctx),
+            KeyBinding::new(m!("alt-backspace"), Rollback, ctx),
+            KeyBinding::new(m!("alt-a"), ToggleCommitMode, ctx),
+            KeyBinding::new(m!("b"), ToggleSidePanel, ctx),
+            KeyBinding::new(m!("j"), ToggleOutputPanel, ctx),
+            KeyBinding::new(m!("n"), NewConnection, ctx),
+            KeyBinding::new(m!("1"), FocusEditor, ctx),
+        ]);
+    }
+}
+
+/// "Ctrl" on Windows and Linux, "Cmd" on macOS, for shortcut hints.
+pub fn mod_key() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Cmd"
+    } else {
+        "Ctrl"
+    }
+}

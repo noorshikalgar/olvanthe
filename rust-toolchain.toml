@@ -1,0 +1,4 @@
+[toolchain]
+# GPUI (via gpui-kit 0.10) needs std::hint::cold_path, stable since after 1.93.
+channel = "1.100.0"
+components = ["rustfmt", "clippy"]

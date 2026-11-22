@@ -1,0 +1,18 @@
+[package]
+name = "olvanthe"
+description = "Database client and SSH terminal in one native window"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+gpui-kit = { workspace = true, features = ["tree-sitter-sql"] }
+olv-core.workspace = true
+olv-drivers.workspace = true
+olv-sql.workspace = true
+olv-grid.workspace = true
+tokio.workspace = true
+futures.workspace = true
+uuid.workspace = true
+rusqlite.workspace = true

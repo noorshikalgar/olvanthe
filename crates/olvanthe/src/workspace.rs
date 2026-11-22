@@ -1,0 +1,1669 @@
+//! The main window: title bar, activity bar, connections and schema panel,
+//! SQL editor with its toolbar, the output panel (Results, Messages,
+//! Execution log) and the status bar.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures::channel::mpsc;
+use futures::StreamExt;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
+use gpui_kit::component::table::{DataTable, TableState};
+use gpui_kit::component::{h_flex, v_flex, Disableable, IconName, Sizable, TitleBar};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use olv_core::{
+    CommitMode, ConnectionConfig, ConnectionStore, Engine, Environment, KeyringSecrets, SecretStore,
+};
+use olv_drivers::{
+    CancelHandle, Column, DriverError, ErrorKind, ResultSink, Session, Summary, TableKind,
+    TableRef, Value,
+};
+use tokio::sync::Mutex as AsyncMutex;
+use uuid::Uuid;
+
+use crate::actions::*;
+use crate::grid::ResultDelegate;
+use crate::{colors, demo, runtime::rt};
+
+/// Rows kept in the grid for one statement. More stay on the server.
+const FETCH_LIMIT: usize = 200_000;
+
+type SharedSession = Arc<AsyncMutex<Box<dyn Session>>>;
+
+enum ConnState {
+    Disconnected,
+    Connecting,
+    Connected {
+        session: SharedSession,
+        cancel: CancelHandle,
+        version: String,
+    },
+    Failed(String),
+}
+
+enum RunState {
+    Idle,
+    Running { started: Instant },
+    Done(Summary),
+    Failed(DriverError),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum OutputTab {
+    Results,
+    Messages,
+    Log,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Level {
+    Info,
+    Warning,
+    Error,
+}
+
+struct Message {
+    level: Level,
+    text: String,
+}
+
+struct LogEntry {
+    sql: String,
+    connection: String,
+    ok: bool,
+    detail: String,
+}
+
+/// A statement waiting for the danger guard to be confirmed.
+struct PendingDanger {
+    statements: Vec<String>,
+    message: String,
+    /// On Prod, the connection name must be typed here.
+    confirm: Option<Entity<InputState>>,
+}
+
+struct ConnectionForm {
+    engine: Engine,
+    environment: Environment,
+    name: Entity<InputState>,
+    host: Entity<InputState>,
+    port: Entity<InputState>,
+    database: Entity<InputState>,
+    user: Entity<InputState>,
+    password: Entity<InputState>,
+    path: Entity<InputState>,
+    error: Option<String>,
+}
+
+enum RunEvent {
+    Columns(Vec<Column>),
+    Rows(Vec<Vec<Value>>),
+    StatementDone {
+        sql: String,
+        result: Result<Summary, DriverError>,
+        wrote: bool,
+    },
+    Finished,
+}
+
+pub struct Workspace {
+    focus: FocusHandle,
+    store: ConnectionStore,
+    secrets: Arc<dyn SecretStore>,
+    active: Option<Uuid>,
+    conn: ConnState,
+    tables: Vec<TableRef>,
+    editor: Entity<EditorState>,
+    table: Entity<TableState<ResultDelegate>>,
+    run: RunState,
+    output_tab: OutputTab,
+    messages: Vec<Message>,
+    log: Vec<LogEntry>,
+    commit_mode: CommitMode,
+    tx_open: bool,
+    tx_statements: usize,
+    tx_since: Option<Instant>,
+    pending: Option<PendingDanger>,
+    form: Option<ConnectionForm>,
+    show_side: bool,
+    show_output: bool,
+    _ticker: Option<Task<()>>,
+}
+
+impl Workspace {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut messages = Vec::new();
+        let mut store = match ConnectionStore::load_default() {
+            Ok(s) => s,
+            Err(e) => {
+                messages.push(Message {
+                    level: Level::Error,
+                    text: e.to_string(),
+                });
+                ConnectionStore::load(std::env::temp_dir().join("olvanthe-connections.toml"))
+                    .expect("temp store")
+            }
+        };
+        if let Some(dir) = store.path().parent().map(|p| p.to_path_buf()) {
+            demo::ensure(&mut store, &dir);
+        }
+
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("sql")
+                .line_number(true)
+                .default_value(
+                    "-- Ctrl+Enter runs the statement under the cursor; Ctrl+Shift+Enter runs them all.\n\
+                     select status, count(*) as orders, round(sum(amount), 2) as total\n\
+                     from orders\n\
+                     group by status\n\
+                     order by orders desc;\n\n\
+                     select o.id, o.status, o.amount, c.email, o.created_at\n\
+                     from orders o join customers c on c.id = o.customer_id\n\
+                     order by o.id;\n",
+                )
+        });
+        let table = cx.new(|cx| TableState::new(ResultDelegate::default(), window, cx));
+        let focus = cx.focus_handle();
+
+        let mut this = Self {
+            focus,
+            store,
+            secrets: Arc::new(KeyringSecrets),
+            active: None,
+            conn: ConnState::Disconnected,
+            tables: Vec::new(),
+            editor,
+            table,
+            run: RunState::Idle,
+            output_tab: OutputTab::Results,
+            messages,
+            log: Vec::new(),
+            commit_mode: CommitMode::Auto,
+            tx_open: false,
+            tx_statements: 0,
+            tx_since: None,
+            pending: None,
+            form: None,
+            show_side: true,
+            show_output: true,
+            _ticker: None,
+        };
+        // Open the first connection so there is something to query right away.
+        if let Some(first) = this.store.all().first().map(|c| c.id) {
+            this.connect(first, window, cx);
+        }
+        this
+    }
+
+    fn active_config(&self) -> Option<&ConnectionConfig> {
+        self.active.and_then(|id| self.store.get(id))
+    }
+
+    fn info(&mut self, level: Level, text: impl Into<String>) {
+        self.messages.push(Message {
+            level,
+            text: text.into(),
+        });
+    }
+
+    // ---- connections -------------------------------------------------------
+
+    fn connect(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(config) = self.store.get(id).cloned() else {
+            return;
+        };
+        if self.active == Some(id) && matches!(self.conn, ConnState::Connected { .. }) {
+            return;
+        }
+        if self.tx_open {
+            self.info(
+                Level::Warning,
+                "Commit or roll back the open transaction before switching connections.",
+            );
+            self.output_tab = OutputTab::Messages;
+            cx.notify();
+            return;
+        }
+        self.active = Some(id);
+        self.conn = ConnState::Connecting;
+        self.tables.clear();
+        self.commit_mode = config.commit_mode();
+        let secrets = self.secrets.clone();
+        let handle = rt().spawn(async move {
+            let mut session = olv_drivers::connect(&config, &*secrets).await?;
+            let version = session.server_version().await.unwrap_or_default();
+            let tables = session.list_tables().await.unwrap_or_default();
+            let cancel = session.cancel_handle();
+            Ok::<_, DriverError>((session, version, tables, cancel))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = handle
+                .await
+                .map_err(|e| DriverError::connect(e.to_string()))
+                .and_then(|r| r);
+            let _ = this.update(cx, |this, cx| {
+                if this.active != Some(id) {
+                    return; // the user picked another connection meanwhile
+                }
+                match result {
+                    Ok((session, version, tables, cancel)) => {
+                        this.tables = tables;
+                        this.conn = ConnState::Connected {
+                            session: Arc::new(AsyncMutex::new(session)),
+                            cancel,
+                            version,
+                        };
+                    }
+                    Err(e) => {
+                        this.info(Level::Error, format!("Could not connect: {}", e.message));
+                        this.output_tab = OutputTab::Messages;
+                        this.conn = ConnState::Failed(e.message);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn refresh_tables(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ConnState::Connected { session, .. } = &self.conn else {
+            return;
+        };
+        let session = session.clone();
+        let handle = rt().spawn(async move { session.lock().await.list_tables().await });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(tables)) = handle.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.tables = tables;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    // ---- running SQL -------------------------------------------------------
+
+    fn run_statement(&mut self, _: &RunStatement, window: &mut Window, cx: &mut Context<Self>) {
+        let (text, cursor, selection) = self.editor.read_with(cx, |e, _| {
+            let text = e.value().to_string();
+            let sel = e.selected_range();
+            (text, e.cursor(), sel)
+        });
+        let sql = if selection.start < selection.end && selection.end <= text.len() {
+            text[selection].trim().to_owned()
+        } else {
+            match olv_sql::statement_at(&text, cursor) {
+                Some(s) => s.text(&text).to_owned(),
+                None => return,
+            }
+        };
+        self.start(vec![sql], false, window, cx);
+    }
+
+    fn run_script(&mut self, _: &RunScript, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.editor.read_with(cx, |e, _| e.value().to_string());
+        let stmts: Vec<String> = olv_sql::split(&text)
+            .iter()
+            .map(|s| s.text(&text).to_owned())
+            .collect();
+        if !stmts.is_empty() {
+            self.start(stmts, false, window, cx);
+        }
+    }
+
+    /// Checks the guards, then runs the statements one after another.
+    fn start(
+        &mut self,
+        statements: Vec<String>,
+        confirmed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.run, RunState::Running { .. }) {
+            self.info(
+                Level::Warning,
+                "A statement is still running. Cancel it first (Ctrl+.).",
+            );
+            return;
+        }
+        let ConnState::Connected { session, .. } = &self.conn else {
+            self.info(
+                Level::Warning,
+                "Connect to a database first: pick one on the left.",
+            );
+            self.output_tab = OutputTab::Messages;
+            cx.notify();
+            return;
+        };
+        let session = session.clone();
+        let Some(config) = self.active_config().cloned() else {
+            return;
+        };
+
+        if config.is_read_only() {
+            if let Some(w) = statements.iter().find(|s| !olv_sql::is_read_only(s)) {
+                let first = w.lines().next().unwrap_or_default().to_owned();
+                self.info(
+                    Level::Error,
+                    format!("{} is read-only, so this was not run: {first}", config.name),
+                );
+                self.output_tab = OutputTab::Messages;
+                cx.notify();
+                return;
+            }
+        }
+
+        if !confirmed {
+            if let Some(d) = statements.iter().find_map(|s| olv_sql::classify(s)) {
+                let target = d.target.map(|t| format!(" ({t})")).unwrap_or_default();
+                let confirm = config.environment.requires_typed_confirmation().then(|| {
+                    cx.new(|cx| {
+                        InputState::new(window, cx)
+                            .placeholder(format!("Type {} to confirm", config.name))
+                    })
+                });
+                self.pending = Some(PendingDanger {
+                    statements,
+                    message: format!("{}{target} on {}", d.kind.message(), config.name),
+                    confirm,
+                });
+                self.output_tab = OutputTab::Results;
+                self.show_output = true;
+                cx.notify();
+                return;
+            }
+        }
+        self.pending = None;
+
+        let manual = self.commit_mode == CommitMode::Manual;
+        let mut need_begin = manual && !self.tx_open;
+        self.table.update(cx, |t, cx| {
+            t.delegate_mut().reset(Vec::new());
+            t.refresh(cx);
+        });
+        self.run = RunState::Running {
+            started: Instant::now(),
+        };
+        self.output_tab = OutputTab::Results;
+
+        let (tx, mut rx) = mpsc::unbounded::<RunEvent>();
+        rt().spawn(async move {
+            let mut s = session.lock().await;
+            for sql in statements {
+                let wrote = !olv_sql::is_read_only(&sql);
+                if need_begin && wrote {
+                    if let Err(e) = s.begin().await {
+                        let _ = tx.unbounded_send(RunEvent::StatementDone {
+                            sql,
+                            result: Err(e),
+                            wrote: false,
+                        });
+                        break;
+                    }
+                    need_begin = false;
+                }
+                let mut sink = ChannelSink {
+                    tx: tx.clone(),
+                    sent: 0,
+                };
+                let result = s.execute(&sql, &mut sink).await;
+                let failed = result.is_err();
+                let _ = tx.unbounded_send(RunEvent::StatementDone { sql, result, wrote });
+                if failed {
+                    break;
+                }
+            }
+            let _ = tx.unbounded_send(RunEvent::Finished);
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(ev) = rx.next().await {
+                let done = matches!(ev, RunEvent::Finished);
+                if this
+                    .update_in(cx, |this, window, cx| this.on_run_event(ev, window, cx))
+                    .is_err()
+                    || done
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+
+        // Repaint once a second so the elapsed timer moves while it runs.
+        self._ticker = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            let running = this
+                .update(cx, |this, cx| {
+                    cx.notify();
+                    matches!(this.run, RunState::Running { .. })
+                })
+                .unwrap_or(false);
+            if !running {
+                break;
+            }
+        }));
+        cx.notify();
+    }
+
+    fn on_run_event(&mut self, ev: RunEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match ev {
+            RunEvent::Columns(cols) => self.table.update(cx, |t, cx| {
+                t.delegate_mut().reset(cols);
+                t.refresh(cx);
+            }),
+            RunEvent::Rows(rows) => self.table.update(cx, |t, cx| {
+                t.delegate_mut().push_rows(rows);
+                t.refresh(cx);
+            }),
+            RunEvent::StatementDone { sql, result, wrote } => {
+                let connection = self
+                    .active_config()
+                    .map(|c| c.name.clone())
+                    .unwrap_or_default();
+                match result {
+                    Ok(summary) => {
+                        for n in &summary.notices {
+                            self.info(Level::Info, n.clone());
+                        }
+                        if wrote && self.commit_mode == CommitMode::Manual {
+                            if !self.tx_open {
+                                self.tx_since = Some(Instant::now());
+                            }
+                            self.tx_open = true;
+                            self.tx_statements += 1;
+                        }
+                        if is_ddl(&sql) {
+                            self.refresh_tables(window, cx);
+                        }
+                        self.log.push(LogEntry {
+                            sql,
+                            connection,
+                            ok: true,
+                            detail: summary_line(&summary),
+                        });
+                        self.run = RunState::Done(summary);
+                    }
+                    Err(e) => {
+                        let mut text = match &e.code {
+                            Some(code) => format!("[{code}] {}", e.message),
+                            None => e.message.clone(),
+                        };
+                        if let Some(p) = e.position {
+                            text.push_str(&format!(" (at character {})", p + 1));
+                        }
+                        if let Some(h) = &e.hint {
+                            text.push_str(&format!(". Hint: {h}"));
+                        }
+                        let level = if e.kind == ErrorKind::Cancelled {
+                            Level::Warning
+                        } else {
+                            Level::Error
+                        };
+                        self.info(level, text);
+                        self.log.push(LogEntry {
+                            sql,
+                            connection,
+                            ok: false,
+                            detail: e.message.clone(),
+                        });
+                        self.run = RunState::Failed(e);
+                    }
+                }
+            }
+            RunEvent::Finished => {
+                if matches!(self.run, RunState::Running { .. }) {
+                    self.run = RunState::Idle;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn cancel_query(&mut self, _: &CancelQuery, _: &mut Window, cx: &mut Context<Self>) {
+        if let (RunState::Running { .. }, ConnState::Connected { cancel, .. }) =
+            (&self.run, &self.conn)
+        {
+            cancel.cancel();
+            self.info(Level::Warning, "Cancel requested.");
+            cx.notify();
+        }
+    }
+
+    fn finish_transaction(&mut self, commit: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tx_open {
+            return;
+        }
+        let ConnState::Connected { session, .. } = &self.conn else {
+            return;
+        };
+        let session = session.clone();
+        let n = self.tx_statements;
+        let handle = rt().spawn(async move {
+            let mut s = session.lock().await;
+            if commit {
+                s.commit().await
+            } else {
+                s.rollback().await
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = handle
+                .await
+                .map_err(|e| DriverError::query(e.to_string()))
+                .and_then(|r| r);
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(()) => {
+                        this.tx_open = false;
+                        this.tx_statements = 0;
+                        this.tx_since = None;
+                        let verb = if commit { "Committed" } else { "Rolled back" };
+                        this.info(
+                            Level::Info,
+                            format!("{verb} {n} statement{}.", if n == 1 { "" } else { "s" }),
+                        );
+                    }
+                    Err(e) => this.info(Level::Error, e.message),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn commit(&mut self, _: &Commit, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_transaction(true, window, cx);
+    }
+
+    fn rollback(&mut self, _: &Rollback, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_transaction(false, window, cx);
+    }
+
+    fn toggle_commit_mode(&mut self, _: &ToggleCommitMode, _: &mut Window, cx: &mut Context<Self>) {
+        if self.tx_open {
+            self.info(
+                Level::Warning,
+                "Commit or roll back before switching to auto-commit.",
+            );
+        } else {
+            self.commit_mode = match self.commit_mode {
+                CommitMode::Auto => CommitMode::Manual,
+                CommitMode::Manual => CommitMode::Auto,
+            };
+        }
+        cx.notify();
+    }
+
+    fn insert_and_run(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor
+            .update(cx, |e, cx| e.set_value(sql.clone(), window, cx));
+        self.start(
+            vec![sql.trim_end_matches(';').to_owned()],
+            false,
+            window,
+            cx,
+        );
+    }
+
+    // ---- new connection form ----------------------------------------------
+
+    fn open_form(&mut self, _: &NewConnection, window: &mut Window, cx: &mut Context<Self>) {
+        let field =
+            |placeholder: &str, value: &str, window: &mut Window, cx: &mut Context<Self>| {
+                let (p, v) = (placeholder.to_owned(), value.to_owned());
+                cx.new(|cx| InputState::new(window, cx).placeholder(p).default_value(v))
+            };
+        self.form = Some(ConnectionForm {
+            engine: Engine::Postgres,
+            environment: Environment::Local,
+            name: field("Name, e.g. local-pg", "", window, cx),
+            host: field("Host", "localhost", window, cx),
+            port: field("Port", "5432", window, cx),
+            database: field("Database", "postgres", window, cx),
+            user: field("User", "postgres", window, cx),
+            password: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Password (saved in the OS keychain)")
+                    .masked(true)
+            }),
+            path: field("File path, e.g. C:\\data\\app.sqlite", "", window, cx),
+            error: None,
+        });
+        self.show_side = true;
+        cx.notify();
+    }
+
+    fn save_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = &mut self.form else { return };
+        let read =
+            |e: &Entity<InputState>, cx: &Context<Self>| e.read(cx).value().trim().to_owned();
+        let name = read(&form.name, cx);
+        if name.is_empty() {
+            form.error = Some("Give the connection a name.".into());
+            cx.notify();
+            return;
+        }
+        let mut config = ConnectionConfig::new(name, form.engine);
+        config.environment = form.environment;
+        let password = read(&form.password, cx);
+        match form.engine {
+            Engine::Sqlite => {
+                let path = read(&form.path, cx);
+                if path.is_empty() {
+                    form.error = Some("Enter the SQLite file path.".into());
+                    cx.notify();
+                    return;
+                }
+                config.path = Some(path);
+                config.port = None;
+            }
+            _ => {
+                config.host = Some(read(&form.host, cx)).filter(|s| !s.is_empty());
+                config.port = read(&form.port, cx).parse().ok();
+                config.database = Some(read(&form.database, cx)).filter(|s| !s.is_empty());
+                config.user = Some(read(&form.user, cx)).filter(|s| !s.is_empty());
+            }
+        }
+        if !password.is_empty() {
+            if let Err(e) = self.secrets.set(config.id, &password) {
+                if let Some(f) = &mut self.form {
+                    f.error = Some(e.to_string());
+                }
+                cx.notify();
+                return;
+            }
+        }
+        let id = config.id;
+        if let Err(e) = self.store.upsert(config) {
+            if let Some(f) = &mut self.form {
+                f.error = Some(e.to_string());
+            }
+            cx.notify();
+            return;
+        }
+        self.form = None;
+        self.connect(id, window, cx);
+    }
+}
+
+fn is_ddl(sql: &str) -> bool {
+    let first = sql
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(first.as_str(), "create" | "drop" | "alter")
+}
+
+fn summary_line(s: &Summary) -> String {
+    let ms = s.elapsed.as_secs_f64() * 1000.0;
+    match s.rows_affected {
+        Some(n) if s.rows == 0 => format!("{n} rows affected · {ms:.0} ms"),
+        _ => format!("{} rows · {ms:.0} ms", fmt_count(s.rows)),
+    }
+}
+
+fn fmt_count(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Forwards rows to the UI thread. Stops the statement at [`FETCH_LIMIT`].
+struct ChannelSink {
+    tx: mpsc::UnboundedSender<RunEvent>,
+    sent: usize,
+}
+
+impl ResultSink for ChannelSink {
+    fn columns(&mut self, columns: Vec<Column>) {
+        let _ = self.tx.unbounded_send(RunEvent::Columns(columns));
+    }
+    fn rows(&mut self, mut rows: Vec<Vec<Value>>) -> bool {
+        let room = FETCH_LIMIT - self.sent;
+        let stop = rows.len() >= room;
+        rows.truncate(room);
+        self.sent += rows.len();
+        self.tx.unbounded_send(RunEvent::Rows(rows)).is_ok() && !stop
+    }
+}
+
+// ---- rendering --------------------------------------------------------------
+
+fn small_text(s: impl Into<SharedString>) -> Div {
+    div()
+        .text_size(px(12.))
+        .text_color(colors::text_muted())
+        .child(s.into())
+}
+
+fn env_dot(env: Environment, filled: bool) -> Div {
+    let d = div().size(px(7.)).rounded_full().flex_shrink_0();
+    if filled {
+        d.bg(colors::env(env))
+    } else {
+        d.border_1().border_color(colors::env(env))
+    }
+}
+
+fn badge(text: &'static str) -> Div {
+    div()
+        .w(px(22.))
+        .h(px(16.))
+        .rounded(px(4.))
+        .bg(colors::border())
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(9.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(colors::text_soft())
+        .child(text)
+}
+
+impl Workspace {
+    fn render_title_bar(&self, _: &mut Context<Self>) -> impl IntoElement {
+        TitleBar::new().child(
+            h_flex()
+                .gap_2()
+                .text_size(px(13.))
+                .child(
+                    div()
+                        .size(px(12.))
+                        .rounded_full()
+                        .border_2()
+                        .border_color(colors::accent()),
+                )
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("Olvanthe"))
+                .child(small_text("· Default workspace")),
+        )
+    }
+
+    fn render_activity_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let item = |id: &'static str, icon: IconName, tip: &'static str, active: bool| {
+            Button::new(id)
+                .ghost()
+                .icon(icon)
+                .tooltip(tip)
+                .when(active, |b| b.toggled(true))
+        };
+        v_flex()
+            .w(px(48.))
+            .h_full()
+            .flex_shrink_0()
+            .items_center()
+            .gap_1()
+            .py_2()
+            .bg(colors::bg_panel())
+            .border_r_1()
+            .border_color(colors::border())
+            .child(
+                item(
+                    "act-connections",
+                    IconName::HardDrive,
+                    "Connections (Ctrl+B)",
+                    self.show_side,
+                )
+                .on_click(cx.listener(|this, _, w, cx| this.toggle_side(&ToggleSidePanel, w, cx))),
+            )
+            .child(item(
+                "act-terminal",
+                IconName::SquareTerminal,
+                "Terminal tabs arrive in v0.2",
+                false,
+            ))
+            .child(item(
+                "act-tunnels",
+                IconName::Network,
+                "SSH tunnels arrive in v0.2",
+                false,
+            ))
+            .child(div().flex_1())
+            .child(item("act-settings", IconName::Settings, "Settings", false))
+    }
+
+    fn render_side_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut list = v_flex().gap(px(1.)).px_1p5();
+        for env in [
+            Environment::Prod,
+            Environment::Staging,
+            Environment::Dev,
+            Environment::Local,
+        ] {
+            let conns: Vec<&ConnectionConfig> = self
+                .store
+                .all()
+                .iter()
+                .filter(|c| c.environment == env)
+                .collect();
+            if conns.is_empty() {
+                continue;
+            }
+            list = list.child(
+                h_flex()
+                    .h(px(26.))
+                    .px_2()
+                    .mt_1()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(colors::text_muted())
+                    .child(env.label()),
+            );
+            for c in conns {
+                let id = c.id;
+                let active = self.active == Some(id);
+                let connected = active && matches!(self.conn, ConnState::Connected { .. });
+                let connecting = active && matches!(self.conn, ConnState::Connecting);
+                list = list.child(
+                    h_flex()
+                        .id(SharedString::from(format!("conn-{id}")))
+                        .h(px(28.))
+                        .pl(px(20.))
+                        .pr_2()
+                        .gap_2()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .text_size(px(13.))
+                        .when(active, |d| d.bg(colors::bg_selected()))
+                        .hover(|d| d.bg(colors::bg_elevated()))
+                        .child(env_dot(c.environment, connected))
+                        .child(badge(c.engine.badge()))
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
+                                .child(c.name.clone()),
+                        )
+                        .when(connecting, |d| d.child(small_text("connecting…")))
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| this.connect(id, window, cx)),
+                        ),
+                );
+            }
+        }
+
+        let mut schema = v_flex().px_1p5().text_size(px(12.5));
+        if let Some(cfg) = self.active_config() {
+            if matches!(self.conn, ConnState::Connected { .. }) {
+                for t in &self.tables {
+                    let qualified = match &t.schema {
+                        Some(s) if s != "public" && s != "main" => format!("{s}.{}", t.name),
+                        _ => t.name.clone(),
+                    };
+                    let sql = format!("select * from {qualified} limit 100;");
+                    schema = schema.child(
+                        h_flex()
+                            .id(SharedString::from(format!("tbl-{qualified}")))
+                            .h(px(24.))
+                            .px_2()
+                            .gap_2()
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .hover(|d| d.bg(colors::bg_elevated()))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(colors::text_muted())
+                                    .w(px(28.))
+                                    .child(if t.kind == TableKind::View {
+                                        "view"
+                                    } else {
+                                        "table"
+                                    }),
+                            )
+                            .child(div().truncate().child(qualified.clone()))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.insert_and_run(sql.clone(), window, cx)
+                            })),
+                    );
+                }
+                if self.tables.is_empty() {
+                    schema = schema.child(div().px_2().child(small_text("No tables yet.")));
+                }
+            } else {
+                let _ = cfg;
+            }
+        }
+
+        v_flex()
+            .w(px(280.))
+            .h_full()
+            .flex_shrink_0()
+            .bg(colors::bg_panel())
+            .border_r_1()
+            .border_color(colors::border())
+            .child(
+                h_flex()
+                    .h(px(36.))
+                    .pl(px(14.))
+                    .pr_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors::text_muted())
+                            .child("CONNECTIONS"),
+                    )
+                    .child(
+                        Button::new("new-conn")
+                            .ghost()
+                            .small()
+                            .icon(IconName::Plus)
+                            .tooltip(format!("New connection ({}+N)", mod_key()))
+                            .on_click(
+                                cx.listener(|this, _, w, cx| this.open_form(&NewConnection, w, cx)),
+                            ),
+                    ),
+            )
+            .when_some(self.form.as_ref(), |d, f| {
+                d.child(self.render_form(f, window, cx))
+            })
+            .child(list)
+            .child(
+                v_flex()
+                    .mt_3()
+                    .flex_1()
+                    .min_h_0()
+                    .border_t_1()
+                    .border_color(colors::border())
+                    .child(
+                        h_flex().h(px(36.)).px(px(14.)).child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(colors::text_muted())
+                                .child(match self.active_config() {
+                                    Some(c) => format!("SCHEMA · {}", c.name.to_uppercase()),
+                                    None => "SCHEMA".into(),
+                                }),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .id("schema-scroll")
+                            .flex_1()
+                            .overflow_y_scroll()
+                            .child(schema),
+                    ),
+            )
+    }
+
+    fn render_form(
+        &self,
+        f: &ConnectionForm,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let engine_btn = |id: &'static str, e: Engine, label: &'static str| {
+            Button::new(id)
+                .small()
+                .label(label)
+                .when(f.engine == e, |b| b.primary())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(form) = &mut this.form {
+                        form.engine = e;
+                    }
+                    cx.notify();
+                }))
+        };
+        let env_btn = |e: Environment| {
+            Button::new(SharedString::from(format!("env-{}", e.label())))
+                .small()
+                .label(e.label())
+                .when(f.environment == e, |b| b.primary())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(form) = &mut this.form {
+                        form.environment = e;
+                    }
+                    cx.notify();
+                }))
+        };
+        let sqlite = f.engine == Engine::Sqlite;
+        v_flex()
+            .mx_2()
+            .mb_2()
+            .p_2()
+            .gap_2()
+            .rounded(px(8.))
+            .bg(colors::bg_elevated())
+            .border_1()
+            .border_color(colors::border())
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("New connection"),
+            )
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(engine_btn("eng-pg", Engine::Postgres, "PostgreSQL"))
+                    .child(engine_btn("eng-sqlite", Engine::Sqlite, "SQLite")),
+            )
+            .child(Input::new(&f.name).small())
+            .when(sqlite, |d| d.child(Input::new(&f.path).small()))
+            .when(!sqlite, |d| {
+                d.child(
+                    h_flex()
+                        .gap_1()
+                        .child(div().flex_1().child(Input::new(&f.host).small()))
+                        .child(div().w(px(64.)).child(Input::new(&f.port).small())),
+                )
+                .child(Input::new(&f.database).small())
+                .child(Input::new(&f.user).small())
+                .child(Input::new(&f.password).small())
+            })
+            .child(small_text("Environment"))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(env_btn(Environment::Local))
+                    .child(env_btn(Environment::Dev))
+                    .child(env_btn(Environment::Staging))
+                    .child(env_btn(Environment::Prod)),
+            )
+            .when(f.environment == Environment::Prod, |d| {
+                d.child(small_text("Prod opens read-only with manual commit."))
+            })
+            .when_some(f.error.clone(), |d, e| {
+                d.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(colors::error_text())
+                        .child(e),
+                )
+            })
+            .child(
+                h_flex()
+                    .gap_1()
+                    .justify_end()
+                    .child(Button::new("form-cancel").small().label("Cancel").on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.form = None;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        Button::new("form-save")
+                            .small()
+                            .primary()
+                            .label("Save and connect")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.save_form(window, cx)),
+                            ),
+                    ),
+            )
+    }
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let cfg = self.active_config();
+        let prod = cfg.is_some_and(|c| c.environment == Environment::Prod);
+        let running = matches!(self.run, RunState::Running { .. });
+        let manual = self.commit_mode == CommitMode::Manual;
+        let m = mod_key();
+        h_flex()
+            .min_h(px(36.))
+            .flex_shrink_0()
+            .flex_wrap()
+            .gap_1p5()
+            .px_2()
+            .py_1()
+            .border_b_1()
+            .border_color(colors::border())
+            .when(prod, |d| d.bg(colors::prod_tint()))
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .px_2()
+                    .h(px(24.))
+                    .rounded(px(5.))
+                    .bg(colors::bg_base())
+                    .border_1()
+                    .border_color(colors::border())
+                    .text_size(px(12.5))
+                    .children(cfg.map(|c| env_dot(c.environment, true)))
+                    .child(
+                        cfg.map(|c| c.name.clone())
+                            .unwrap_or_else(|| "No connection".into()),
+                    ),
+            )
+            .child(div().w(px(1.)).h(px(16.)).bg(colors::border()))
+            .when(!running, |d| {
+                d.child(
+                    Button::new("run")
+                        .primary()
+                        .small()
+                        .icon(IconName::Play)
+                        .label("Run")
+                        .tooltip(format!("Run statement ({m}+Enter)"))
+                        .on_click(
+                            cx.listener(|this, _, w, cx| this.run_statement(&RunStatement, w, cx)),
+                        ),
+                )
+                .child(small_text(format!("{m}+Enter")))
+                .child(
+                    Button::new("run-script")
+                        .small()
+                        .label("Run script")
+                        .tooltip(format!("Run all statements ({m}+Shift+Enter)"))
+                        .on_click(cx.listener(|this, _, w, cx| this.run_script(&RunScript, w, cx))),
+                )
+            })
+            .when(running, |d| {
+                d.child(
+                    Button::new("cancel")
+                        .danger()
+                        .small()
+                        .icon(IconName::Square)
+                        .label("Cancel")
+                        .tooltip(format!("Cancel query ({m}+.)"))
+                        .on_click(
+                            cx.listener(|this, _, w, cx| this.cancel_query(&CancelQuery, w, cx)),
+                        ),
+                )
+            })
+            .child(div().w(px(1.)).h(px(16.)).bg(colors::border()))
+            .child(
+                Button::new("commit-mode")
+                    .small()
+                    .label(if manual {
+                        "Manual commit"
+                    } else {
+                        "Auto-commit"
+                    })
+                    .tooltip(format!("Switch commit mode ({m}+Alt+A)"))
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.toggle_commit_mode(&ToggleCommitMode, w, cx)
+                    })),
+            )
+            .when(self.tx_open, |d| {
+                d.child(
+                    Button::new("commit")
+                        .success()
+                        .small()
+                        .icon(IconName::Check)
+                        .label("Commit")
+                        .tooltip(format!("Commit ({m}+Alt+Enter)"))
+                        .on_click(cx.listener(|this, _, w, cx| this.commit(&Commit, w, cx))),
+                )
+                .child(
+                    Button::new("rollback")
+                        .small()
+                        .icon(IconName::Undo2)
+                        .label("Rollback")
+                        .tooltip(format!("Rollback ({m}+Alt+Backspace)"))
+                        .on_click(cx.listener(|this, _, w, cx| this.rollback(&Rollback, w, cx))),
+                )
+            })
+            .child(div().flex_1())
+            .when(cfg.is_some_and(|c| c.is_read_only()), |d| {
+                d.child(small_text("Read-only"))
+            })
+            .when(prod, |d| {
+                d.child(
+                    div()
+                        .px_2()
+                        .h(px(20.))
+                        .flex()
+                        .items_center()
+                        .rounded(px(4.))
+                        .bg(colors::error_soft())
+                        .border_1()
+                        .border_color(colors::error())
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(colors::error_text())
+                        .child("PROD"),
+                )
+            })
+    }
+
+    fn render_tab_bar(&self) -> impl IntoElement {
+        let env = self.active_config().map(|c| c.environment);
+        h_flex()
+            .h(px(36.))
+            .flex_shrink_0()
+            .bg(colors::bg_panel())
+            .border_b_1()
+            .border_color(colors::border())
+            .child(
+                h_flex()
+                    .relative()
+                    .h_full()
+                    .px_4()
+                    .bg(colors::bg_base())
+                    .border_r_1()
+                    .border_color(colors::border())
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .children(env.map(|e| {
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .h(px(3.))
+                            .bg(colors::env(e))
+                    }))
+                    .child("query.sql"),
+            )
+    }
+
+    fn render_danger(&self, p: &PendingDanger, cx: &mut Context<Self>) -> impl IntoElement {
+        let name = self
+            .active_config()
+            .map(|c| c.name.clone())
+            .unwrap_or_default();
+        let typed_ok = match &p.confirm {
+            Some(input) => input.read(cx).value().trim() == name,
+            None => true,
+        };
+        let m = mod_key();
+        v_flex()
+            .m_2()
+            .p_3()
+            .gap_2()
+            .rounded(px(8.))
+            .bg(colors::error_soft())
+            .border_1()
+            .border_color(colors::error())
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_color(colors::error_text())
+                            .child(IconName::TriangleAlert),
+                    )
+                    .child(
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(p.message.clone()),
+                    ),
+            )
+            .child(
+                div()
+                    .font_family("JetBrains Mono")
+                    .text_size(px(12.5))
+                    .text_color(colors::text_soft())
+                    .children(
+                        p.statements
+                            .iter()
+                            .take(3)
+                            .map(|s| div().truncate().child(s.clone())),
+                    ),
+            )
+            .when_some(p.confirm.as_ref(), |d, input| {
+                d.child(div().w(px(320.)).child(Input::new(input).small()))
+            })
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("danger-cancel")
+                            .small()
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.pending = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("danger-run")
+                            .danger()
+                            .small()
+                            .label("Run anyway")
+                            .disabled(!typed_ok)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if let Some(p) = this.pending.take() {
+                                    this.start(p.statements, true, window, cx);
+                                }
+                            })),
+                    )
+                    .child(small_text(format!(
+                        "Nothing has run yet. Cancel keeps it that way · Esc · {m}+."
+                    ))),
+            )
+    }
+
+    fn render_output(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab = |id: &'static str, label: String, t: OutputTab| {
+            let active = self.output_tab == t;
+            h_flex()
+                .id(id)
+                .h_full()
+                .px_3()
+                .gap_1p5()
+                .cursor_pointer()
+                .border_r_1()
+                .border_color(colors::border())
+                .text_size(px(13.))
+                .when(active, |d| {
+                    d.bg(colors::bg_base())
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .border_b_2()
+                        .border_color(colors::accent())
+                })
+                .when(!active, |d| d.text_color(colors::text_soft()))
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.output_tab = t;
+                    cx.notify();
+                }))
+        };
+        let errors = self
+            .messages
+            .iter()
+            .filter(|m| m.level == Level::Error)
+            .count();
+        let msg_label = if errors > 0 {
+            format!("Messages ({errors})")
+        } else {
+            "Messages".into()
+        };
+
+        let body: AnyElement = match self.output_tab {
+            OutputTab::Results => match &self.run {
+                RunState::Failed(e) if self.table.read(cx).delegate().result.columns.is_empty() => {
+                    v_flex()
+                        .p_3()
+                        .gap_1()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .text_color(colors::error_text())
+                                .child(IconName::CircleX)
+                                .child(e.code.clone().unwrap_or_else(|| "Error".into())),
+                        )
+                        .child(div().text_size(px(13.)).child(e.message.clone()))
+                        .when_some(e.detail.clone(), |d, x| d.child(small_text(x)))
+                        .when_some(e.hint.clone(), |d, x| {
+                            d.child(small_text(format!("Hint: {x}")))
+                        })
+                        .into_any_element()
+                }
+                RunState::Done(s)
+                    if s.rows == 0 && self.table.read(cx).delegate().result.columns.is_empty() =>
+                {
+                    div()
+                        .p_3()
+                        .text_size(px(13.))
+                        .text_color(colors::ok_text())
+                        .child(format!("Query OK · {}", summary_line(s)))
+                        .into_any_element()
+                }
+                RunState::Idle if self.table.read(cx).delegate().result.columns.is_empty() => div()
+                    .p_3()
+                    .child(small_text(format!(
+                        "Run a query with {}+Enter. Results show up here as they stream in.",
+                        mod_key()
+                    )))
+                    .into_any_element(),
+                _ => DataTable::new(&self.table)
+                    .small()
+                    .stripe(true)
+                    .bordered(false)
+                    .into_any_element(),
+            },
+            OutputTab::Messages => v_flex()
+                .id("messages")
+                .p_2()
+                .gap_1()
+                .overflow_y_scroll()
+                .text_size(px(12.5))
+                .children(self.messages.iter().rev().map(|m| {
+                    let color = match m.level {
+                        Level::Info => colors::text_soft(),
+                        Level::Warning => colors::warn(),
+                        Level::Error => colors::error_text(),
+                    };
+                    div().text_color(color).child(m.text.clone())
+                }))
+                .into_any_element(),
+            OutputTab::Log => v_flex()
+                .id("log")
+                .p_2()
+                .gap_1()
+                .overflow_y_scroll()
+                .text_size(px(12.5))
+                .children(self.log.iter().rev().map(|l| {
+                    h_flex()
+                        .gap_3()
+                        .child(
+                            div()
+                                .w(px(14.))
+                                .text_color(if l.ok {
+                                    colors::ok_text()
+                                } else {
+                                    colors::error_text()
+                                })
+                                .child(if l.ok { "✓" } else { "✕" }),
+                        )
+                        .child(
+                            div()
+                                .w(px(120.))
+                                .truncate()
+                                .text_color(colors::text_muted())
+                                .child(l.connection.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .font_family("JetBrains Mono")
+                                .child(l.sql.lines().next().unwrap_or_default().to_owned()),
+                        )
+                        .child(
+                            div()
+                                .text_color(colors::text_muted())
+                                .child(l.detail.clone()),
+                        )
+                }))
+                .into_any_element(),
+        };
+
+        let rows_shown = self.table.read(cx).delegate().result.rows.len() as u64;
+        let footer = match &self.run {
+            RunState::Running { started } => format!(
+                "Running · {:.1} s · {} rows so far",
+                started.elapsed().as_secs_f32(),
+                fmt_count(rows_shown)
+            ),
+            RunState::Done(s) => {
+                let mut t = summary_line(s);
+                if s.stopped_early {
+                    t.push_str(&format!(
+                        " · stopped at {} rows",
+                        fmt_count(FETCH_LIMIT as u64)
+                    ));
+                }
+                t
+            }
+            RunState::Failed(e) if e.kind == ErrorKind::Cancelled => "Cancelled".into(),
+            RunState::Failed(_) => "Failed · see Messages".into(),
+            RunState::Idle => String::new(),
+        };
+
+        v_flex()
+            .h(px(360.))
+            .flex_shrink_0()
+            .border_t_1()
+            .border_color(colors::border())
+            .child(
+                h_flex()
+                    .h(px(34.))
+                    .flex_shrink_0()
+                    .bg(colors::bg_panel())
+                    .border_b_1()
+                    .border_color(colors::border())
+                    .child(tab("tab-results", "Results".into(), OutputTab::Results))
+                    .child(tab("tab-messages", msg_label, OutputTab::Messages))
+                    .child(tab("tab-log", "Execution log".into(), OutputTab::Log))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .pr_3()
+                            .child(small_text(format!("Toggle panel {}+J", mod_key()))),
+                    ),
+            )
+            .when_some(self.pending.as_ref(), |d, p| {
+                d.child(self.render_danger(p, cx))
+            })
+            .child(div().flex_1().min_h_0().child(body))
+            .child(
+                h_flex()
+                    .h(px(26.))
+                    .flex_shrink_0()
+                    .px_3()
+                    .bg(colors::bg_panel())
+                    .border_t_1()
+                    .border_color(colors::border())
+                    .child(small_text(footer)),
+            )
+    }
+
+    fn render_status_bar(&self) -> impl IntoElement {
+        let cfg = self.active_config();
+        let conn_text = match (&self.conn, cfg) {
+            (ConnState::Connected { version, .. }, Some(c)) => {
+                format!("{} · {version}", c.display_target())
+            }
+            (ConnState::Connecting, Some(c)) => format!("Connecting to {}…", c.name),
+            (ConnState::Failed(reason), Some(c)) => format!("{} · not connected: {reason}", c.name),
+            _ => "Not connected".into(),
+        };
+        h_flex()
+            .h(px(26.))
+            .flex_shrink_0()
+            .gap_4()
+            .px_3()
+            .bg(colors::bg_panel())
+            .border_t_1()
+            .border_color(colors::border())
+            .text_size(px(12.))
+            .text_color(colors::text_soft())
+            .children(cfg.map(|c| {
+                h_flex()
+                    .gap_1p5()
+                    .child(env_dot(
+                        c.environment,
+                        matches!(self.conn, ConnState::Connected { .. }),
+                    ))
+                    .child(div().text_color(colors::text()).child(c.name.clone()))
+                    .when(c.environment == Environment::Prod, |d| {
+                        d.child(
+                            div()
+                                .text_color(colors::error_text())
+                                .font_weight(FontWeight::BOLD)
+                                .child("PROD"),
+                        )
+                    })
+            }))
+            .child(if self.commit_mode == CommitMode::Manual {
+                "Manual commit"
+            } else {
+                "Auto-commit"
+            })
+            .when(self.tx_open, |d| {
+                let mins = self
+                    .tx_since
+                    .map(|t| t.elapsed().as_secs() / 60)
+                    .unwrap_or(0);
+                d.child(
+                    h_flex()
+                        .gap_1p5()
+                        .px_2()
+                        .h(px(18.))
+                        .rounded_full()
+                        .bg(colors::warn_soft())
+                        .text_color(colors::warn())
+                        .child(format!(
+                            "Transaction open · {} statement{} · {mins} min",
+                            self.tx_statements,
+                            if self.tx_statements == 1 { "" } else { "s" }
+                        )),
+                )
+            })
+            .child(div().flex_1())
+            .child(div().text_color(colors::text_muted()).child(conn_text))
+    }
+
+    fn toggle_side(&mut self, _: &ToggleSidePanel, _: &mut Window, cx: &mut Context<Self>) {
+        self.show_side = !self.show_side;
+        cx.notify();
+    }
+
+    fn toggle_output(&mut self, _: &ToggleOutputPanel, _: &mut Window, cx: &mut Context<Self>) {
+        self.show_output = !self.show_output;
+        cx.notify();
+    }
+
+    fn focus_editor(&mut self, _: &FocusEditor, window: &mut Window, cx: &mut Context<Self>) {
+        self.editor.update(cx, |e, cx| e.focus(window, cx));
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .size_full()
+            .key_context("Workspace")
+            .track_focus(&self.focus)
+            .on_action(cx.listener(Self::run_statement))
+            .on_action(cx.listener(Self::run_script))
+            .on_action(cx.listener(Self::cancel_query))
+            .on_action(cx.listener(Self::commit))
+            .on_action(cx.listener(Self::rollback))
+            .on_action(cx.listener(Self::toggle_commit_mode))
+            .on_action(cx.listener(Self::toggle_side))
+            .on_action(cx.listener(Self::toggle_output))
+            .on_action(cx.listener(Self::open_form))
+            .on_action(cx.listener(Self::focus_editor))
+            .bg(colors::bg_base())
+            .text_color(colors::text())
+            .font_family("Inter")
+            .child(self.render_title_bar(cx))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.render_activity_bar(cx))
+                    .when(self.show_side, |d| {
+                        d.child(self.render_side_panel(window, cx))
+                    })
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(self.render_tab_bar())
+                            .child(self.render_toolbar(cx))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .child(Editor::new(&self.editor).h_full().bordered(false)),
+                            )
+                            .when(self.show_output, |d| d.child(self.render_output(cx))),
+                    ),
+            )
+            .child(self.render_status_bar())
+    }
+}

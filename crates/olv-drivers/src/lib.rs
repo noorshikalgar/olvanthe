@@ -1,0 +1,43 @@
+//! One interface for every database engine.
+//!
+//! A [`Session`] runs one statement at a time and streams its rows into a
+//! [`ResultSink`] in batches, so the grid can show the first rows while the
+//! rest are still arriving. Each running statement can be cancelled through a
+//! [`CancelHandle`] from any thread.
+
+mod types;
+
+#[cfg(feature = "postgres")]
+pub mod postgres;
+#[cfg(feature = "sqlite")]
+pub mod sqlite;
+
+pub use types::*;
+
+use olv_core::{ConnectionConfig, Engine, SecretStore};
+
+/// Opens a session for a saved connection. Must be called inside a Tokio runtime.
+pub async fn connect(
+    config: &ConnectionConfig,
+    secrets: &dyn SecretStore,
+) -> Result<Box<dyn Session>, DriverError> {
+    let session: Box<dyn Session> = match config.engine {
+        #[cfg(feature = "sqlite")]
+        Engine::Sqlite => Box::new(sqlite::SqliteSession::open(config).await?),
+        #[cfg(feature = "postgres")]
+        Engine::Postgres => {
+            let password = secrets
+                .get(config.id)
+                .map_err(|e| DriverError::connect(e.to_string()))?;
+            Box::new(postgres::PgSession::connect(config, password.as_deref()).await?)
+        }
+        other => {
+            let _ = secrets;
+            return Err(DriverError::connect(format!(
+                "{} is not supported yet (planned for a later milestone)",
+                other.label()
+            )));
+        }
+    };
+    Ok(session)
+}
