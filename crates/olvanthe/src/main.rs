@@ -7,6 +7,7 @@ mod colors;
 mod demo;
 mod grid;
 mod icons;
+mod io;
 mod runtime;
 mod workspace;
 

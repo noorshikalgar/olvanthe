@@ -1,0 +1,202 @@
+//! Headless UI tests: a real Workspace in a test window, driven by key
+//! presses, against a temporary SQLite database.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui_kit::{Entity, TestAppContext, VisualTestContext};
+use olv_core::{CommitMode, ConnectionConfig, ConnectionStore, Environment, MemorySecrets};
+
+// Explicit imports: a glob from the parent would bring GPUI's `test` macro
+// into scope and shadow the built-in `#[test]` that `#[gpui::test]` emits.
+use super::{ConnState, Level, RunState, Workspace};
+
+struct Fixture {
+    ws: Entity<Workspace>,
+    cx: VisualTestContext,
+    db: std::path::PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+fn setup(cx: &mut TestAppContext, env: Environment) -> Fixture {
+    crate::runtime::init();
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::actions::bind_keys(cx);
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("t.sqlite");
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "create table items (id integer primary key, name text);
+         insert into items (name) values ('a'), ('b'), ('c');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut store = ConnectionStore::load(dir.path().join("connections.toml")).unwrap();
+    let mut c = ConnectionConfig::sqlite("test-db", db.to_string_lossy());
+    c.environment = env;
+    c.read_only = Some(false);
+    store.upsert(c).unwrap();
+
+    let (ws, vcx) = cx.add_window_view(|window, cx| {
+        Workspace::with_store(store, Arc::new(MemorySecrets::default()), window, cx)
+    });
+    let mut f = Fixture {
+        ws,
+        cx: vcx.clone(),
+        db,
+        _dir: dir,
+    };
+    wait(&mut f, "connected", |w| {
+        matches!(w.conn, ConnState::Connected { .. })
+    });
+    f
+}
+
+/// Runs the UI until `done` holds, letting the Tokio runtime work in between.
+fn wait(f: &mut Fixture, what: &str, done: impl Fn(&Workspace) -> bool) {
+    for _ in 0..300 {
+        // The UI checks Tokio's results on a timer, and test timers run on a
+        // fake clock: move it one tick, then let the UI catch up.
+        f.cx.executor().advance_clock(crate::io::TICK);
+        f.cx.run_until_parked();
+        if f.ws.read_with(&f.cx, |w, _| done(w)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("timed out waiting for: {what}");
+}
+
+fn set_sql(f: &mut Fixture, sql: &str) {
+    let editor = f.ws.read_with(&f.cx, |w, _| w.editor.clone());
+    f.cx.update(|window, cx| {
+        editor.update(cx, |e, cx| e.set_value(sql.to_owned(), window, cx));
+    });
+    // Ctrl+1 focuses the editor, so the keys below go through its "Input" context.
+    f.cx.simulate_keystrokes("ctrl-1");
+}
+
+fn finished(w: &Workspace) -> bool {
+    matches!(w.run, RunState::Done(_) | RunState::Failed(_))
+}
+
+fn rows(f: &Fixture) -> usize {
+    f.ws.read_with(&f.cx, |w, cx| w.table.read(cx).delegate().result.rows.len())
+}
+
+fn count_items(f: &Fixture) -> i64 {
+    let conn = rusqlite::Connection::open(&f.db).unwrap();
+    conn.query_row("select count(*) from items", [], |r| r.get(0))
+        .unwrap()
+}
+
+#[gpui::test]
+fn ctrl_enter_runs_the_statement_in_the_editor(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    set_sql(&mut f, "select * from items order by id");
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "query finished", finished);
+    assert_eq!(rows(&f), 3);
+    f.ws.read_with(&f.cx, |w, _| {
+        assert_eq!(w.log.len(), 1);
+        assert!(w.log[0].ok);
+    });
+}
+
+#[gpui::test]
+fn ctrl_shift_enter_runs_the_whole_script(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    set_sql(
+        &mut f,
+        "insert into items (name) values ('d');\nselect * from items;",
+    );
+    f.cx.simulate_keystrokes("ctrl-shift-enter");
+    wait(&mut f, "script finished", |w| {
+        w.log.len() == 2 && finished(w)
+    });
+    assert_eq!(rows(&f), 4);
+    assert_eq!(count_items(&f), 4);
+}
+
+#[gpui::test]
+fn errors_go_to_messages(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    set_sql(&mut f, "select * from missing_table");
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "query failed", |w| {
+        matches!(w.run, RunState::Failed(_))
+    });
+    f.ws.read_with(&f.cx, |w, _| {
+        assert!(w
+            .messages
+            .iter()
+            .any(|m| m.level == Level::Error && m.text.contains("missing_table")));
+    });
+}
+
+#[gpui::test]
+fn danger_guard_stops_delete_without_where(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    set_sql(&mut f, "delete from items");
+    f.cx.simulate_keystrokes("ctrl-enter");
+    f.cx.run_until_parked();
+    f.ws.read_with(&f.cx, |w, _| {
+        let p = w.pending.as_ref().expect("danger guard should be showing");
+        assert!(p.message.contains("DELETE without WHERE"));
+        assert!(p.confirm.is_none(), "Local needs a click, not a typed name");
+    });
+    assert_eq!(count_items(&f), 3, "nothing may run before confirming");
+}
+
+#[gpui::test]
+fn prod_danger_guard_asks_for_the_name(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Prod);
+    set_sql(&mut f, "delete from items");
+    f.cx.simulate_keystrokes("ctrl-enter");
+    f.cx.run_until_parked();
+    f.ws.read_with(&f.cx, |w, _| {
+        assert!(w
+            .pending
+            .as_ref()
+            .and_then(|p| p.confirm.as_ref())
+            .is_some());
+    });
+    assert_eq!(count_items(&f), 3);
+}
+
+#[gpui::test]
+fn manual_commit_and_rollback_shortcuts(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    f.cx.simulate_keystrokes("ctrl-alt-a"); // switch to manual commit
+    assert!(f
+        .ws
+        .read_with(&f.cx, |w, _| w.commit_mode == CommitMode::Manual));
+
+    set_sql(&mut f, "insert into items (name) values ('x')");
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "insert finished", |w| finished(w) && w.tx_open);
+    f.cx.simulate_keystrokes("ctrl-alt-backspace");
+    wait(&mut f, "rolled back", |w| !w.tx_open);
+    assert_eq!(count_items(&f), 3);
+
+    set_sql(&mut f, "insert into items (name) values ('y')");
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "insert finished", |w| w.tx_open && w.log.len() == 2);
+    f.cx.simulate_keystrokes("ctrl-alt-enter");
+    wait(&mut f, "committed", |w| !w.tx_open);
+    assert_eq!(count_items(&f), 4);
+}
+
+#[gpui::test]
+fn panel_toggles(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    f.cx.simulate_keystrokes("ctrl-1 ctrl-j ctrl-b");
+    f.ws.read_with(&f.cx, |w, _| {
+        assert!(!w.show_output);
+        assert!(!w.show_side);
+    });
+}

@@ -16,3 +16,11 @@ tokio.workspace = true
 futures.workspace = true
 uuid.workspace = true
 rusqlite.workspace = true
+
+[dev-dependencies]
+# GPUI test support for the default backend (gpui-kit's own test-support
+# feature also pulls gpui-fast, which does not resolve on crates.io today).
+gpui = { package = "gpui-pre", version = "=0.3.12", features = ["test-support"] }
+tempfile = "3"
+# gpui test-support needs proptest; 1.12 wants an unreleased rand_xorshift 0.5.
+proptest = "=1.9.0"

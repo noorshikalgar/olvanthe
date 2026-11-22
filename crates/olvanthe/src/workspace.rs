@@ -3,10 +3,8 @@
 //! Execution log) and the status bar.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use futures::channel::mpsc;
-use futures::StreamExt;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
 use gpui_kit::component::table::{DataTable, TableState};
@@ -25,7 +23,8 @@ use uuid::Uuid;
 
 use crate::actions::*;
 use crate::grid::ResultDelegate;
-use crate::{colors, demo, icons, runtime::rt};
+use crate::io::{self, Mailbox};
+use crate::{colors, demo, icons};
 
 /// Rows kept in the grid for one statement. More stay on the server.
 const FETCH_LIMIT: usize = 200_000;
@@ -149,7 +148,19 @@ impl Workspace {
         if let Some(dir) = store.path().parent().map(|p| p.to_path_buf()) {
             demo::ensure(&mut store, &dir);
         }
+        let mut this = Self::with_store(store, Arc::new(KeyringSecrets), window, cx);
+        this.messages.extend(messages);
+        this
+    }
 
+    /// Builds the workspace over a given store and secret store, and opens
+    /// the first connection. Tests pass a temporary store here.
+    pub fn with_store(
+        store: ConnectionStore,
+        secrets: Arc<dyn SecretStore>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language("sql")
@@ -171,7 +182,7 @@ impl Workspace {
         let mut this = Self {
             focus,
             store,
-            secrets: Arc::new(KeyringSecrets),
+            secrets,
             active: None,
             conn: ConnState::Disconnected,
             tables: Vec::new(),
@@ -179,7 +190,7 @@ impl Workspace {
             table,
             run: RunState::Idle,
             output_tab: OutputTab::Results,
-            messages,
+            messages: Vec::new(),
             log: Vec::new(),
             commit_mode: CommitMode::Auto,
             tx_open: false,
@@ -191,6 +202,8 @@ impl Workspace {
             show_output: true,
             _ticker: None,
         };
+        // Start with the editor focused, so shortcuts work before any click.
+        this.editor.update(cx, |e, cx| e.focus(window, cx));
         // Open the first connection so there is something to query right away.
         if let Some(first) = this.store.all().first().map(|c| c.id) {
             this.connect(first, window, cx);
@@ -232,7 +245,7 @@ impl Workspace {
         self.tables.clear();
         self.commit_mode = config.commit_mode();
         let secrets = self.secrets.clone();
-        let handle = rt().spawn(async move {
+        let pending = io::spawn(async move {
             let mut session = olv_drivers::connect(&config, &*secrets).await?;
             let version = session.server_version().await.unwrap_or_default();
             let tables = session.list_tables().await.unwrap_or_default();
@@ -240,9 +253,11 @@ impl Workspace {
             Ok::<_, DriverError>((session, version, tables, cancel))
         });
         cx.spawn_in(window, async move |this, cx| {
-            let result = handle
+            let executor = cx.background_executor().clone();
+            let result = pending
+                .wait(&executor)
                 .await
-                .map_err(|e| DriverError::connect(e.to_string()))
+                .map_err(DriverError::connect)
                 .and_then(|r| r);
             let _ = this.update(cx, |this, cx| {
                 if this.active != Some(id) {
@@ -275,9 +290,10 @@ impl Workspace {
             return;
         };
         let session = session.clone();
-        let handle = rt().spawn(async move { session.lock().await.list_tables().await });
+        let pending = io::spawn(async move { session.lock().await.list_tables().await });
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(tables)) = handle.await {
+            let executor = cx.background_executor().clone();
+            if let Ok(Ok(tables)) = pending.wait(&executor).await {
                 let _ = this.update(cx, |this, cx| {
                     this.tables = tables;
                     cx.notify();
@@ -392,14 +408,16 @@ impl Workspace {
         };
         self.output_tab = OutputTab::Results;
 
-        let (tx, mut rx) = mpsc::unbounded::<RunEvent>();
-        rt().spawn(async move {
+        let mailbox = Mailbox::new();
+        let out = mailbox.clone();
+        // The statements run in a spawned task; the UI only reads the mailbox.
+        let _ = io::spawn(async move {
             let mut s = session.lock().await;
             for sql in statements {
                 let wrote = !olv_sql::is_read_only(&sql);
                 if need_begin && wrote {
                     if let Err(e) = s.begin().await {
-                        let _ = tx.unbounded_send(RunEvent::StatementDone {
+                        out.push(RunEvent::StatementDone {
                             sql,
                             result: Err(e),
                             wrote: false,
@@ -408,47 +426,43 @@ impl Workspace {
                     }
                     need_begin = false;
                 }
-                let mut sink = ChannelSink {
-                    tx: tx.clone(),
+                let mut sink = MailboxSink {
+                    out: out.clone(),
                     sent: 0,
                 };
                 let result = s.execute(&sql, &mut sink).await;
                 let failed = result.is_err();
-                let _ = tx.unbounded_send(RunEvent::StatementDone { sql, result, wrote });
+                out.push(RunEvent::StatementDone { sql, result, wrote });
                 if failed {
                     break;
                 }
             }
-            let _ = tx.unbounded_send(RunEvent::Finished);
+            out.push(RunEvent::Finished);
         });
 
-        cx.spawn_in(window, async move |this, cx| {
-            while let Some(ev) = rx.next().await {
-                let done = matches!(ev, RunEvent::Finished);
-                if this
-                    .update_in(cx, |this, window, cx| this.on_run_event(ev, window, cx))
-                    .is_err()
-                    || done
-                {
+        // Drain the mailbox once per frame. Also repaint every ~250 ms so the
+        // elapsed timer in the footer moves while a slow query runs.
+        self._ticker = Some(cx.spawn_in(window, async move |this, cx| {
+            let mut ticks = 0u32;
+            loop {
+                cx.background_executor().timer(io::TICK).await;
+                ticks += 1;
+                let events = mailbox.drain();
+                let finished = events.iter().any(|e| matches!(e, RunEvent::Finished));
+                let alive = this
+                    .update_in(cx, |this, window, cx| {
+                        let had_events = !events.is_empty();
+                        for ev in events {
+                            this.on_run_event(ev, window, cx);
+                        }
+                        if had_events || ticks % 15 == 0 {
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if finished || !alive {
                     break;
                 }
-            }
-        })
-        .detach();
-
-        // Repaint once a second so the elapsed timer moves while it runs.
-        self._ticker = Some(cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(250))
-                .await;
-            let running = this
-                .update(cx, |this, cx| {
-                    cx.notify();
-                    matches!(this.run, RunState::Running { .. })
-                })
-                .unwrap_or(false);
-            if !running {
-                break;
             }
         }));
         cx.notify();
@@ -547,7 +561,7 @@ impl Workspace {
         };
         let session = session.clone();
         let n = self.tx_statements;
-        let handle = rt().spawn(async move {
+        let pending = io::spawn(async move {
             let mut s = session.lock().await;
             if commit {
                 s.commit().await
@@ -556,9 +570,11 @@ impl Workspace {
             }
         });
         cx.spawn_in(window, async move |this, cx| {
-            let result = handle
+            let executor = cx.background_executor().clone();
+            let result = pending
+                .wait(&executor)
                 .await
-                .map_err(|e| DriverError::query(e.to_string()))
+                .map_err(DriverError::query)
                 .and_then(|r| r);
             let _ = this.update(cx, |this, cx| {
                 match result {
@@ -724,22 +740,23 @@ fn fmt_count(n: u64) -> String {
     out
 }
 
-/// Forwards rows to the UI thread. Stops the statement at [`FETCH_LIMIT`].
-struct ChannelSink {
-    tx: mpsc::UnboundedSender<RunEvent>,
+/// Hands rows to the UI through the mailbox. Stops the statement at [`FETCH_LIMIT`].
+struct MailboxSink {
+    out: Mailbox<RunEvent>,
     sent: usize,
 }
 
-impl ResultSink for ChannelSink {
+impl ResultSink for MailboxSink {
     fn columns(&mut self, columns: Vec<Column>) {
-        let _ = self.tx.unbounded_send(RunEvent::Columns(columns));
+        self.out.push(RunEvent::Columns(columns));
     }
     fn rows(&mut self, mut rows: Vec<Vec<Value>>) -> bool {
         let room = FETCH_LIMIT - self.sent;
         let stop = rows.len() >= room;
         rows.truncate(room);
         self.sent += rows.len();
-        self.tx.unbounded_send(RunEvent::Rows(rows)).is_ok() && !stop
+        self.out.push(RunEvent::Rows(rows));
+        !stop
     }
 }
 
@@ -1693,3 +1710,7 @@ impl Render for Workspace {
             .child(self.render_status_bar())
     }
 }
+
+#[cfg(test)]
+#[path = "workspace_tests.rs"]
+mod tests;
