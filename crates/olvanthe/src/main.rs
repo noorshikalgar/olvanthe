@@ -5,6 +5,7 @@
 mod actions;
 mod cli;
 mod colors;
+mod completion;
 mod demo;
 mod grid;
 mod icons;

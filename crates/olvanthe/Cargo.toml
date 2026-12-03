@@ -7,6 +7,9 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+serde_json = "1"
+anyhow = "1"
+lsp-types = "0.97"
 gpui-kit = { workspace = true, features = ["tree-sitter-sql"] }
 olv-core.workspace = true
 olv-drivers.workspace = true

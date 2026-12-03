@@ -237,6 +237,30 @@ impl Session for PgSession {
             .collect())
     }
 
+    async fn list_columns(&mut self) -> Result<Vec<ColumnRef>, DriverError> {
+        let rows = self
+            .client
+            .query(
+                "select table_schema, table_name, column_name, data_type \
+                 from information_schema.columns \
+                 where table_schema not in ('pg_catalog', 'information_schema') \
+                 and table_schema not like 'pg_toast%' \
+                 order by table_schema, table_name, ordinal_position",
+                &[],
+            )
+            .await
+            .map_err(|e| map_err(&e))?;
+        Ok(rows
+            .iter()
+            .map(|r| ColumnRef {
+                schema: Some(r.get(0)),
+                table: r.get(1),
+                name: r.get(2),
+                data_type: r.get(3),
+            })
+            .collect())
+    }
+
     async fn server_version(&mut self) -> Result<String, DriverError> {
         let row = self
             .client
@@ -361,6 +385,18 @@ mod tests {
                 Value::Text("2.50".into())
             ]
         );
+
+        // Columns come back in table order, with their types.
+        let cols: Vec<_> = s
+            .list_columns()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.table == "olv_t")
+            .map(|c| (c.name, c.data_type))
+            .collect();
+        assert_eq!(cols[0], ("id".to_string(), "bigint".to_string()));
+        assert_eq!(cols.len(), 5);
 
         // Errors carry code and position.
         let err = s

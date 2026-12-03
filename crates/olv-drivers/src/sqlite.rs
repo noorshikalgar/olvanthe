@@ -191,6 +191,28 @@ impl Session for SqliteSession {
             .collect())
     }
 
+    async fn list_columns(&mut self) -> Result<Vec<ColumnRef>, DriverError> {
+        let mut sink = CollectSink::default();
+        self.execute(
+            "select m.name, p.name, p.type from sqlite_master m \
+             join pragma_table_info(m.name) p \
+             where m.type in ('table','view') and m.name not like 'sqlite_%' \
+             order by m.name, p.cid",
+            &mut sink,
+        )
+        .await?;
+        Ok(sink
+            .rows
+            .into_iter()
+            .map(|r| ColumnRef {
+                schema: None,
+                table: r[0].to_string(),
+                name: r[1].to_string(),
+                data_type: r[2].to_string(),
+            })
+            .collect())
+    }
+
     async fn server_version(&mut self) -> Result<String, DriverError> {
         Ok(format!("SQLite {}", rusqlite::version()))
     }
@@ -319,6 +341,18 @@ mod tests {
             .unwrap();
         assert!(sum.stopped_early);
         assert_eq!(sink.rows.len(), 700);
+    }
+
+    #[tokio::test]
+    async fn lists_columns_in_order() {
+        let mut s = seeded().await;
+        let cols = s.list_columns().await.unwrap();
+        let names: Vec<_> = cols.iter().map(|c| (c.table.as_str(), c.name.as_str())).collect();
+        assert_eq!(
+            names,
+            [("orders", "id"), ("orders", "status"), ("orders", "amount"), ("orders", "note")]
+        );
+        assert_eq!(cols[2].data_type, "REAL");
     }
 
     #[tokio::test]

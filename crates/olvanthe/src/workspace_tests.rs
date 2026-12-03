@@ -9,7 +9,7 @@ use olv_core::{CommitMode, ConnectionConfig, ConnectionStore, Environment, Memor
 
 // Explicit imports: a glob from the parent would bring GPUI's `test` macro
 // into scope and shadow the built-in `#[test]` that `#[gpui::test]` emits.
-use super::{ConnState, Level, RunState, Workspace};
+use super::{run_target, ConnState, Level, RunState, RunTarget, Workspace};
 
 struct Fixture {
     ws: Entity<Workspace>,
@@ -604,5 +604,147 @@ fn tooltips_warm_up_while_exploring(cx: &mut TestAppContext) {
         assert_eq!(t.show_delay(), super::TIP_DELAY);
         // Long enough to move the pointer across the gap to the next button.
         assert_eq!(t.grace_period(), super::TIP_GRACE);
+    });
+}
+
+/// Selection wins; otherwise the statement under the cursor; ranges trimmed.
+#[test]
+fn run_target_prefers_the_selection() {
+    let sql = "select 1;
+  select 2 ;
+select 3;";
+    let second = sql.find("select 2").unwrap();
+    assert_eq!(
+        run_target(sql, second + 3, second..second),
+        Some((RunTarget::Statement, second..second + 8))
+    );
+    // A selection with spaces around it runs just the text.
+    assert_eq!(
+        run_target(sql, 0, second - 2..second + 9),
+        Some((RunTarget::Selection, second..second + 8))
+    );
+    // Selecting only blanks falls back to nothing, not to an empty query.
+    assert_eq!(run_target(sql, 0, 9..12), None);
+}
+
+/// The gutter mark and the Run label follow the cursor and the selection.
+#[gpui::test]
+fn run_target_follows_cursor_and_selection(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let sql = "select 1;
+select name from items where id < 3;";
+    set_sql(&mut f, sql);
+    let editor = f.ws.read_with(&f.cx, |w, _| w.editor.clone());
+    let second = sql.find("select name").unwrap();
+    f.cx.update(|_, cx| {
+        editor.update(cx, |e, cx| e.set_selected_range(second + 2..second + 2, cx))
+    });
+    f.cx.run_until_parked();
+    f.ws.read_with(&f.cx, |w, cx| {
+        assert_eq!(
+            w.target,
+            Some((RunTarget::Statement, second..sql.len() - 1))
+        );
+        assert_eq!(w.target_mark.get_ranges(cx), vec![second..sql.len() - 1]);
+    });
+    f.cx.update(|_, cx| editor.update(cx, |e, cx| e.set_selected_range(second..second + 22, cx)));
+    f.cx.run_until_parked();
+    f.ws.read_with(&f.cx, |w, _| {
+        assert_eq!(w.target, Some((RunTarget::Selection, second..second + 22)));
+    });
+    // Only the selected part runs: all 3 rows, not the 2 the full statement gives.
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "selection ran", finished);
+    assert_eq!(rows(&f), 3);
+}
+
+/// What ran flashes, then fades.
+#[gpui::test]
+fn the_executed_statement_flashes(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let sql = "select 1;
+select name from items;";
+    set_sql(&mut f, sql);
+    // The cursor starts at the top, so the first statement runs.
+    f.cx.simulate_keystrokes("ctrl-enter");
+    f.ws.read_with(&f.cx, |w, cx| {
+        assert_eq!(w.flash_mark.get_ranges(cx), vec![0..8]);
+    });
+    f.cx.executor().advance_clock(super::FLASH);
+    f.cx.run_until_parked();
+    f.ws.read_with(&f.cx, |w, cx| {
+        assert!(w.flash_mark.get_ranges(cx).is_empty())
+    });
+    // Run all flashes every statement.
+    f.cx.simulate_keystrokes("ctrl-shift-enter");
+    f.ws.read_with(&f.cx, |w, cx| {
+        assert_eq!(w.flash_mark.get_ranges(cx).len(), 2)
+    });
+}
+
+/// A failed statement gets a red squiggle under the bad word; the next run clears it.
+#[gpui::test]
+fn errors_are_underlined_in_the_editor(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let sql = "select 1;\nselect nope from items;";
+    set_sql(&mut f, sql);
+    let editor = f.ws.read_with(&f.cx, |w, _| w.editor.clone());
+    f.cx.simulate_keystrokes("ctrl-shift-enter");
+    wait(&mut f, "script failed", |w| {
+        matches!(w.run, RunState::Failed(_))
+    });
+    let nope = sql.find("nope").unwrap();
+    f.cx.read(|cx| {
+        let d: Vec<_> = editor
+            .read(cx)
+            .diagnostics()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect();
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].range, nope..nope + 4);
+        assert!(d[0].diagnostic.message.contains("nope"));
+    });
+    set_sql(&mut f, "select 1");
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "ok run", finished);
+    f.cx.read(|cx| assert!(editor.read(cx).diagnostics().unwrap().is_empty()));
+}
+
+#[test]
+fn word_end_covers_the_name() {
+    assert_eq!(super::word_end("select nope from t", 7), 11);
+    assert_eq!(super::word_end("select o.nope, 1", 7), 13);
+    assert_eq!(super::word_end("select (", 7), 8);
+}
+
+/// Typing opens suggestions from the live schema; Enter inserts the pick.
+#[gpui::test]
+fn typing_suggests_columns_of_the_query_table(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    wait(&mut f, "schema loaded", |w| {
+        !w.schema.borrow().tables.is_empty()
+    });
+    let sql = "select * from items where ";
+    set_sql(&mut f, sql);
+    let editor = f.ws.read_with(&f.cx, |w, _| w.editor.clone());
+    f.cx.update(|_, cx| editor.update(cx, |e, cx| e.set_selected_range(sql.len()..sql.len(), cx)));
+    f.cx.simulate_input("na");
+    f.cx.run_until_parked();
+    f.cx.read(|cx| {
+        let menu = editor.read(cx).completion_menu_state();
+        assert!(menu.open, "menu opens while typing");
+        assert_eq!(menu.items[0].label, "name");
+    });
+    f.cx.simulate_keystrokes("enter");
+    f.cx.run_until_parked();
+    f.cx.read(|cx| {
+        // The test harness also delivers Enter as typed text (a newline);
+        // the real window does not (checked in the app).
+        assert_eq!(
+            editor.read(cx).value().to_string().trim_end(),
+            "select * from items where name"
+        );
     });
 }

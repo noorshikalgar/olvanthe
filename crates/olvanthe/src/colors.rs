@@ -77,22 +77,28 @@ macro_rules! tokens {
 
 tokens! {
     //            Midnight   Graphite   Daylight (soft, never pure white)
-    bg_base     => 0x0F1115, 0x1C1D1F, 0xF3F4F6;
-    bg_panel    => 0x161921, 0x232427, 0xE8EAEE;
-    bg_elevated => 0x1E222C, 0x2B2C30, 0xF8F9FA;
-    bg_selected => 0x262B37, 0x34363B, 0xDCE0E7;
-    border      => 0x2A2F3A, 0x3A3C41, 0xCDD2DA;
-    text        => 0xE6E8EE, 0xECECEE, 0x1B1F27;
-    text_muted  => 0x9AA2B3, 0xAAACB2, 0x4F5664;
-    text_soft   => 0xB8BFCE, 0xC8CACF, 0x343A46;
-    accent      => 0x8B7CF6, 0x6FA8F5, 0x5A48D8;
+    bg_base     => 0x0F1115, 0x1E1F22, 0xF3F4F6;
+    bg_panel    => 0x161921, 0x26282B, 0xE8EAEE;
+    bg_elevated => 0x1E222C, 0x2E3034, 0xF8F9FA;
+    bg_selected => 0x262B37, 0x393B40, 0xDCE0E7;
+    border      => 0x2A2F3A, 0x35373C, 0xCDD2DA;
+    text        => 0xE6E8EE, 0xDFE1E5, 0x1B1F27;
+    text_muted  => 0x9AA2B3, 0xB0B3BA, 0x4F5664;
+    text_soft   => 0xB8BFCE, 0xC4C7CD, 0x343A46;
+    accent      => 0x8B7CF6, 0x548AF7, 0x5A48D8;
     ok_text     => 0x7FE0AE, 0x7FD8A6, 0x0F5C38;
     warn        => 0xF2A93B, 0xF0B45A, 0x7F4D00;
     warn_soft   => 0x3D2E12, 0x3A2F1C, 0xF4E6CC;
     error       => 0xF0524F, 0xF06A62, 0xC0302C;
     error_text  => 0xFF8A87, 0xFF9A92, 0xA2221F;
     error_soft  => 0x2A1517, 0x33201F, 0xF6E3E2;
-    term_bg     => 0x0B0D11, 0x18191B, 0xEEF0F3;
+    term_bg     => 0x0B0D11, 0x191A1C, 0xEEF0F3;
+    // SQL syntax: warm keywords, cool literals (all ≥ 5:1 on bg_base).
+    syn_keyword  => 0xE5A16F, 0xCF8E6D, 0x9A4A10;
+    syn_function => 0xE8C77A, 0xD5B778, 0x705200;
+    syn_number   => 0x6CC4E0, 0x2AACB8, 0x0B6E99;
+    syn_string   => 0x8BD49C, 0x6AAB73, 0x2F6B2F;
+    syn_comment  => 0x8D95A8, 0x8C9098, 0x5F6672;
 }
 
 /// The environment's colour: tab strip, dot and badge.
@@ -158,6 +164,28 @@ pub fn apply_to_theme(theme: &mut Theme) {
     // The SQL editor takes its background from the highlight theme.
     let mut highlight = (*theme.highlight_theme).clone();
     highlight.style.editor_background = Some(bg_base().into());
+    highlight.style.editor_foreground = Some(text().into());
+    // The kit only builds syntax styles from JSON (Zed theme format).
+    let hex = |c: Rgba| {
+        let [r, g, b] = [c.r, c.g, c.b].map(|v| (v * 255.0).round() as u8);
+        format!("#{r:02x}{g:02x}{b:02x}")
+    };
+    let syntax = serde_json::json!({
+        "keyword": { "color": hex(syn_keyword()) },
+        "function": { "color": hex(syn_function()) },
+        "number": { "color": hex(syn_number()) },
+        "boolean": { "color": hex(syn_number()) },
+        "string": { "color": hex(syn_string()) },
+        "comment": { "color": hex(syn_comment()), "font_style": "italic" },
+        "operator": { "color": hex(text_soft()) },
+        "type": { "color": hex(syn_keyword()) },
+        "variable": { "color": hex(text()) },
+        "property": { "color": hex(text()) },
+        "punctuation": { "color": hex(text_soft()) },
+    });
+    if let Ok(colors) = serde_json::from_value(syntax) {
+        highlight.style.syntax = colors;
+    }
     theme.highlight_theme = std::sync::Arc::new(highlight);
 }
 
@@ -204,6 +232,18 @@ mod tests {
                     if r < 5.0 {
                         failures.push(format!("{} {fg} on {bg}: {r:.2}", NAMES[theme]));
                     }
+                }
+            }
+            for syn in [
+                "syn_keyword",
+                "syn_function",
+                "syn_number",
+                "syn_string",
+                "syn_comment",
+            ] {
+                let r = contrast(token(syn, theme), token("bg_base", theme));
+                if r < 5.0 {
+                    failures.push(format!("{} {syn} on bg_base: {r:.2}", NAMES[theme]));
                 }
             }
             let r = contrast(token("warn", theme), token("warn_soft", theme));

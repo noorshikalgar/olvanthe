@@ -99,6 +99,49 @@ fn has_code(text: &str) -> bool {
     false
 }
 
+/// Whether byte `offset` is in plain SQL, not inside a string, a quoted name
+/// or a comment. Autocomplete stays quiet in those.
+pub fn in_code(script: &str, offset: usize) -> bool {
+    let b = script.as_bytes();
+    let offset = offset.min(b.len());
+    let mut i = 0;
+    while i < offset {
+        // Each region is `start..end`; `closed` says whether it ended with
+        // its delimiter. A caret at `end` of an open region is still inside.
+        let (end, closed) = match b[i] {
+            q @ (b'\'' | b'"' | b'`') => {
+                let end = skip_quoted(b, i);
+                (end, end > i + 1 && b[end - 1] == q)
+            }
+            b'-' if b.get(i + 1) == Some(&b'-') => {
+                let mut j = i;
+                while j < b.len() && b[j] != b'\n' {
+                    j += 1;
+                }
+                (j, false)
+            }
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                let mut j = i + 2;
+                while j + 1 < b.len() && !(b[j] == b'*' && b[j + 1] == b'/') {
+                    j += 1;
+                }
+                let end = (j + 2).min(b.len());
+                (end, end >= i + 4 && &b[end - 2..end] == b"*/")
+            }
+            b'$' => {
+                let end = skip_dollar_quoted(b, i);
+                (end, end < b.len() || b[end - 1] == b'$')
+            }
+            _ => (i + 1, true),
+        };
+        if i < offset && (offset < end || (offset == end && !closed)) {
+            return false;
+        }
+        i = end.max(i + 1);
+    }
+    true
+}
+
 /// Byte offsets of every `;` that ends a statement.
 fn boundaries(script: &str) -> Vec<usize> {
     let b = script.as_bytes();

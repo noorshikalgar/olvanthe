@@ -5268,9 +5268,11 @@ dependencies = [
 name = "olvanthe"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "futures",
  "gpui-kit",
  "gpui-pre",
+ "lsp-types",
  "olv-core",
  "olv-drivers",
  "olv-grid",
@@ -5279,6 +5281,7 @@ dependencies = [
  "olv-term",
  "proptest",
  "rusqlite",
+ "serde_json",
  "tempfile",
  "tokio",
  "uuid",

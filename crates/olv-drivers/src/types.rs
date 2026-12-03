@@ -166,6 +166,15 @@ pub struct TableRef {
     pub kind: TableKind,
 }
 
+/// One column of a table or view, for autocomplete and the schema tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnRef {
+    pub schema: Option<String>,
+    pub table: String,
+    pub name: String,
+    pub data_type: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorKind {
     Connect,
@@ -229,6 +238,9 @@ pub trait Session: Send {
 
     /// Tables and views, for the schema tree and autocomplete.
     async fn list_tables(&mut self) -> Result<Vec<TableRef>, DriverError>;
+
+    /// Every column of every table and view, in table then column order.
+    async fn list_columns(&mut self) -> Result<Vec<ColumnRef>, DriverError>;
 
     /// Server name and version, e.g. `PostgreSQL 16.4`.
     async fn server_version(&mut self) -> Result<String, DriverError>;

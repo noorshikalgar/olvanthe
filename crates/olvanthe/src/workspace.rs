@@ -6,7 +6,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
-use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
+use gpui_kit::component::highlighter::{Diagnostic, DiagnosticSeverity};
+use gpui_kit::component::input::{
+    Editor, EditorState, GutterDecoration, GutterDecorationCollection, Input, InputState,
+    RangeDecoration, RangeDecorationCollection, RangeDecorationStyle,
+};
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::table::{DataTable, TableState};
 use gpui_kit::component::{
@@ -144,6 +148,8 @@ pub struct Workspace {
     active: Option<Uuid>,
     conn: ConnState,
     tables: Vec<TableRef>,
+    /// Tables and columns for autocomplete; shared with the editor's provider.
+    schema: crate::completion::SharedSchema,
     editor: Entity<EditorState>,
     table: Entity<TableState<ResultDelegate>>,
     run: RunState,
@@ -174,6 +180,104 @@ pub struct Workspace {
     run_index: usize,
     /// Editor offset of the last error the server located, for "Go to error".
     error_at: Option<usize>,
+    /// What Ctrl+Enter would run right now, kept in step with the cursor.
+    target: Option<(RunTarget, std::ops::Range<usize>)>,
+    /// Gutter bar beside that range, so the user sees it before running.
+    target_mark: GutterDecorationCollection,
+    /// Brief fill over what just ran, so the user sees exactly what was sent.
+    flash_mark: RangeDecorationCollection,
+    flash_task: Option<Task<()>>,
+    /// Line, column (1-based) and selected characters, for the editor footer.
+    caret: (usize, usize, usize),
+}
+
+/// How long the "this ran" fill stays.
+pub const FLASH: std::time::Duration = std::time::Duration::from_millis(450);
+
+/// Line and UTF-16 column of a byte offset, as the editor counts them.
+fn position_of(text: &str, offset: usize) -> gpui_kit::component::input::Position {
+    let mut offset = offset.min(text.len());
+    while !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    let before = &text[..offset];
+    let line = before.matches('\n').count() as u32;
+    let col = before
+        .rsplit('\n')
+        .next()
+        .unwrap_or("")
+        .encode_utf16()
+        .count() as u32;
+    gpui_kit::component::input::Position::new(line, col)
+}
+
+/// End of the word starting at byte `at` (at least one character, so the
+/// squiggle is always visible).
+pub fn word_end(sql: &str, at: usize) -> usize {
+    let at = at.min(sql.len());
+    let rest = &sql[at..];
+    let word = rest
+        .char_indices()
+        .find(|(_, c)| !(c.is_alphanumeric() || *c == '_' || *c == '.' || *c == '"'))
+        .map_or(rest.len(), |(i, _)| i);
+    let len = if word == 0 {
+        rest.chars().next().map_or(0, char::len_utf8)
+    } else {
+        word
+    };
+    at + len
+}
+
+/// Groups columns under their tables for autocomplete.
+fn build_schema(
+    tables: &[TableRef],
+    columns: Vec<olv_drivers::ColumnRef>,
+) -> olv_sql::complete::Schema {
+    use olv_sql::complete::{Column, Schema, Table};
+    let mut out: Vec<Table> = tables
+        .iter()
+        .map(|t| Table {
+            schema: t.schema.clone(),
+            name: t.name.clone(),
+            view: t.kind == olv_drivers::TableKind::View,
+            columns: Vec::new(),
+        })
+        .collect();
+    for c in columns {
+        if let Some(t) = out
+            .iter_mut()
+            .find(|t| t.name == c.table && t.schema == c.schema)
+        {
+            t.columns.push(Column {
+                name: c.name,
+                data_type: c.data_type,
+            });
+        }
+    }
+    Schema { tables: out }
+}
+
+/// What a plain Run executes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunTarget {
+    Selection,
+    Statement,
+}
+
+/// The selection if there is one, else the statement under the cursor.
+/// Ranges are trimmed byte ranges into `text`.
+pub fn run_target(
+    text: &str,
+    cursor: usize,
+    selection: std::ops::Range<usize>,
+) -> Option<(RunTarget, std::ops::Range<usize>)> {
+    if selection.start < selection.end && selection.end <= text.len() {
+        let raw = &text[selection.clone()];
+        let start = selection.start + (raw.len() - raw.trim_start().len());
+        let end = selection.end - (raw.len() - raw.trim_end().len());
+        return (start < end).then_some((RunTarget::Selection, start..end));
+    }
+    olv_sql::statement_at(text, cursor).map(|s| (RunTarget::Statement, s.range))
 }
 
 enum MainTab {
@@ -232,6 +336,22 @@ impl Workspace {
                 )
         });
         let table = cx.new(|cx| TableState::new(ResultDelegate::default(), window, cx));
+        let (target_mark, flash_mark) = editor.update(cx, |e, cx| {
+            (
+                e.create_gutter_decorations_collection(Vec::new(), cx),
+                e.create_range_decorations_collection(Vec::new(), cx),
+            )
+        });
+        let schema = crate::completion::SharedSchema::default();
+        editor.update(cx, |e, _| {
+            e.lsp_mut().completion_provider =
+                Some(std::rc::Rc::new(crate::completion::SqlCompletions {
+                    schema: schema.clone(),
+                }));
+        });
+        // Cursor moves and edits notify the editor; keep the run target in step.
+        cx.observe(&editor, |this, _, cx| this.refresh_target(cx))
+            .detach();
         let focus = cx.focus_handle();
 
         let mut this = Self {
@@ -241,6 +361,7 @@ impl Workspace {
             active: None,
             conn: ConnState::Disconnected,
             tables: Vec::new(),
+            schema,
             editor,
             table,
             run: RunState::Idle,
@@ -258,6 +379,11 @@ impl Workspace {
             _ticker: None,
             settings_path: std::path::PathBuf::new(),
             tabs: vec![MainTab::Query],
+            target: None,
+            target_mark,
+            flash_mark,
+            flash_task: None,
+            caret: (1, 1, 0),
             ssh_pool: crate::ssh::SshPool::default(),
             known_hosts: crate::ssh::default_known_hosts(),
             active_tab: 0,
@@ -312,6 +438,7 @@ impl Workspace {
         self.active = Some(id);
         self.conn = ConnState::Connecting;
         self.tables.clear();
+        *self.schema.borrow_mut() = Default::default();
         self.commit_mode = config.commit_mode();
         let secrets = self.secrets.clone();
         let via = config.via.and_then(|h| self.store.get(h).cloned());
@@ -368,8 +495,9 @@ impl Workspace {
             };
             let version = session.server_version().await.unwrap_or_default();
             let tables = session.list_tables().await.unwrap_or_default();
+            let columns = session.list_columns().await.unwrap_or_default();
             let cancel = session.cancel_handle();
-            Ok::<_, DriverError>((session, version, tables, cancel, tunnel))
+            Ok::<_, DriverError>((session, version, tables, columns, cancel, tunnel))
         });
         cx.spawn_in(window, async move |this, cx| {
             let executor = cx.background_executor().clone();
@@ -383,7 +511,8 @@ impl Workspace {
                     return; // the user picked another connection meanwhile
                 }
                 match result {
-                    Ok((session, version, tables, cancel, tunnel)) => {
+                    Ok((session, version, tables, columns, cancel, tunnel)) => {
+                        *this.schema.borrow_mut() = build_schema(&tables, columns);
                         this.tables = tables;
                         this.conn = ConnState::Connected {
                             session: Arc::new(AsyncMutex::new(session)),
@@ -410,11 +539,18 @@ impl Workspace {
             return;
         };
         let session = session.clone();
-        let pending = io::spawn(async move { session.lock().await.list_tables().await });
+        let pending = io::spawn(async move {
+            let mut s = session.lock().await;
+            let tables = s.list_tables().await?;
+            // Columns only feed autocomplete: a failure there keeps the tree.
+            let columns = s.list_columns().await.unwrap_or_default();
+            Ok::<_, olv_drivers::DriverError>((tables, columns))
+        });
         cx.spawn_in(window, async move |this, cx| {
             let executor = cx.background_executor().clone();
-            if let Ok(Ok(tables)) = pending.wait(&executor).await {
+            if let Ok(Ok((tables, columns))) = pending.wait(&executor).await {
                 let _ = this.update(cx, |this, cx| {
+                    *this.schema.borrow_mut() = build_schema(&tables, columns);
                     this.tables = tables;
                     cx.notify();
                 });
@@ -425,22 +561,68 @@ impl Workspace {
 
     // ---- running SQL -------------------------------------------------------
 
+    /// Recomputes what Run would execute and marks it in the gutter.
+    fn refresh_target(&mut self, cx: &mut Context<Self>) {
+        let (target, caret) = self.editor.read_with(cx, |e, _| {
+            let text = e.value();
+            let sel = e.selected_range();
+            let at = position_of(&text, e.cursor());
+            let selected = text.get(sel.clone()).map_or(0, |t| t.chars().count());
+            (
+                run_target(&text, e.cursor(), sel),
+                (at.line as usize + 1, at.character as usize + 1, selected),
+            )
+        });
+        if caret != self.caret {
+            self.caret = caret;
+            cx.notify();
+        }
+        if target == self.target {
+            return;
+        }
+        let marks = target
+            .iter()
+            .map(|(_, r)| GutterDecoration::new(r.clone()).with_color(colors::accent().into()))
+            .collect();
+        self.target_mark.set(marks, cx);
+        self.target = target;
+        cx.notify();
+    }
+
+    /// Fills the ranges that were just sent, then fades them after [`FLASH`].
+    fn flash(
+        &mut self,
+        ranges: Vec<std::ops::Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let color = gpui_kit::Hsla::from(colors::accent()).opacity(0.22);
+        let fills = ranges
+            .into_iter()
+            .map(|r| {
+                RangeDecoration::new(r)
+                    .with_style(RangeDecorationStyle::Fill)
+                    .with_color(color)
+            })
+            .collect();
+        self.flash_mark.set(fills, cx);
+        self.flash_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(FLASH).await;
+            let _ = this.update(cx, |this, cx| this.flash_mark.clear(cx));
+        }));
+    }
+
     fn run_statement(&mut self, _: &RunStatement, window: &mut Window, cx: &mut Context<Self>) {
         let (text, cursor, selection) = self.editor.read_with(cx, |e, _| {
             let text = e.value().to_string();
             let sel = e.selected_range();
             (text, e.cursor(), sel)
         });
-        let (sql, origin) = if selection.start < selection.end && selection.end <= text.len() {
-            let raw = &text[selection.clone()];
-            let lead = raw.len() - raw.trim_start().len();
-            (raw.trim().to_owned(), selection.start + lead)
-        } else {
-            match olv_sql::statement_at(&text, cursor) {
-                Some(s) => (s.text(&text).to_owned(), s.range.start),
-                None => return,
-            }
+        let Some((_, range)) = run_target(&text, cursor, selection) else {
+            return;
         };
+        let (sql, origin) = (text[range.clone()].to_owned(), range.start);
+        self.flash(vec![range], window, cx);
         // Remember where it starts, so an error position maps back to the editor.
         self.run_origins = vec![Some(origin)];
         self.start(vec![sql], false, window, cx);
@@ -452,6 +634,7 @@ impl Workspace {
         let stmts: Vec<String> = parts.iter().map(|s| s.text(&text).to_owned()).collect();
         if !stmts.is_empty() {
             self.run_origins = parts.iter().map(|s| Some(s.range.start)).collect();
+            self.flash(parts.iter().map(|s| s.range.clone()).collect(), window, cx);
             self.start(stmts, false, window, cx);
         }
     }
@@ -459,22 +642,43 @@ impl Workspace {
     /// Puts the editor's cursor at a byte offset and focuses it.
     fn jump_to(&mut self, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.editor.read(cx).value().to_string();
-        let offset = offset.min(text.len());
-        let before = &text[..offset];
-        let line = before.matches('\n').count() as u32;
-        let col = before
-            .rsplit('\n')
-            .next()
-            .unwrap_or("")
-            .encode_utf16()
-            .count() as u32;
+        let at = position_of(&text, offset);
         self.editor.update(cx, |e, cx| {
-            e.set_cursor_position(
-                gpui_kit::component::input::Position::new(line, col),
-                window,
-                cx,
-            );
+            e.set_cursor_position(at, window, cx);
             e.focus(window, cx);
+        });
+    }
+
+    /// Red squiggle under a failed statement; hovering shows the message.
+    /// The editor drops it by itself on the next edit.
+    fn mark_error(
+        &mut self,
+        range: std::ops::Range<usize>,
+        message: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor.update(cx, |e, cx| {
+            let text = e.value().to_string();
+            let (start, end) = (
+                position_of(&text, range.start),
+                position_of(&text, range.end),
+            );
+            if let Some(d) = e.diagnostics_mut() {
+                d.clear();
+                d.push(
+                    Diagnostic::new(start..end, message).with_severity(DiagnosticSeverity::Error),
+                );
+            }
+            cx.notify();
+        });
+    }
+
+    fn clear_error_marks(&mut self, cx: &mut Context<Self>) {
+        self.editor.update(cx, |e, cx| {
+            if let Some(d) = e.diagnostics_mut().filter(|d| !d.is_empty()) {
+                d.clear();
+                cx.notify();
+            }
         });
     }
 
@@ -558,6 +762,7 @@ impl Workspace {
         });
         self.run_index = 0;
         self.error_at = None;
+        self.clear_error_marks(cx);
         self.run = RunState::Running {
             started: Instant::now(),
         };
@@ -680,6 +885,15 @@ impl Workspace {
                             }
                             _ => None,
                         };
+                        // Underline it: from the server's spot to the end of that
+                        // word, or the whole statement when it gave no spot.
+                        if let (Some(o), false) = (origin, e.kind == ErrorKind::Cancelled) {
+                            let range = match self.error_at {
+                                Some(at) => at..word_end(&sql, at - o) + o,
+                                None => o..o + sql.len(),
+                            };
+                            self.mark_error(range, e.message.clone(), cx);
+                        }
                         if let Some(p) = e.position {
                             text.push_str(&format!(" (at character {})", p + 1));
                         }
@@ -1135,6 +1349,9 @@ impl Workspace {
 
     fn set_theme(&mut self, theme: olv_core::ThemeChoice, cx: &mut Context<Self>) {
         colors::apply(theme, cx);
+        // The gutter mark carries a colour: redraw it in the new accent.
+        self.target = None;
+        self.refresh_target(cx);
         if let Err(e) = (olv_core::Settings { theme }).save(&self.settings_path) {
             self.info(Level::Warning, format!("Theme changed but not saved: {e}"));
         }
@@ -1146,15 +1363,41 @@ impl Workspace {
     }
 
     fn render_activity_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let item = |id: &'static str, icon: Icon, tip: &'static str, active: bool| {
-            Button::new(id)
-                .ghost()
-                .icon(icon)
-                .tooltip(tip)
-                .when(active, |b| b.toggled(true))
+        // Icon over a word: nobody has to guess what a glyph means.
+        let item = |id: &'static str,
+                    icon: Icon,
+                    label: &'static str,
+                    tip: String,
+                    active: bool,
+                    ready: bool| {
+            v_flex()
+                .id(id)
+                .w(px(64.))
+                .py(px(6.))
+                .gap(px(3.))
+                .items_center()
+                .rounded(px(6.))
+                .text_size(px(ts::SMALL))
+                .text_color(if active {
+                    colors::text()
+                } else {
+                    colors::text_muted()
+                })
+                .when(active, |d| d.bg(colors::bg_selected()))
+                .when(ready, |d| {
+                    d.cursor_pointer()
+                        .hover(|d| d.bg(colors::bg_elevated()).text_color(colors::text()))
+                })
+                .child(icon.size(px(18.)))
+                .child(label)
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                })
         };
+        let m = mod_key();
+        let terminal_active = matches!(self.tabs.get(self.active_tab), Some(MainTab::Terminal(_)));
         v_flex()
-            .w(px(48.))
+            .w(px(72.))
             .h_full()
             .flex_shrink_0()
             .items_center()
@@ -1167,8 +1410,10 @@ impl Workspace {
                 item(
                     "act-connections",
                     icons::database(),
-                    "Connections (Ctrl+B)",
+                    "Databases",
+                    format!("Show or hide connections ({m}+B)"),
                     self.show_side,
+                    true,
                 )
                 .on_click(cx.listener(|this, _, w, cx| this.toggle_side(&ToggleSidePanel, w, cx))),
             )
@@ -1176,31 +1421,47 @@ impl Workspace {
                 item(
                     "act-terminal",
                     icons::terminal(),
-                    "New terminal (Ctrl+Shift+`)",
-                    matches!(self.tabs.get(self.active_tab), Some(MainTab::Terminal(_))),
+                    "Terminal",
+                    format!("New terminal ({m}+Shift+`)"),
+                    terminal_active,
+                    true,
                 )
                 .on_click(cx.listener(|this, _, w, cx| this.new_terminal(&NewTerminal, w, cx))),
             )
             .child(item(
                 "act-tunnels",
                 icons::tunnels(),
-                "SSH tunnels arrive in v0.2",
+                "Tunnels",
+                "Tunnel list arrives later; set one up with 'Connect through' on a connection"
+                    .into(),
+                false,
                 false,
             ))
             .child(item(
                 "act-macros",
                 icons::macros(),
-                "Macros arrive in v0.4",
+                "Macros",
+                "Macros arrive in v0.4".into(),
+                false,
                 false,
             ))
             .child(item(
                 "act-history",
                 icons::history(),
-                "Query history arrives in v0.3",
+                "History",
+                "Query history arrives in v0.3".into(),
+                false,
                 false,
             ))
             .child(div().flex_1())
-            .child(item("act-settings", icons::settings(), "Settings", false))
+            .child(item(
+                "act-settings",
+                icons::settings(),
+                "Settings",
+                "Settings".into(),
+                false,
+                false,
+            ))
     }
 
     fn render_side_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1255,7 +1516,7 @@ impl Workspace {
                             div()
                                 .flex_1()
                                 .truncate()
-                                .when(active, |d| d.font_weight(FontWeight::SEMIBOLD))
+                                .when(active || connected, |d| d.font_weight(FontWeight::SEMIBOLD))
                                 .child(c.name.clone()),
                         )
                         .when(connecting, |d| d.child(small_text("connecting…")))
@@ -1600,8 +1861,16 @@ impl Workspace {
                         .primary()
                         .small()
                         .icon(icons::play())
-                        .label("Run")
-                        .tooltip(format!("Run statement ({m}+Enter)"))
+                        .label(match self.target {
+                            Some((RunTarget::Selection, _)) => "Run selection",
+                            _ => "Run",
+                        })
+                        .tooltip(match self.target {
+                            Some((RunTarget::Selection, _)) => {
+                                format!("Run the selected text ({m}+Enter)")
+                            }
+                            _ => format!("Run the marked statement ({m}+Enter)"),
+                        })
                         .on_click(
                             cx.listener(|this, _, w, cx| this.run_statement(&RunStatement, w, cx)),
                         ),
@@ -1611,8 +1880,10 @@ impl Workspace {
                     Button::new("run-script")
                         .small()
                         .icon(icons::run_script())
-                        .label("Run script")
-                        .tooltip(format!("Run all statements ({m}+Shift+Enter)"))
+                        .label("Run all")
+                        .tooltip(format!(
+                            "Run every statement, top to bottom ({m}+Shift+Enter)"
+                        ))
                         .on_click(cx.listener(|this, _, w, cx| this.run_script(&RunScript, w, cx))),
                 )
             })
@@ -1912,6 +2183,7 @@ impl Workspace {
         }
         self.conn = ConnState::Disconnected;
         self.tables.clear();
+        *self.schema.borrow_mut() = Default::default();
         cx.notify();
         true
     }
@@ -2051,7 +2323,53 @@ impl Workspace {
             )
     }
 
+    /// Thin line under the editor: where the caret is and what Run will do.
+    fn render_editor_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (line, col, selected) = self.caret;
+        let text = self.editor.read(cx).value().to_string();
+        let total = olv_sql::split(&text).len();
+        let target = match self.target {
+            Some((RunTarget::Selection, _)) => format!(
+                "{} selected · Run runs the selection",
+                fmt_count(selected as u64)
+            ),
+            Some((RunTarget::Statement, ref r)) => {
+                let n = olv_sql::split(&text)
+                    .iter()
+                    .position(|s| s.range == *r)
+                    .map_or(1, |i| i + 1);
+                format!("Statement {n} of {total}")
+            }
+            None => "Nothing to run here".into(),
+        };
+        let dialect = self
+            .active_config()
+            .map(|c| c.engine.label())
+            .unwrap_or("SQL");
+        h_flex()
+            .h(px(26.))
+            .flex_shrink_0()
+            .px_3()
+            .gap_4()
+            .bg(colors::bg_panel())
+            .border_t_1()
+            .border_color(colors::border())
+            .text_size(px(ts::SMALL))
+            .text_color(colors::text_muted())
+            .child(format!("Ln {line}, Col {col}"))
+            .child(target)
+            .child(div().flex_1())
+            .child(dialect)
+    }
+
     fn render_output(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let rows = self.table.read(cx).delegate().result.rows.len();
+        let results_label = match &self.run {
+            RunState::Done(_) | RunState::Running { .. } if rows > 0 => {
+                format!("Results [{}]", fmt_count(rows as u64))
+            }
+            _ => "Results".into(),
+        };
         let tab = |id: &'static str, label: String, t: OutputTab| {
             let active = self.output_tab == t;
             let icon = match t {
@@ -2265,7 +2583,7 @@ impl Workspace {
                     .bg(colors::bg_panel())
                     .border_b_1()
                     .border_color(colors::border())
-                    .child(tab("tab-results", "Results".into(), OutputTab::Results))
+                    .child(tab("tab-results", results_label, OutputTab::Results))
                     .child(tab("tab-messages", msg_label, OutputTab::Messages))
                     .child(tab("tab-log", "Execution log".into(), OutputTab::Log))
                     .child(div().flex_1())
@@ -2479,9 +2797,18 @@ impl Render for Workspace {
                                                     resizable_panel().child(
                                                         match &active_terminal {
                                                             Some(t) => t.clone().into_any_element(),
-                                                            None => Editor::new(&self.editor)
-                                                                .h_full()
-                                                                .bordered(false)
+                                                            None => v_flex()
+                                                                .size_full()
+                                                                .child(
+                                                                    div().flex_1().min_h_0().child(
+                                                                        Editor::new(&self.editor)
+                                                                            .h_full()
+                                                                            .bordered(false),
+                                                                    ),
+                                                                )
+                                                                .child(
+                                                                    self.render_editor_footer(cx),
+                                                                )
                                                                 .into_any_element(),
                                                         },
                                                     ),

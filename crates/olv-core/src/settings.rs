@@ -8,9 +8,10 @@ use crate::StoreError;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeChoice {
-    #[default]
     Dark,
     Light,
+    /// Neutral grey: the default since the layout refresh.
+    #[default]
     Graphite,
 }
 

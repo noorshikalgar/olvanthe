@@ -4,8 +4,9 @@
 //! comments and PostgreSQL dollar quoting (`$$ … $$`, `$tag$ … $tag$`), so a
 //! semicolon inside any of those never ends a statement.
 
+pub mod complete;
 mod danger;
 mod split;
 
 pub use danger::{classify, is_read_only, Danger, DangerKind};
-pub use split::{split, statement_at, Statement};
+pub use split::{in_code, split, statement_at, Statement};
