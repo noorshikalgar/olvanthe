@@ -43,6 +43,7 @@ icons! {
     warning => "triangle-alert",
     error => "circle-x",
     spinner => "loader-circle",
+    locate => "locate",
     sun => "sun",
     sql_file => "file-code",
     close => "x",

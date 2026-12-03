@@ -168,6 +168,12 @@ pub struct Workspace {
     /// Where host keys are checked and saved.
     known_hosts: std::path::PathBuf,
     active_tab: usize,
+    /// Where each statement of the current run starts in the editor (bytes).
+    run_origins: Vec<Option<usize>>,
+    /// Statements finished so far in the current run.
+    run_index: usize,
+    /// Editor offset of the last error the server located, for "Go to error".
+    error_at: Option<usize>,
 }
 
 enum MainTab {
@@ -255,6 +261,9 @@ impl Workspace {
             ssh_pool: crate::ssh::SshPool::default(),
             known_hosts: crate::ssh::default_known_hosts(),
             active_tab: 0,
+            run_origins: Vec::new(),
+            run_index: 0,
+            error_at: None,
         };
         this.settings_path = this
             .store
@@ -422,26 +431,51 @@ impl Workspace {
             let sel = e.selected_range();
             (text, e.cursor(), sel)
         });
-        let sql = if selection.start < selection.end && selection.end <= text.len() {
-            text[selection].trim().to_owned()
+        let (sql, origin) = if selection.start < selection.end && selection.end <= text.len() {
+            let raw = &text[selection.clone()];
+            let lead = raw.len() - raw.trim_start().len();
+            (raw.trim().to_owned(), selection.start + lead)
         } else {
             match olv_sql::statement_at(&text, cursor) {
-                Some(s) => s.text(&text).to_owned(),
+                Some(s) => (s.text(&text).to_owned(), s.range.start),
                 None => return,
             }
         };
+        // Remember where it starts, so an error position maps back to the editor.
+        self.run_origins = vec![Some(origin)];
         self.start(vec![sql], false, window, cx);
     }
 
     fn run_script(&mut self, _: &RunScript, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.editor.read_with(cx, |e, _| e.value().to_string());
-        let stmts: Vec<String> = olv_sql::split(&text)
-            .iter()
-            .map(|s| s.text(&text).to_owned())
-            .collect();
+        let parts = olv_sql::split(&text);
+        let stmts: Vec<String> = parts.iter().map(|s| s.text(&text).to_owned()).collect();
         if !stmts.is_empty() {
+            self.run_origins = parts.iter().map(|s| Some(s.range.start)).collect();
             self.start(stmts, false, window, cx);
         }
+    }
+
+    /// Puts the editor's cursor at a byte offset and focuses it.
+    fn jump_to(&mut self, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.editor.read(cx).value().to_string();
+        let offset = offset.min(text.len());
+        let before = &text[..offset];
+        let line = before.matches('\n').count() as u32;
+        let col = before
+            .rsplit('\n')
+            .next()
+            .unwrap_or("")
+            .encode_utf16()
+            .count() as u32;
+        self.editor.update(cx, |e, cx| {
+            e.set_cursor_position(
+                gpui_kit::component::input::Position::new(line, col),
+                window,
+                cx,
+            );
+            e.focus(window, cx);
+        });
     }
 
     /// Checks the guards, then runs the statements one after another.
@@ -522,6 +556,8 @@ impl Workspace {
             t.delegate_mut().reset(Vec::new());
             t.refresh(cx);
         });
+        self.run_index = 0;
+        self.error_at = None;
         self.run = RunState::Running {
             started: Instant::now(),
         };
@@ -602,6 +638,8 @@ impl Workspace {
                     .active_config()
                     .map(|c| c.name.clone())
                     .unwrap_or_default();
+                let origin = self.run_origins.get(self.run_index).copied().flatten();
+                self.run_index += 1;
                 match result {
                     Ok(summary) => {
                         for n in &summary.notices {
@@ -629,6 +667,18 @@ impl Workspace {
                         let mut text = match &e.code {
                             Some(code) => format!("[{code}] {}", e.message),
                             None => e.message.clone(),
+                        };
+                        // Map the server's character position back to the editor.
+                        self.error_at = match (e.position, origin) {
+                            (Some(p), Some(o)) => {
+                                let byte = sql
+                                    .char_indices()
+                                    .nth(p)
+                                    .map(|(b, _)| b)
+                                    .unwrap_or(sql.len());
+                                Some(o + byte)
+                            }
+                            _ => None,
                         };
                         if let Some(p) = e.position {
                             text.push_str(&format!(" (at character {})", p + 1));
@@ -770,6 +820,7 @@ impl Workspace {
     /// Peeks at a table from the schema tree. The editor is left alone: the
     /// user's SQL is never replaced as a side effect.
     fn preview(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.run_origins = vec![None];
         self.start(
             vec![sql.trim_end_matches(';').to_owned()],
             false,
@@ -948,6 +999,19 @@ fn connection_menu(
             |this, id, _, cx| this.copy_url_for(id, cx),
         ))
     }
+}
+
+/// Linear-style tooltips: the first one waits, but once a tooltip is up the
+/// next button's shows at once, because the user is clearly exploring. The
+/// kit implements the switch; we give it a grace long enough to cross a gap.
+pub const TIP_DELAY: std::time::Duration = std::time::Duration::from_millis(500);
+pub const TIP_GRACE: std::time::Duration = std::time::Duration::from_millis(400);
+
+pub fn install_tooltip_timing(cx: &mut App) {
+    gpui_kit::base::TooltipDefaults::new()
+        .with_show_delay(TIP_DELAY)
+        .with_grace_period(TIP_GRACE)
+        .install(cx);
 }
 
 fn summary_line(s: &Summary) -> String {
@@ -2040,12 +2104,34 @@ impl Workspace {
                                 .gap_2()
                                 .text_color(colors::error_text())
                                 .child(icons::error())
-                                .child(e.code.clone().unwrap_or_else(|| "Error".into())),
+                                .child(match &e.code {
+                                    // The word says what happened; the code is for searching.
+                                    Some(code) => format!("Error · {code}"),
+                                    None => "Error".into(),
+                                }),
                         )
                         .child(div().text_size(px(ts::BODY)).child(e.message.clone()))
                         .when_some(e.detail.clone(), |d, x| d.child(small_text(x)))
                         .when_some(e.hint.clone(), |d, x| {
                             d.child(small_text(format!("Hint: {x}")))
+                        })
+                        // The user wants to fix it: take them to the spot.
+                        .when_some(self.error_at, |d, at| {
+                            let text = self.editor.read(cx).value().to_string();
+                            let before = &text[..at.min(text.len())];
+                            let line = before.matches('\n').count() + 1;
+                            let col = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
+                            d.child(
+                                h_flex().pt_1().child(
+                                    Button::new("go-to-error")
+                                        .small()
+                                        .icon(icons::locate())
+                                        .label(format!("Go to error (line {line}, column {col})"))
+                                        .on_click(cx.listener(move |this, _, w, cx| {
+                                            this.jump_to(at, w, cx)
+                                        })),
+                                ),
+                            )
                         })
                         .into_any_element()
                 }
@@ -2212,7 +2298,7 @@ impl Workspace {
             )
     }
 
-    fn render_status_bar(&self) -> impl IntoElement {
+    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let cfg = self.active_config();
         let conn_text = match (&self.conn, cfg) {
             (
@@ -2274,11 +2360,23 @@ impl Workspace {
                             }),
                     )
             }))
-            .child(if self.commit_mode == CommitMode::Manual {
-                "Manual commit"
-            } else {
-                "Auto-commit"
-            })
+            // Looks like status, acts like a control: click to switch.
+            .child(
+                h_flex()
+                    .id("status-commit-mode")
+                    .px_1()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(colors::bg_selected()))
+                    .child(if self.commit_mode == CommitMode::Manual {
+                        "Manual commit"
+                    } else {
+                        "Auto-commit"
+                    })
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.toggle_commit_mode(&ToggleCommitMode, w, cx)
+                    })),
+            )
             .when(self.tx_open, |d| {
                 let mins = self
                     .tx_since
@@ -2401,7 +2499,7 @@ impl Render for Workspace {
                             ),
                     ),
             )
-            .child(self.render_status_bar())
+            .child(self.render_status_bar(cx))
     }
 }
 

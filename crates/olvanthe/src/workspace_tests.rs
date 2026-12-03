@@ -23,6 +23,7 @@ fn setup(cx: &mut TestAppContext, env: Environment) -> Fixture {
     cx.update(|cx| {
         gpui_kit::init(cx);
         crate::actions::bind_keys(cx);
+        super::install_tooltip_timing(cx);
     });
 
     let dir = tempfile::tempdir().unwrap();
@@ -558,4 +559,50 @@ fn prod_guard_enter_needs_the_typed_name(cx: &mut TestAppContext) {
     f.cx.simulate_keystrokes("ctrl-alt-enter");
     wait(&mut f, "committed", |w| !w.tx_open);
     assert_eq!(count_items(&f), 0);
+}
+
+#[gpui::test]
+fn sql_errors_jump_to_their_position(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    // SQLite reports no position; set one by hand the way PostgreSQL would.
+    set_sql(&mut f, "select 1;\nselect nope from items;");
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| {
+        ws.update(cx, |w, cx| {
+            w.run_origins = vec![Some(10)];
+            w.run_index = 0;
+            w.on_run_event(
+                super::RunEvent::StatementDone {
+                    sql: "select nope from items".into(),
+                    result: Err({
+                        let mut e =
+                            olv_drivers::DriverError::query("column \"nope\" does not exist");
+                        e.position = Some(7);
+                        e
+                    }),
+                    wrote: false,
+                },
+                window,
+                cx,
+            );
+        })
+    });
+    let at =
+        f.ws.read_with(&f.cx, |w, _| w.error_at)
+            .expect("error located");
+    assert_eq!(at, 17, "byte offset of `nope` in the editor");
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.jump_to(at, window, cx)));
+    let cursor = f.ws.read_with(&f.cx, |w, cx| w.editor.read(cx).cursor());
+    assert_eq!(cursor, 17);
+}
+
+#[gpui::test]
+fn tooltips_warm_up_while_exploring(cx: &mut TestAppContext) {
+    let _f = setup(cx, Environment::Local);
+    cx.update(|cx| {
+        let t = gpui_kit::base::TooltipDefaults::global(cx);
+        assert_eq!(t.show_delay(), super::TIP_DELAY);
+        // Long enough to move the pointer across the gap to the next button.
+        assert_eq!(t.grace_period(), super::TIP_GRACE);
+    });
 }

@@ -212,11 +212,32 @@ fn map_err(e: rusqlite::Error) -> DriverError {
             return DriverError::cancelled();
         }
     }
-    let mut err = DriverError::query(e.to_string());
-    if let rusqlite::Error::SqliteFailure(f, _) = &e {
-        err.code = Some(format!("{:?}", f.code));
+    match &e {
+        // SQLite says where it stopped: keep the plain message and turn the
+        // byte offset into the character offset `position` promises.
+        rusqlite::Error::SqlInputError {
+            error,
+            msg,
+            sql,
+            offset,
+        } => {
+            let mut err = DriverError::query(msg.clone());
+            // "Unknown" is SQLite's generic SQLITE_ERROR: no code beats a vague one.
+            err.code =
+                (error.code != rusqlite::ErrorCode::Unknown).then(|| format!("{:?}", error.code));
+            err.position = usize::try_from(*offset)
+                .ok()
+                .filter(|&o| o <= sql.len() && sql.is_char_boundary(o))
+                .map(|o| sql[..o].chars().count());
+            err
+        }
+        rusqlite::Error::SqliteFailure(f, _) => {
+            let mut err = DriverError::query(e.to_string());
+            err.code = Some(format!("{:?}", f.code));
+            err
+        }
+        _ => DriverError::query(e.to_string()),
     }
-    err
 }
 
 #[cfg(test)]
@@ -309,6 +330,18 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind, ErrorKind::Query);
         assert!(err.message.contains("missing_table"));
+    }
+
+    /// The error points at the bad name, counted in characters.
+    #[tokio::test]
+    async fn errors_carry_their_position() {
+        let mut s = seeded().await;
+        let err = s
+            .execute("select 'é', nope from orders", &mut CollectSink::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.message, "no such column: nope");
+        assert_eq!(err.position, Some(12));
     }
 
     #[tokio::test]

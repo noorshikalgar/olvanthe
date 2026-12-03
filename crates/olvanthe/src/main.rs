@@ -28,6 +28,7 @@ fn main() {
             gpui_kit::init(cx);
             colors::apply(settings.theme, cx);
             actions::bind_keys(cx);
+            workspace::install_tooltip_timing(cx);
 
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::centered(size(px(1440.), px(900.)), cx)),
