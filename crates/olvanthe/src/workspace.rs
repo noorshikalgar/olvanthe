@@ -8,8 +8,8 @@ use std::time::Instant;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::highlighter::{Diagnostic, DiagnosticSeverity};
 use gpui_kit::component::input::{
-    Editor, EditorState, GutterDecoration, GutterDecorationCollection, Input, InputState,
-    RangeDecoration, RangeDecorationCollection, RangeDecorationStyle,
+    Editor, EditorState, GutterDecoration, GutterDecorationCollection, Input, InputEvent,
+    InputState, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle,
 };
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::table::{DataTable, TableState};
@@ -189,7 +189,24 @@ pub struct Workspace {
     flash_task: Option<Task<()>>,
     /// Line, column (1-based) and selected characters, for the editor footer.
     caret: (usize, usize, usize),
+    /// Briefly outlines a connection row after "show me" from the status bar.
+    reveal: Option<Uuid>,
+    reveal_task: Option<Task<()>>,
+    /// Statements of the current run, so a dropped connection can offer them again.
+    run_statements: Vec<String>,
+    /// What was not run because the connection dropped; "Run again" sends it.
+    lost_run: Option<Vec<String>>,
+    /// `session.toml`: restored at start, saved as the user works.
+    session_path: std::path::PathBuf,
+    save_task: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
 }
+
+/// Editor text is saved this long after the last keystroke.
+pub const AUTOSAVE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long a revealed connection row stays outlined.
+pub const REVEAL: std::time::Duration = std::time::Duration::from_millis(1200);
 
 /// How long the "this ran" fill stays.
 pub const FLASH: std::time::Duration = std::time::Duration::from_millis(450);
@@ -384,6 +401,13 @@ impl Workspace {
             flash_mark,
             flash_task: None,
             caret: (1, 1, 0),
+            reveal: None,
+            reveal_task: None,
+            run_statements: Vec::new(),
+            lost_run: None,
+            session_path: std::path::PathBuf::new(),
+            save_task: None,
+            _subscriptions: Vec::new(),
             ssh_pool: crate::ssh::SshPool::default(),
             known_hosts: crate::ssh::default_known_hosts(),
             active_tab: 0,
@@ -397,13 +421,79 @@ impl Workspace {
             .parent()
             .map(|d| d.join("settings.toml"))
             .unwrap_or_else(|| "settings.toml".into());
+        this.session_path = this.settings_path.with_file_name("session.toml");
+
+        // Pick up where the user left off.
+        let saved = olv_core::SessionState::load(&this.session_path);
+        this.show_side = saved.show_side;
+        this.show_output = saved.show_output;
+        if let Some(text) = &saved.editor_text {
+            let cursor = position_of(text, saved.cursor);
+            this.editor.update(cx, |e, cx| {
+                e.set_value(text.clone(), window, cx);
+                e.set_cursor_position(cursor, window, cx);
+            });
+        }
+        // Typing schedules an autosave; quitting saves right away.
+        let editor = this.editor.clone();
+        this._subscriptions.push(cx.subscribe_in(
+            &editor,
+            window,
+            |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.save_session_soon(window, cx);
+                }
+            },
+        ));
+        this._subscriptions.push(cx.on_app_quit(|this, cx| {
+            this.save_task = None;
+            this.save_session(cx);
+            async {}
+        }));
+
         // Start with the editor focused, so shortcuts work before any click.
         this.editor.update(cx, |e, cx| e.focus(window, cx));
-        // Open the first connection so there is something to query right away.
-        if let Some(first) = this.store.all().first().map(|c| c.id) {
-            this.connect(first, window, cx);
+        // Reopen the last connection, else the first, so there is something
+        // to query right away.
+        let start = saved
+            .last_connection
+            .filter(|id| this.store.get(*id).is_some())
+            .or_else(|| this.store.all().first().map(|c| c.id));
+        if let Some(id) = start {
+            this.connect(id, window, cx);
         }
         this
+    }
+
+    /// Saves the session after [`AUTOSAVE`] of quiet; each call restarts the wait.
+    fn save_session_soon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(AUTOSAVE).await;
+            let _ = this.update(cx, |this, cx| this.save_session(cx));
+        }));
+    }
+
+    fn save_session(&mut self, cx: &mut Context<Self>) {
+        let (text, cursor) = self
+            .editor
+            .read_with(cx, |e, _| (e.value().to_string(), e.cursor()));
+        self.write_session(text, cursor);
+    }
+
+    fn write_session(&mut self, text: String, cursor: usize) {
+        if self.session_path.as_os_str().is_empty() {
+            return;
+        }
+        let state = olv_core::SessionState {
+            last_connection: self.active,
+            editor_text: Some(text),
+            cursor,
+            show_side: self.show_side,
+            show_output: self.show_output,
+        };
+        if let Err(e) = state.save(&self.session_path) {
+            self.info(Level::Warning, format!("Could not save the session: {e}"));
+        }
     }
 
     fn active_config(&self) -> Option<&ConnectionConfig> {
@@ -697,6 +787,7 @@ impl Workspace {
             );
             return;
         }
+        self.lost_run = None;
         let ConnState::Connected { session, .. } = &self.conn else {
             self.info(
                 Level::Warning,
@@ -770,6 +861,7 @@ impl Workspace {
 
         let mailbox = Mailbox::new();
         let out = mailbox.clone();
+        self.run_statements = statements.clone();
         // The statements run in a spawned task; the UI only reads the mailbox.
         let _ = io::spawn(async move {
             let mut s = session.lock().await;
@@ -912,7 +1004,17 @@ impl Workspace {
                             ok: false,
                             detail: e.message.clone(),
                         });
+                        let lost = e.kind == ErrorKind::Connect;
                         self.run = RunState::Failed(e);
+                        if lost {
+                            // This statement and the ones after it never ran.
+                            let rest = self
+                                .run_statements
+                                .get(self.run_index.saturating_sub(1)..)
+                                .map(<[String]>::to_vec)
+                                .unwrap_or_default();
+                            self.connection_lost(rest, window, cx);
+                        }
                     }
                 }
             }
@@ -923,6 +1025,33 @@ impl Workspace {
             }
         }
         cx.notify();
+    }
+
+    /// The server dropped the session (restart, network, idle kill). Reconnect
+    /// once, say what happened, and offer to run the lost statements again;
+    /// never re-run by itself, since a write may already have landed.
+    fn connection_lost(&mut self, rest: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.active else { return };
+        if self.tx_open {
+            self.info(
+                Level::Warning,
+                "The open transaction ended with the connection; the server rolled it back.",
+            );
+        }
+        self.tx_open = false;
+        self.tx_statements = 0;
+        self.tx_since = None;
+        self.info(Level::Warning, "Connection lost. Reconnecting…");
+        self.conn = ConnState::Disconnected;
+        self.lost_run = (!rest.is_empty()).then_some(rest);
+        self.connect(id, window, cx);
+    }
+
+    fn run_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(statements) = self.lost_run.take() {
+            self.run_origins = vec![None; statements.len()];
+            self.start(statements, false, window, cx);
+        }
     }
 
     /// Enter in the danger guard: runs only once the typed name matches.
@@ -1510,6 +1639,12 @@ impl Workspace {
                         .text_size(px(ts::BODY))
                         .when(active, |d| d.bg(colors::bg_selected()))
                         .hover(|d| d.bg(colors::bg_elevated()))
+                        .border_1()
+                        .border_color(if self.reveal == Some(id) {
+                            colors::accent()
+                        } else {
+                            gpui_kit::transparent_black().into()
+                        })
                         .child(env_dot(c.environment, connected))
                         .child(badge(c.engine.badge()))
                         .child(
@@ -2433,6 +2568,36 @@ impl Workspace {
                         .when_some(e.hint.clone(), |d, x| {
                             d.child(small_text(format!("Hint: {x}")))
                         })
+                        // The connection dropped: say so plainly and offer the rerun.
+                        .when_some(self.lost_run.as_ref(), |d, lost| {
+                            let ready = matches!(self.conn, ConnState::Connected { .. });
+                            let n = lost.len();
+                            d.child(
+                                h_flex()
+                                    .pt_1()
+                                    .gap_2()
+                                    .child(small_text(if ready {
+                                        "Reconnected. Nothing was run again yet."
+                                    } else {
+                                        "Reconnecting…"
+                                    }))
+                                    .child(
+                                        Button::new("run-again")
+                                            .small()
+                                            .primary()
+                                            .icon(icons::reconnect())
+                                            .label(if n == 1 {
+                                                "Run again".to_string()
+                                            } else {
+                                                format!("Run the {n} statements again")
+                                            })
+                                            .disabled(!ready)
+                                            .on_click(
+                                                cx.listener(|this, _, w, cx| this.run_again(w, cx)),
+                                            ),
+                                    ),
+                            )
+                        })
                         // The user wants to fix it: take them to the spot.
                         .when_some(self.error_at, |d, at| {
                             let text = self.editor.read(cx).value().to_string();
@@ -2650,8 +2815,24 @@ impl Workspace {
             .text_size(px(ts::SMALL))
             .text_color(colors::text_soft())
             .children(cfg.map(|c| {
+                let id = c.id;
+                let offline = matches!(self.conn, ConnState::Failed(_) | ConnState::Disconnected);
                 h_flex()
+                    .id("status-connection")
                     .gap_1p5()
+                    .px_1p5()
+                    .h_full()
+                    .cursor_pointer()
+                    .hover(|d| d.bg(colors::bg_elevated()))
+                    .on_click(cx.listener(move |this, _, w, cx| this.reveal_connection(id, w, cx)))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(if offline {
+                            "Show in the tree and connect again"
+                        } else {
+                            "Show in the connection tree"
+                        })
+                        .build(window, cx)
+                    })
                     .child(icons::plug().size(px(12.)))
                     .child(env_dot(
                         c.environment,
@@ -2719,13 +2900,34 @@ impl Workspace {
             .child(div().text_color(colors::text_muted()).child(conn_text))
     }
 
+    /// The status bar's connection: open the tree, outline the row for a
+    /// moment, and reconnect if the connection is down (that is why people
+    /// click a red "Not connected").
+    fn reveal_connection(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_side = true;
+        self.reveal = Some(id);
+        self.reveal_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(REVEAL).await;
+            let _ = this.update(cx, |this, cx| {
+                this.reveal = None;
+                cx.notify();
+            });
+        }));
+        if matches!(self.conn, ConnState::Failed(_) | ConnState::Disconnected) {
+            self.connect(id, window, cx);
+        }
+        cx.notify();
+    }
+
     fn toggle_side(&mut self, _: &ToggleSidePanel, _: &mut Window, cx: &mut Context<Self>) {
         self.show_side = !self.show_side;
+        self.save_session(cx);
         cx.notify();
     }
 
     fn toggle_output(&mut self, _: &ToggleOutputPanel, _: &mut Window, cx: &mut Context<Self>) {
         self.show_output = !self.show_output;
+        self.save_session(cx);
         cx.notify();
     }
 

@@ -748,3 +748,150 @@ fn typing_suggests_columns_of_the_query_table(cx: &mut TestAppContext) {
         );
     });
 }
+
+/// Clicking the status-bar connection opens the tree and outlines the row.
+#[gpui::test]
+fn status_bar_connection_reveals_it(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    wait(&mut f, "connected", |w| {
+        matches!(w.conn, ConnState::Connected { .. })
+    });
+    f.cx.simulate_keystrokes("ctrl-b");
+    let id = f.ws.read_with(&f.cx, |w, _| {
+        assert!(!w.show_side);
+        w.active.unwrap()
+    });
+    f.cx.update(|window, cx| f.ws.update(cx, |w, cx| w.reveal_connection(id, window, cx)));
+    f.ws.read_with(&f.cx, |w, _| {
+        assert!(w.show_side);
+        assert_eq!(w.reveal, Some(id));
+    });
+    f.cx.executor().advance_clock(super::REVEAL);
+    f.cx.run_until_parked();
+    f.ws.read_with(&f.cx, |w, _| assert_eq!(w.reveal, None));
+}
+
+// ---- dropped connections (needs OLV_TEST_PG) ----------------------------------
+
+/// `postgres://user:password@host:port/db` → a saved connection + its secret.
+fn pg_config(url: &str) -> (ConnectionConfig, String) {
+    let rest = url.trim_start_matches("postgres://");
+    let (auth, hostpart) = rest.split_once('@').unwrap();
+    let (user, password) = auth.split_once(':').unwrap();
+    let (hostport, db) = hostpart.split_once('/').unwrap_or((hostpart, "postgres"));
+    let (host, port) = hostport.split_once(':').unwrap_or((hostport, "5432"));
+    let mut c = ConnectionConfig::new("lab-pg", olv_core::Engine::Postgres);
+    c.host = Some(host.into());
+    c.port = port.parse().ok();
+    c.user = Some(user.into());
+    c.database = Some(db.into());
+    (c, password.into())
+}
+
+/// The server kills our session: the app reconnects by itself and offers
+/// "Run again" for what did not run, and that rerun works.
+#[gpui::test]
+fn dropped_connection_reconnects_and_offers_run_again(cx: &mut TestAppContext) {
+    let Ok(url) = std::env::var("OLV_TEST_PG") else {
+        eprintln!("OLV_TEST_PG not set; skipping");
+        return;
+    };
+    let mut f = setup(cx, Environment::Local);
+    let (pg, password) = pg_config(&url);
+    let secrets = Arc::new(MemorySecrets::default());
+    olv_core::SecretStore::set(&*secrets, pg.id, &password).unwrap();
+    let id = pg.id;
+    f.ws.update(&mut f.cx, |w, _| {
+        w.store.upsert(pg.clone()).unwrap();
+        w.secrets = secrets.clone();
+    });
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_connection(id, window, cx)));
+    wait(&mut f, "connected", |w| {
+        w.active == Some(id) && matches!(w.conn, ConnState::Connected { .. })
+    });
+
+    // Learn our backend's pid, then end it from a second session.
+    set_sql(&mut f, "select pg_backend_pid()");
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "pid", finished);
+    let pid = f.ws.read_with(&f.cx, |w, cx| {
+        w.table.read(cx).delegate().result.rows[0][0].to_string()
+    });
+    crate::runtime::rt().block_on(async {
+        let mut admin = olv_drivers::connect(&pg, &*secrets).await.unwrap();
+        admin
+            .execute(
+                &format!("select pg_terminate_backend({pid})"),
+                &mut olv_drivers::CollectSink::default(),
+            )
+            .await
+            .unwrap();
+    });
+
+    set_sql(&mut f, "select 40 + 2");
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "reconnected with a rerun offer", |w| {
+        matches!(w.conn, ConnState::Connected { .. })
+            && w.lost_run.as_deref() == Some(&["select 40 + 2".to_string()][..])
+    });
+    f.ws.read_with(&f.cx, |w, _| {
+        assert!(w
+            .messages
+            .iter()
+            .any(|m| m.text.contains("Connection lost")));
+    });
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.run_again(window, cx)));
+    wait(&mut f, "rerun finished", |w| {
+        matches!(w.run, RunState::Done(_))
+    });
+    f.ws.read_with(&f.cx, |w, cx| {
+        assert_eq!(
+            w.table.read(cx).delegate().result.rows[0][0],
+            olv_drivers::Value::Int(42)
+        );
+        assert!(w.lost_run.is_none());
+    });
+}
+
+/// Text, caret, panels and the connection come back after a restart.
+#[gpui::test]
+fn the_session_is_restored_after_a_restart(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    // A second connection, made active, so "last" differs from "first".
+    let mut other = ConnectionConfig::sqlite("second-db", f.db.to_string_lossy());
+    other.read_only = Some(false);
+    let other_id = other.id;
+    f.ws.update(&mut f.cx, |w, _| w.store.upsert(other).unwrap());
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_connection(other_id, window, cx)));
+    wait(&mut f, "second connected", |w| {
+        w.active == Some(other_id) && matches!(w.conn, ConnState::Connected { .. })
+    });
+
+    set_sql(&mut f, "select 1;");
+    let editor = f.ws.read_with(&f.cx, |w, _| w.editor.clone());
+    f.cx.update(|_, cx| editor.update(cx, |e, cx| e.set_selected_range(9..9, cx)));
+    f.cx.simulate_input("\nselect name from items");
+    f.cx.simulate_keystrokes("ctrl-j"); // hide the output panel
+    f.cx.executor().advance_clock(super::AUTOSAVE);
+    f.cx.run_until_parked();
+
+    let store = ConnectionStore::load(f._dir.path().join("connections.toml")).unwrap();
+    let (again, vcx) = cx.add_window_view(|window, cx| {
+        Workspace::with_store(store, Arc::new(MemorySecrets::default()), window, cx)
+    });
+    vcx.read(|cx| {
+        let w = again.read(cx);
+        assert_eq!(
+            w.editor.read(cx).value().to_string(),
+            "select 1;\nselect name from items"
+        );
+        assert_eq!(
+            w.editor.read(cx).cursor(),
+            "select 1;\nselect name from items".len()
+        );
+        assert!(!w.show_output);
+        assert_eq!(w.active, Some(other_id));
+    });
+}

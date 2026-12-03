@@ -2,10 +2,12 @@
 
 mod connection;
 mod secrets;
+mod session;
 mod settings;
 mod store;
 
 pub use connection::{CommitMode, ConnectionConfig, Engine, Environment, SshAuth};
 pub use secrets::{KeyringSecrets, MemorySecrets, SecretError, SecretStore};
+pub use session::SessionState;
 pub use settings::{Settings, ThemeChoice};
 pub use store::{config_dir, ConnectionStore, StoreError};

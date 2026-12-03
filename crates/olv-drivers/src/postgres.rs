@@ -307,6 +307,11 @@ fn map_err(e: &tokio_postgres::Error) -> DriverError {
         return DriverError::cancelled(); // query_canceled
     }
     let mut err = DriverError::query(db.message());
+    // 57P01–57P03: the server ended this session (admin shutdown, crash
+    // recovery, not accepting connections). The session is gone.
+    if db.code().code().starts_with("57P") {
+        err.kind = ErrorKind::Connect;
+    }
     err.code = Some(db.code().code().to_owned());
     err.detail = db.detail().map(str::to_owned);
     err.hint = db.hint().map(str::to_owned);
