@@ -15,7 +15,7 @@ mod terminal_view;
 mod workspace;
 
 use gpui_kit::*;
-use olv_core::{Settings, ThemeChoice};
+use olv_core::Settings;
 
 fn main() {
     runtime::init();
@@ -26,7 +26,7 @@ fn main() {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            colors::apply(settings.theme == ThemeChoice::Light, cx);
+            colors::apply(settings.theme, cx);
             actions::bind_keys(cx);
 
             let options = WindowOptions {

@@ -7,7 +7,7 @@ use std::time::Instant;
 
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputState};
-use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::table::{DataTable, TableState};
 use gpui_kit::component::{
     h_flex, h_resizable, resizable_panel, v_flex, v_resizable, Disableable, Icon, Sizable, TitleBar,
@@ -1003,37 +1003,43 @@ impl Workspace {
                 .child(div().font_weight(FontWeight::SEMIBOLD).child("Olvanthe"))
                 .child(small_text("· Default workspace"))
                 .child(div().flex_1())
-                .child(
-                    Button::new("theme-toggle")
+                .child({
+                    // A menu of themes, the current one checked; the
+                    // shortcut cycles through them without opening it.
+                    let ws = cx.entity().downgrade();
+                    Button::new("theme-menu")
                         .ghost()
                         .small()
-                        .icon(if light { icons::moon() } else { icons::sun() })
-                        .tooltip(format!(
-                            "{} theme ({m}+K {m}+T)",
-                            if light { "Dark" } else { "Light" },
-                            m = mod_key()
-                        ))
-                        .on_click(
-                            cx.listener(|this, _, w, cx| this.toggle_theme(&ToggleTheme, w, cx)),
-                        ),
-                ),
+                        .icon(if light { icons::sun() } else { icons::moon() })
+                        .label(colors::name(colors::current()))
+                        .tooltip(format!("Theme ({m}+K {m}+T to cycle)", m = mod_key()))
+                        .dropdown_menu(move |mut menu, _, _| {
+                            for t in colors::THEMES {
+                                let ws = ws.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(colors::name(t))
+                                        .checked(colors::current() == t)
+                                        .on_click(move |_, _, cx| {
+                                            let _ = ws.update(cx, |this, cx| this.set_theme(t, cx));
+                                        }),
+                                );
+                            }
+                            menu
+                        })
+                }),
         )
     }
 
-    fn toggle_theme(&mut self, _: &ToggleTheme, _: &mut Window, cx: &mut Context<Self>) {
-        let light = !colors::is_light();
-        colors::apply(light, cx);
-        let settings = olv_core::Settings {
-            theme: if light {
-                olv_core::ThemeChoice::Light
-            } else {
-                olv_core::ThemeChoice::Dark
-            },
-        };
-        if let Err(e) = settings.save(&self.settings_path) {
+    fn set_theme(&mut self, theme: olv_core::ThemeChoice, cx: &mut Context<Self>) {
+        colors::apply(theme, cx);
+        if let Err(e) = (olv_core::Settings { theme }).save(&self.settings_path) {
             self.info(Level::Warning, format!("Theme changed but not saved: {e}"));
         }
         cx.notify();
+    }
+
+    fn toggle_theme(&mut self, _: &ToggleTheme, _: &mut Window, cx: &mut Context<Self>) {
+        self.set_theme(colors::next(colors::current()), cx);
     }
 
     fn render_activity_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {

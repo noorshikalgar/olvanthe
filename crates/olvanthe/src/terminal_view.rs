@@ -292,7 +292,7 @@ impl Focusable for TerminalView {
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = Self::palette();
-        let bg = rgb(palette.background);
+        let bg = colors::term_bg();
         let mono = cx.theme().mono_font_family.clone();
         let cw = self.cell_width(window, cx).unwrap_or(px(7.8));
         let bounds = self.bounds.clone();

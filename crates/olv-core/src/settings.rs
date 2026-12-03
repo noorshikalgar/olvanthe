@@ -11,6 +11,7 @@ pub enum ThemeChoice {
     #[default]
     Dark,
     Light,
+    Graphite,
 }
 
 /// User settings in `settings.toml`. Unknown keys are ignored and missing

@@ -1,29 +1,57 @@
-//! Colour tokens from the PRD (section 6.8), for the dark and light themes.
+//! Colour tokens for the three themes (Midnight, Graphite, Daylight).
+//!
+//! Every colour in the UI comes from here. Each token has one value per
+//! theme; the contrast tests below hold every theme to the design rules.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{rgb, rgba, App, Rgba};
-use olv_core::Environment;
+use olv_core::{Environment, ThemeChoice};
 
-static LIGHT: AtomicBool = AtomicBool::new(false);
+/// The themes, in the order Ctrl+K Ctrl+T cycles through them.
+pub const THEMES: [ThemeChoice; 3] = [ThemeChoice::Dark, ThemeChoice::Graphite, ThemeChoice::Light];
+
+static CURRENT: AtomicU8 = AtomicU8::new(0);
+
+fn index(t: ThemeChoice) -> usize {
+    match t {
+        ThemeChoice::Dark => 0,
+        ThemeChoice::Graphite => 1,
+        ThemeChoice::Light => 2,
+    }
+}
+
+pub fn current() -> ThemeChoice {
+    THEMES[CURRENT.load(Ordering::Relaxed) as usize % THEMES.len()]
+}
 
 pub fn is_light() -> bool {
-    LIGHT.load(Ordering::Relaxed)
+    current() == ThemeChoice::Light
+}
+
+/// Display name of a theme.
+pub fn name(t: ThemeChoice) -> &'static str {
+    match t {
+        ThemeChoice::Dark => "Midnight",
+        ThemeChoice::Graphite => "Graphite",
+        ThemeChoice::Light => "Daylight",
+    }
+}
+
+pub fn next(t: ThemeChoice) -> ThemeChoice {
+    THEMES[(index(t) + 1) % THEMES.len()]
 }
 
 /// Switches every token and the component theme, and repaints all windows.
-pub fn apply(light: bool, cx: &mut App) {
-    LIGHT.store(light, Ordering::Relaxed);
-    Theme::change(
-        if light {
-            ThemeMode::Light
-        } else {
-            ThemeMode::Dark
-        },
-        None,
-        cx,
-    );
+pub fn apply(theme: ThemeChoice, cx: &mut App) {
+    CURRENT.store(index(theme) as u8, Ordering::Relaxed);
+    let mode = if theme == ThemeChoice::Light {
+        ThemeMode::Light
+    } else {
+        ThemeMode::Dark
+    };
+    Theme::change(mode, None, cx);
     Theme::update(cx, apply_to_theme);
 }
 
@@ -36,33 +64,35 @@ pub mod type_scale {
 }
 
 macro_rules! tokens {
-    ($($name:ident => $dark:literal, $light:literal;)*) => {
+    ($($name:ident => $midnight:literal, $graphite:literal, $daylight:literal;)*) => {
         $(pub fn $name() -> Rgba {
-            if is_light() { rgb($light) } else { rgb($dark) }
+            rgb([$midnight, $graphite, $daylight][index(current())])
         })*
 
-        /// Every token as (name, dark, light), for the contrast test.
+        /// Every token as (name, [midnight, graphite, daylight]), for the tests.
         #[cfg(test)]
-        pub(crate) const TOKENS: &[(&str, u32, u32)] = &[$((stringify!($name), $dark, $light)),*];
+        pub(crate) const TOKENS: &[(&str, [u32; 3])] = &[$((stringify!($name), [$midnight, $graphite, $daylight])),*];
     };
 }
 
 tokens! {
-    bg_base => 0x0F1115, 0xFFFFFF;
-    bg_panel => 0x161921, 0xF5F6F8;
-    bg_elevated => 0x1E222C, 0xFFFFFF;
-    bg_selected => 0x262B37, 0xE6E8F0;
-    border => 0x2A2F3A, 0xE1E4EA;
-    text => 0xE6E8EE, 0x1A1D24;
-    text_muted => 0x9AA2B3, 0x555C6A;
-    text_soft => 0xB8BFCE, 0x3D4350;
-    accent => 0x8B7CF6, 0x6D5AE6;
-    ok_text => 0x7FE0AE, 0x146B42;
-    warn => 0xF2A93B, 0x8A5300;
-    warn_soft => 0x3D2E12, 0xFDF1DC;
-    error => 0xF0524F, 0xD1302D;
-    error_text => 0xFF8A87, 0xB42320;
-    error_soft => 0x2A1517, 0xFDECEC;
+    //            Midnight   Graphite   Daylight (soft, never pure white)
+    bg_base     => 0x0F1115, 0x1C1D1F, 0xF3F4F6;
+    bg_panel    => 0x161921, 0x232427, 0xE8EAEE;
+    bg_elevated => 0x1E222C, 0x2B2C30, 0xF8F9FA;
+    bg_selected => 0x262B37, 0x34363B, 0xDCE0E7;
+    border      => 0x2A2F3A, 0x3A3C41, 0xCDD2DA;
+    text        => 0xE6E8EE, 0xECECEE, 0x1B1F27;
+    text_muted  => 0x9AA2B3, 0xAAACB2, 0x4F5664;
+    text_soft   => 0xB8BFCE, 0xC8CACF, 0x343A46;
+    accent      => 0x8B7CF6, 0x6FA8F5, 0x5A48D8;
+    ok_text     => 0x7FE0AE, 0x7FD8A6, 0x0F5C38;
+    warn        => 0xF2A93B, 0xF0B45A, 0x7F4D00;
+    warn_soft   => 0x3D2E12, 0x3A2F1C, 0xF4E6CC;
+    error       => 0xF0524F, 0xF06A62, 0xC0302C;
+    error_text  => 0xFF8A87, 0xFF9A92, 0xA2221F;
+    error_soft  => 0x2A1517, 0x33201F, 0xF6E3E2;
+    term_bg     => 0x0B0D11, 0x18191B, 0xEEF0F3;
 }
 
 /// The environment's colour: tab strip, dot and badge.
@@ -88,23 +118,52 @@ pub fn prod_tint() -> Rgba {
 /// Points the component theme at our tokens, so primary buttons, focus
 /// rings, selections and panel backgrounds match.
 pub fn apply_to_theme(theme: &mut Theme) {
-    let light = is_light();
+    let accent_now: gpui_kit::Hsla = accent().into();
     let c = &mut theme.colors;
-    c.primary = accent().into();
-    c.primary_hover = rgb(if light { 0x5B48D6 } else { 0x9A8DF8 }).into();
-    c.primary_active = rgb(if light { 0x4E3CC4 } else { 0x7A6AE8 }).into();
-    c.primary_foreground = rgb(if light { 0xFFFFFF } else { 0x0F1115 }).into();
+    c.primary = accent_now;
+    c.primary_hover = accent_now.opacity(0.88);
+    c.primary_active = accent_now.opacity(0.76);
+    c.primary_foreground = rgb(if is_light() { 0xFFFFFF } else { 0x0F1115 }).into();
     c.button_primary = c.primary;
     c.button_primary_hover = c.primary_hover;
     c.button_primary_active = c.primary_active;
     c.button_primary_foreground = c.primary_foreground;
     c.background = bg_base().into();
     c.border = border().into();
+    // Every surface the kit draws (editor, grid, menus, inputs) follows the
+    // theme too, so nothing stays on the kit's own black or white.
+    c.foreground = text().into();
+    c.muted_foreground = text_muted().into();
+    c.popover = bg_elevated().into();
+    c.popover_foreground = text().into();
+    c.input = border().into();
+    c.list = bg_base().into();
+    c.list_even = bg_panel().into();
+    c.list_hover = bg_selected().into();
+    c.table = bg_base().into();
+    c.table_even = bg_panel().into();
+    c.table_head = bg_panel().into();
+    c.table_head_foreground = text_muted().into();
+    c.table_hover = bg_selected().into();
+    c.table_row_border = border().into();
+    c.title_bar = bg_panel().into();
+    c.title_bar_border = border().into();
+    c.secondary = bg_elevated().into();
+    c.secondary_hover = bg_selected().into();
+    c.secondary_foreground = text().into();
+    c.button_secondary = bg_elevated().into();
+    c.button_secondary_hover = bg_selected().into();
+    c.button_secondary_foreground = text().into();
+    c.muted = bg_panel().into();
+    // The SQL editor takes its background from the highlight theme.
+    let mut highlight = (*theme.highlight_theme).clone();
+    highlight.style.editor_background = Some(bg_base().into());
+    theme.highlight_theme = std::sync::Arc::new(highlight);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::TOKENS;
+    use super::{name, next, THEMES, TOKENS};
 
     fn luminance(c: u32) -> f64 {
         let ch = |v: u32| {
@@ -124,58 +183,60 @@ mod tests {
         (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
     }
 
-    fn token(name: &str, light: bool) -> u32 {
-        let t = TOKENS
+    fn token(name: &str, theme: usize) -> u32 {
+        TOKENS
             .iter()
             .find(|t| t.0 == name)
-            .unwrap_or_else(|| panic!("no token {name}"));
-        if light {
-            t.2
-        } else {
-            t.1
-        }
+            .unwrap_or_else(|| panic!("no token {name}"))
+            .1[theme]
     }
+
+    const NAMES: [&str; 3] = ["Midnight", "Graphite", "Daylight"];
 
     /// Design rules: even the dimmest text is at least 5:1 on every surface.
     #[test]
     fn text_tokens_meet_contrast_on_every_surface() {
         let mut failures = Vec::new();
-        for light in [false, true] {
+        for theme in 0..3 {
             for fg in ["text", "text_soft", "text_muted", "ok_text", "error_text"] {
                 for bg in ["bg_base", "bg_panel", "bg_elevated", "bg_selected"] {
-                    let r = contrast(token(fg, light), token(bg, light));
+                    let r = contrast(token(fg, theme), token(bg, theme));
                     if r < 5.0 {
-                        failures.push(format!(
-                            "{} {fg} on {bg}: {r:.2}",
-                            if light { "light" } else { "dark" }
-                        ));
+                        failures.push(format!("{} {fg} on {bg}: {r:.2}", NAMES[theme]));
                     }
                 }
             }
-            // Warning text sits on its soft background.
-            let r = contrast(token("warn", light), token("warn_soft", light));
+            let r = contrast(token("warn", theme), token("warn_soft", theme));
             if r < 5.0 {
-                failures.push(format!(
-                    "{} warn on warn_soft: {r:.2}",
-                    if light { "light" } else { "dark" }
-                ));
+                failures.push(format!("{} warn on warn_soft: {r:.2}", NAMES[theme]));
             }
         }
         assert!(failures.is_empty(), "below 5:1:\n{}", failures.join("\n"));
     }
 
-    /// Borders and lines that carry meaning: at least 3:1 against the base.
+    /// Borders and marks that carry meaning: at least 3:1 against the base.
     #[test]
     fn accent_and_status_marks_meet_3_to_1() {
-        for light in [false, true] {
+        for theme in 0..3 {
             for mark in ["accent", "error", "warn"] {
-                let r = contrast(token(mark, light), token("bg_base", light));
-                assert!(
-                    r >= 3.0,
-                    "{} {mark}: {r:.2}",
-                    if light { "light" } else { "dark" }
-                );
+                let r = contrast(token(mark, theme), token("bg_base", theme));
+                assert!(r >= 3.0, "{} {mark}: {r:.2}", NAMES[theme]);
             }
         }
+    }
+
+    /// The light theme is soft: no surface is pure white.
+    #[test]
+    fn daylight_avoids_pure_white() {
+        for bg in ["bg_base", "bg_panel", "bg_elevated", "bg_selected"] {
+            assert_ne!(token(bg, 2), 0xFFFFFF, "{bg}");
+            assert!(luminance(token(bg, 2)) < 0.95, "{bg} is too bright");
+        }
+    }
+
+    #[test]
+    fn themes_cycle_in_order() {
+        assert_eq!(THEMES.map(name), ["Midnight", "Graphite", "Daylight"]);
+        assert_eq!(next(THEMES[2]), THEMES[0]);
     }
 }

@@ -204,15 +204,15 @@ fn panel_toggles(cx: &mut TestAppContext) {
 #[gpui::test]
 fn theme_toggle_switches_and_saves(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
-    let start = crate::colors::is_light();
+    let start = crate::colors::current();
     f.cx.simulate_keystrokes("ctrl-k ctrl-t");
-    assert_eq!(crate::colors::is_light(), !start);
+    let second = crate::colors::current();
+    assert_eq!(second, crate::colors::next(start));
     let path = f.ws.read_with(&f.cx, |w, _| w.settings_path.clone());
-    let saved = olv_core::Settings::load(&path).unwrap();
-    assert_eq!(saved.theme == olv_core::ThemeChoice::Light, !start);
-    // Back to how it was, so other tests see the default.
-    f.cx.simulate_keystrokes("ctrl-k ctrl-t");
-    assert_eq!(crate::colors::is_light(), start);
+    assert_eq!(olv_core::Settings::load(&path).unwrap().theme, second);
+    // Cycle through the rest and back to where it started.
+    f.cx.simulate_keystrokes("ctrl-k ctrl-t ctrl-k ctrl-t");
+    assert_eq!(crate::colors::current(), start);
 }
 
 // ---- terminal tabs ----------------------------------------------------------
