@@ -37,6 +37,14 @@ const FETCH_LIMIT: usize = 200_000;
 
 type SharedSession = Arc<AsyncMutex<Box<dyn Session>>>;
 
+/// An SSH port forward a connection runs through.
+#[derive(Clone)]
+struct Tunnel {
+    forward: Arc<olv_ssh::LocalForward>,
+    /// The SSH host's name, for the status bar and errors.
+    host: String,
+}
+
 enum ConnState {
     Disconnected,
     Connecting,
@@ -44,6 +52,9 @@ enum ConnState {
         session: SharedSession,
         cancel: CancelHandle,
         version: String,
+        /// Set when the connection goes through an SSH host. Dropping it
+        /// closes the local port.
+        tunnel: Option<Tunnel>,
     },
     Failed(String),
 }
@@ -101,6 +112,8 @@ struct ConnectionForm {
     path: Entity<InputState>,
     /// For SSH hosts: how to sign in.
     ssh_auth: SshAuthChoice,
+    /// For databases: the SSH host to tunnel through.
+    via: Option<Uuid>,
     error: Option<String>,
 }
 
@@ -290,12 +303,62 @@ impl Workspace {
         self.tables.clear();
         self.commit_mode = config.commit_mode();
         let secrets = self.secrets.clone();
+        let via = config.via.and_then(|h| self.store.get(h).cloned());
+        if config.via.is_some() && via.is_none() {
+            self.info(
+                Level::Error,
+                format!(
+                    "{}: its SSH host was deleted. Edit the connection.",
+                    config.name
+                ),
+            );
+            self.conn = ConnState::Failed("SSH host missing".into());
+            cx.notify();
+            return;
+        }
+        let pool = self.ssh_pool.clone();
+        let known_hosts = self.known_hosts.clone();
         let pending = io::spawn(async move {
-            let mut session = olv_drivers::connect(&config, &*secrets).await?;
+            // Through an SSH host: forward a free local port to the database
+            // and point the driver at it.
+            let mut target = config.clone();
+            let tunnel = match &via {
+                Some(host) => {
+                    let ssh = crate::ssh::session_for(host, &*secrets, &pool, &known_hosts)
+                        .await
+                        .map_err(DriverError::connect)?;
+                    let remote_host = config.host.clone().unwrap_or_else(|| "localhost".into());
+                    let remote_port = config.port.unwrap_or(5432);
+                    let fwd = ssh
+                        .forward(&remote_host, remote_port)
+                        .await
+                        .map_err(|e| DriverError::connect(e.to_string()))?;
+                    target.host = Some("127.0.0.1".into());
+                    target.port = Some(fwd.local.port());
+                    Some(Tunnel {
+                        forward: Arc::new(fwd),
+                        host: host.name.clone(),
+                    })
+                }
+                None => None,
+            };
+            let connected = olv_drivers::connect(&target, &*secrets).await;
+            let mut session = match connected {
+                Ok(s) => s,
+                Err(mut e) => {
+                    // Name the tunnel when it is the likely cause.
+                    if let Some(t) = &tunnel {
+                        if let Some(why) = t.forward.last_error() {
+                            e.message = format!("{why} (via {})", t.host);
+                        }
+                    }
+                    return Err(e);
+                }
+            };
             let version = session.server_version().await.unwrap_or_default();
             let tables = session.list_tables().await.unwrap_or_default();
             let cancel = session.cancel_handle();
-            Ok::<_, DriverError>((session, version, tables, cancel))
+            Ok::<_, DriverError>((session, version, tables, cancel, tunnel))
         });
         cx.spawn_in(window, async move |this, cx| {
             let executor = cx.background_executor().clone();
@@ -309,12 +372,13 @@ impl Workspace {
                     return; // the user picked another connection meanwhile
                 }
                 match result {
-                    Ok((session, version, tables, cancel)) => {
+                    Ok((session, version, tables, cancel, tunnel)) => {
                         this.tables = tables;
                         this.conn = ConnState::Connected {
                             session: Arc::new(AsyncMutex::new(session)),
                             cancel,
                             version,
+                            tunnel,
                         };
                     }
                     Err(e) => {
@@ -698,6 +762,7 @@ impl Workspace {
             }),
             path: field("File path, e.g. C:\\data\\app.sqlite", "", window, cx),
             ssh_auth: SshAuthChoice::Password,
+            via: None,
             error: None,
         });
         self.show_side = true;
@@ -716,6 +781,9 @@ impl Workspace {
         }
         let mut config = ConnectionConfig::new(name, form.engine);
         config.environment = form.environment;
+        if form.engine != Engine::Sqlite && form.engine != Engine::Ssh {
+            config.via = form.via;
+        }
         let password = read(&form.password, cx);
         match form.engine {
             Engine::Sqlite => {
@@ -1297,6 +1365,39 @@ impl Workspace {
                 .child(small_text(
                     "Leave the password empty to be asked in the terminal.",
                 ))
+            })
+            .when(!sqlite && !ssh, |d| {
+                // Connect through: direct, or one of the saved SSH hosts.
+                let hosts: Vec<(Uuid, String)> = self
+                    .store
+                    .all()
+                    .iter()
+                    .filter(|c| c.engine == Engine::Ssh)
+                    .map(|c| (c.id, c.name.clone()))
+                    .collect();
+                let via_btn = |key: String, target: Option<Uuid>, label: String| {
+                    Button::new(SharedString::from(key))
+                        .small()
+                        .label(label)
+                        .when(f.via == target, |b| b.primary())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(form) = &mut this.form {
+                                form.via = target;
+                            }
+                            cx.notify();
+                        }))
+                };
+                d.child(small_text("Connect through")).child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(via_btn("via-direct".into(), None, "Direct".into()))
+                        .children(
+                            hosts
+                                .into_iter()
+                                .map(|(id, name)| via_btn(format!("via-{id}"), Some(id), name)),
+                        ),
+                )
             })
             .when(!sqlite && !ssh, |d| {
                 d.child(
@@ -2064,8 +2165,21 @@ impl Workspace {
     fn render_status_bar(&self) -> impl IntoElement {
         let cfg = self.active_config();
         let conn_text = match (&self.conn, cfg) {
+            (
+                ConnState::Connected {
+                    version,
+                    tunnel: Some(t),
+                    ..
+                },
+                Some(c),
+            ) => format!(
+                "{} via {} (localhost:{}) — {version}",
+                c.display_target(),
+                t.host,
+                t.forward.local.port()
+            ),
             (ConnState::Connected { version, .. }, Some(c)) => {
-                format!("{} · {version}", c.display_target())
+                format!("{} — {version}", c.display_target())
             }
             (ConnState::Connecting, Some(c)) => format!("Connecting to {}…", c.name),
             (ConnState::Failed(reason), Some(c)) => format!("{} · not connected: {reason}", c.name),

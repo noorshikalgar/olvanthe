@@ -394,3 +394,96 @@ fn ssh_host_opens_a_shell_after_trusting_the_key(cx: &mut TestAppContext) {
         "key saved to known_hosts"
     );
 }
+
+// ---- tunnels (v0.2 gate) ----------------------------------------------------
+// Needs OLV_TEST_SSH and OLV_TEST_TUNNEL_PG=<pg host as seen from the SSH
+// server>, e.g. olv-test-pg on a private Docker network with no published port.
+
+#[gpui::test]
+fn postgres_behind_a_bastion_in_one_click(cx: &mut TestAppContext) {
+    let (Ok(spec), Ok(pg_host)) = (
+        std::env::var("OLV_TEST_SSH"),
+        std::env::var("OLV_TEST_TUNNEL_PG"),
+    ) else {
+        eprintln!("OLV_TEST_SSH / OLV_TEST_TUNNEL_PG not set; skipping");
+        return;
+    };
+    let (auth, hostport) = spec.split_once('@').unwrap();
+    let (user, password) = auth.split_once(':').unwrap();
+    let (host, port) = hostport.split_once(':').unwrap();
+
+    let mut f = setup(cx, Environment::Local);
+    let kh = f._dir.path().join("known_hosts");
+    let secrets = Arc::new(MemorySecrets::default());
+
+    // The bastion, already trusted (as after opening it once from the tree).
+    let mut bastion = ConnectionConfig::ssh("bastion", host, user);
+    bastion.port = port.parse().ok();
+    olv_core::SecretStore::set(&*secrets, bastion.id, password).unwrap();
+    let target = olv_ssh::SshTarget::new(host, bastion.port.unwrap(), user);
+    crate::runtime::rt().block_on(async {
+        let err = olv_ssh::SshSession::connect(
+            target.clone(),
+            olv_ssh::Auth::Password(password.into()),
+            olv_ssh::HostKeyPolicy::KnownHosts(kh.clone()),
+        )
+        .await
+        .err()
+        .unwrap();
+        let olv_ssh::SshError::HostKeyUnknown { fingerprint, .. } = err else {
+            panic!("{err}")
+        };
+        olv_ssh::SshSession::connect(
+            target,
+            olv_ssh::Auth::Password(password.into()),
+            olv_ssh::HostKeyPolicy::TrustFingerprint {
+                known_hosts: kh.clone(),
+                fingerprint,
+            },
+        )
+        .await
+        .unwrap()
+        .close()
+        .await;
+    });
+
+    // The database, reachable only from the bastion.
+    let mut pg = ConnectionConfig::new("private-pg", olv_core::Engine::Postgres);
+    pg.host = Some(pg_host);
+    pg.user = Some("postgres".into());
+    pg.database = Some("postgres".into());
+    pg.via = Some(bastion.id);
+    olv_core::SecretStore::set(&*secrets, pg.id, "olvtest").unwrap();
+    let pg_id = pg.id;
+
+    f.ws.update(&mut f.cx, |w, _| {
+        w.store.upsert(bastion).unwrap();
+        w.store.upsert(pg).unwrap();
+        w.known_hosts = kh.clone();
+        w.secrets = secrets;
+    });
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_connection(pg_id, window, cx)));
+    wait(&mut f, "connected through the tunnel", |w| {
+        matches!(
+            &w.conn,
+            ConnState::Connected {
+                tunnel: Some(_),
+                ..
+            }
+        ) || matches!(w.conn, ConnState::Failed(_))
+    });
+    f.ws.read_with(&f.cx, |w, _| {
+        if let ConnState::Failed(e) = &w.conn {
+            panic!("tunnel connect failed: {e}");
+        }
+    });
+    set_sql(&mut f, "select 40 + 2 as answer, current_user");
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "query finished", finished);
+    f.ws.read_with(&f.cx, |w, cx| {
+        let r = &w.table.read(cx).delegate().result;
+        assert_eq!(r.rows.len(), 1);
+        assert_eq!(r.rows[0][0], olv_drivers::Value::Int(42));
+    });
+}

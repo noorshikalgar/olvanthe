@@ -177,6 +177,49 @@ pub async fn run_terminal(
     }
 }
 
+/// The pooled session for a host, connecting without prompts if needed.
+/// Used by tunnels: the host key must already be trusted and the
+/// credentials saved, otherwise the error says what to do.
+pub async fn session_for(
+    host: &ConnectionConfig,
+    secrets: &dyn SecretStore,
+    pool: &SshPool,
+    known_hosts: &std::path::Path,
+) -> Result<SshSession, String> {
+    if let Some(s) = pool.get(host.id).await {
+        return Ok(s);
+    }
+    let saved = secrets.get(host.id).ok().flatten();
+    let auth = match host.ssh_auth.clone().unwrap_or_default() {
+        SshAuth::Agent => Auth::Agent,
+        SshAuth::Key { path } => Auth::Key {
+            path: expand(&path),
+            passphrase: saved,
+        },
+        SshAuth::Password => Auth::Password(saved.ok_or_else(|| {
+            format!(
+                "{} has no saved password. Open it once from the tree to sign in.",
+                host.name
+            )
+        })?),
+    };
+    let session = SshSession::connect(
+        target(host),
+        auth,
+        HostKeyPolicy::KnownHosts(known_hosts.to_path_buf()),
+    )
+    .await
+    .map_err(|e| match e {
+        SshError::HostKeyUnknown { .. } => format!(
+            "{} is not trusted yet. Open it once from the tree and accept its host key.",
+            host.name
+        ),
+        other => other.to_string(),
+    })?;
+    pool.insert(host.id, session.clone()).await;
+    Ok(session)
+}
+
 async fn connect(
     config: &ConnectionConfig,
     secrets: Arc<dyn SecretStore>,
