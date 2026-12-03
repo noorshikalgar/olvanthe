@@ -23,6 +23,8 @@ actions!(
         Reconnect,
         Disconnect,
         CopyConnectionUrl,
+        ConfirmDanger,
+        CancelDanger,
     ]
 );
 
@@ -71,6 +73,15 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new(m!("alt-c"), CopyConnectionUrl, ctx),
         ]);
     }
+
+    // The danger guard: Enter and Esc, also while typing the name (the
+    // name field's own Enter binding is deeper, so ours names it too).
+    cx.bind_keys([
+        KeyBinding::new("enter", ConfirmDanger, Some("DangerGuard")),
+        KeyBinding::new("escape", CancelDanger, Some("DangerGuard")),
+        KeyBinding::new("enter", ConfirmDanger, Some("DangerGuard > Input")),
+        KeyBinding::new("escape", CancelDanger, Some("DangerGuard > Input")),
+    ]);
 
     // Inside a terminal these Ctrl keys belong to the shell (bash and zsh use
     // Ctrl+W, Ctrl+B, Ctrl+N, Ctrl+K…), so the app's bindings step aside.

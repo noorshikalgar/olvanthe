@@ -487,3 +487,75 @@ fn postgres_behind_a_bastion_in_one_click(cx: &mut TestAppContext) {
         assert_eq!(r.rows[0][0], olv_drivers::Value::Int(42));
     });
 }
+
+// ---- intent audit -----------------------------------------------------------
+
+fn editor_text(f: &Fixture) -> String {
+    f.ws.read_with(&f.cx, |w, cx| w.editor.read(cx).value().to_string())
+}
+
+#[gpui::test]
+fn schema_preview_keeps_the_users_sql(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    set_sql(&mut f, "-- my careful work\nselect 1");
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| {
+        ws.update(cx, |w, cx| {
+            w.preview("select * from items limit 100;".into(), window, cx)
+        })
+    });
+    wait(&mut f, "preview finished", finished);
+    assert_eq!(rows(&f), 3);
+    assert_eq!(editor_text(&f), "-- my careful work\nselect 1");
+}
+
+#[gpui::test]
+fn danger_guard_enter_runs_and_escape_cancels(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    set_sql(&mut f, "delete from items");
+    f.cx.simulate_keystrokes("ctrl-enter");
+    f.cx.run_until_parked();
+    f.cx.simulate_keystrokes("escape");
+    assert!(f.ws.read_with(&f.cx, |w, _| w.pending.is_none()));
+    assert_eq!(count_items(&f), 3, "Esc must not run it");
+
+    f.cx.simulate_keystrokes("ctrl-enter");
+    f.cx.run_until_parked();
+    f.cx.simulate_keystrokes("enter");
+    wait(&mut f, "delete finished", finished);
+    assert_eq!(count_items(&f), 0, "Enter confirms");
+}
+
+#[gpui::test]
+fn prod_guard_enter_needs_the_typed_name(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Prod);
+    // Prod opens read-only; switch it off for this test.
+    f.ws.update(&mut f.cx, |w, _| {
+        let id = w.active.unwrap();
+        let mut c = w.store.get(id).unwrap().clone();
+        c.read_only = Some(false);
+        w.store.upsert(c).unwrap();
+    });
+    // The open session is still read-only: reconnect to pick up the change.
+    f.cx.simulate_keystrokes("ctrl-r");
+    wait(&mut f, "reconnected", |w| {
+        matches!(w.conn, ConnState::Connected { .. })
+    });
+    set_sql(&mut f, "delete from items");
+    f.cx.simulate_keystrokes("ctrl-enter");
+    f.cx.run_until_parked();
+    f.cx.simulate_keystrokes("enter");
+    f.cx.run_until_parked();
+    assert!(
+        f.ws.read_with(&f.cx, |w, _| w.pending.is_some()),
+        "Enter with no name does nothing"
+    );
+    f.cx.simulate_input("test-db");
+    f.cx.simulate_keystrokes("enter");
+    wait(&mut f, "delete finished", |w| finished(w) && w.tx_open);
+    // Prod uses manual commit: nothing is gone until the user commits.
+    assert_eq!(count_items(&f), 3);
+    f.cx.simulate_keystrokes("ctrl-alt-enter");
+    wait(&mut f, "committed", |w| !w.tx_open);
+    assert_eq!(count_items(&f), 0);
+}

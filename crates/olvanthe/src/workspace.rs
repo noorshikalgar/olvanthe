@@ -98,6 +98,8 @@ struct PendingDanger {
     message: String,
     /// On Prod, the connection name must be typed here.
     confirm: Option<Entity<InputState>>,
+    /// Holds focus on the banner when there is no input, so Enter and Esc work.
+    focus: FocusHandle,
 }
 
 struct ConnectionForm {
@@ -493,10 +495,18 @@ impl Workspace {
                             .placeholder(format!("Type {} to confirm", config.name))
                     })
                 });
+                // Keyboard first: focus goes where typing is needed (the
+                // name field on Prod, otherwise the banner itself).
+                let focus = cx.focus_handle();
+                match &confirm {
+                    Some(input) => input.update(cx, |s, cx| s.focus(window, cx)),
+                    None => focus.focus(window, cx),
+                }
                 self.pending = Some(PendingDanger {
                     statements,
                     message: format!("{}{target} on {}", d.kind.message(), config.name),
                     confirm,
+                    focus,
                 });
                 self.output_tab = OutputTab::Results;
                 self.show_output = true;
@@ -651,6 +661,35 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Enter in the danger guard: runs only once the typed name matches.
+    fn confirm_danger(&mut self, _: &ConfirmDanger, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &self.pending else { return };
+        let name = self
+            .active_config()
+            .map(|c| c.name.clone())
+            .unwrap_or_default();
+        let ok = p
+            .confirm
+            .as_ref()
+            .is_none_or(|i| i.read(cx).value().trim() == name);
+        if ok {
+            let p = self.pending.take().expect("checked above");
+            // The banner (and its focused field) goes away: give the keyboard
+            // back to the editor so Commit/Rollback shortcuts keep working.
+            self.editor.update(cx, |e, cx| e.focus(window, cx));
+            self.start(p.statements, true, window, cx);
+        }
+    }
+
+    /// Esc in the danger guard: nothing runs, and typing goes back to the editor.
+    fn cancel_danger(&mut self, _: &CancelDanger, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending.take().is_some() {
+            self.info(Level::Info, "Cancelled. Nothing was run.");
+            self.editor.update(cx, |e, cx| e.focus(window, cx));
+            cx.notify();
+        }
+    }
+
     fn cancel_query(&mut self, _: &CancelQuery, _: &mut Window, cx: &mut Context<Self>) {
         if let (RunState::Running { .. }, ConnState::Connected { cancel, .. }) =
             (&self.run, &self.conn)
@@ -728,9 +767,9 @@ impl Workspace {
         cx.notify();
     }
 
-    fn insert_and_run(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor
-            .update(cx, |e, cx| e.set_value(sql.clone(), window, cx));
+    /// Peeks at a table from the schema tree. The editor is left alone: the
+    /// user's SQL is never replaced as a side effect.
+    fn preview(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
         self.start(
             vec![sql.trim_end_matches(';').to_owned()],
             false,
@@ -1194,7 +1233,7 @@ impl Workspace {
                             )
                             .child(div().truncate().child(qualified.clone()))
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.insert_and_run(sql.clone(), window, cx)
+                                this.preview(sql.clone(), window, cx)
                             })),
                     );
                 }
@@ -1877,6 +1916,10 @@ impl Workspace {
         };
         let m = mod_key();
         v_flex()
+            .key_context("DangerGuard")
+            .track_focus(&p.focus)
+            .on_action(cx.listener(Self::confirm_danger))
+            .on_action(cx.listener(Self::cancel_danger))
             .m_2()
             .p_3()
             .gap_2()
@@ -1932,14 +1975,15 @@ impl Workspace {
                             .label("Run anyway")
                             .disabled(!typed_ok)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                if let Some(p) = this.pending.take() {
-                                    this.start(p.statements, true, window, cx);
-                                }
+                                this.confirm_danger(&ConfirmDanger, window, cx)
                             })),
                     )
-                    .child(small_text(format!(
-                        "Nothing has run yet. Cancel keeps it that way · Esc · {m}+."
-                    ))),
+                    .child(small_text(if p.confirm.is_some() {
+                        "Nothing has run yet. Type the name, then Enter runs it. Esc cancels."
+                            .to_string()
+                    } else {
+                        format!("Nothing has run yet. Enter runs it, Esc cancels ({m}+. too).")
+                    })),
             )
     }
 
