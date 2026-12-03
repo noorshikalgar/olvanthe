@@ -26,6 +26,7 @@ use uuid::Uuid;
 
 use crate::actions::*;
 use crate::cli;
+use crate::colors::type_scale as ts;
 use crate::grid::ResultDelegate;
 use crate::io::{self, Mailbox};
 use crate::terminal_view::TerminalView;
@@ -886,7 +887,7 @@ impl ResultSink for MailboxSink {
 
 fn small_text(s: impl Into<SharedString>) -> Div {
     div()
-        .text_size(px(12.))
+        .text_size(px(ts::SMALL))
         .text_color(colors::text_muted())
         .child(s.into())
 }
@@ -902,14 +903,14 @@ fn env_dot(env: Environment, filled: bool) -> Div {
 
 fn badge(text: &'static str) -> Div {
     div()
-        .w(px(22.))
-        .h(px(16.))
+        .w(px(28.))
+        .h(px(20.))
         .rounded(px(4.))
         .bg(colors::border())
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(9.5))
+        .text_size(px(ts::SMALL))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(colors::text_soft())
         .child(text)
@@ -923,7 +924,7 @@ impl Workspace {
                 .w_full()
                 .pr_2()
                 .gap_2()
-                .text_size(px(13.))
+                .text_size(px(ts::BODY))
                 .child(
                     div()
                         .size(px(12.))
@@ -1047,7 +1048,7 @@ impl Workspace {
                     .h(px(26.))
                     .px_2()
                     .mt_1()
-                    .text_size(px(12.))
+                    .text_size(px(ts::SMALL))
                     .font_weight(FontWeight::SEMIBOLD)
                     .gap_1p5()
                     .text_color(colors::text_muted())
@@ -1062,13 +1063,13 @@ impl Workspace {
                 list = list.child(
                     h_flex()
                         .id(SharedString::from(format!("conn-{id}")))
-                        .h(px(28.))
+                        .h(px(32.))
                         .pl(px(20.))
                         .pr_2()
                         .gap_2()
                         .rounded(px(6.))
                         .cursor_pointer()
-                        .text_size(px(13.))
+                        .text_size(px(ts::BODY))
                         .when(active, |d| d.bg(colors::bg_selected()))
                         .hover(|d| d.bg(colors::bg_elevated()))
                         .child(env_dot(c.environment, connected))
@@ -1089,7 +1090,7 @@ impl Workspace {
             }
         }
 
-        let mut schema = v_flex().px_1p5().text_size(px(12.5));
+        let mut schema = v_flex().px_1p5().text_size(px(ts::SMALL));
         if self.active_config().is_some() {
             if matches!(self.conn, ConnState::Connected { .. }) {
                 for t in &self.tables {
@@ -1101,7 +1102,7 @@ impl Workspace {
                     schema = schema.child(
                         h_flex()
                             .id(SharedString::from(format!("tbl-{qualified}")))
-                            .h(px(24.))
+                            .h(px(32.))
                             .px_2()
                             .gap_2()
                             .rounded(px(4.))
@@ -1144,7 +1145,7 @@ impl Workspace {
                     .child(
                         div()
                             .flex_1()
-                            .text_size(px(11.))
+                            .text_size(px(ts::SMALL))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(colors::text_muted())
                             .child("CONNECTIONS"),
@@ -1174,7 +1175,7 @@ impl Workspace {
                     .child(
                         h_flex().h(px(36.)).px(px(14.)).child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(px(ts::SMALL))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(colors::text_muted())
                                 .child(match self.active_config() {
@@ -1257,7 +1258,7 @@ impl Workspace {
             .border_color(colors::border())
             .child(
                 div()
-                    .text_size(px(13.))
+                    .text_size(px(ts::BODY))
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("New connection"),
             )
@@ -1323,7 +1324,7 @@ impl Workspace {
             .when_some(f.error.clone(), |d, e| {
                 d.child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(px(ts::SMALL))
                         .text_color(colors::error_text())
                         .child(e),
                 )
@@ -1375,7 +1376,7 @@ impl Workspace {
                     .bg(colors::bg_base())
                     .border_1()
                     .border_color(colors::border())
-                    .text_size(px(12.5))
+                    .text_size(px(ts::SMALL))
                     .children(cfg.map(|c| env_dot(c.environment, true)))
                     .child(
                         cfg.map(|c| c.name.clone())
@@ -1473,7 +1474,7 @@ impl Workspace {
                         .bg(colors::error_soft())
                         .border_1()
                         .border_color(colors::error())
-                        .text_size(px(11.))
+                        .text_size(px(ts::SMALL))
                         .font_weight(FontWeight::BOLD)
                         .text_color(colors::error_text())
                         .child("PROD"),
@@ -1520,7 +1521,7 @@ impl Workspace {
                     .cursor_pointer()
                     .border_r_1()
                     .border_color(colors::border())
-                    .text_size(px(13.))
+                    .text_size(px(ts::BODY))
                     .when(active, |d| {
                         d.bg(colors::bg_base()).font_weight(FontWeight::SEMIBOLD)
                     })
@@ -1793,7 +1794,7 @@ impl Workspace {
             .child(
                 div()
                     .font_family("JetBrains Mono")
-                    .text_size(px(12.5))
+                    .text_size(px(ts::SMALL))
                     .text_color(colors::text_soft())
                     .children(
                         p.statements
@@ -1851,7 +1852,7 @@ impl Workspace {
                 .cursor_pointer()
                 .border_r_1()
                 .border_color(colors::border())
-                .text_size(px(13.))
+                .text_size(px(ts::BODY))
                 .when(active, |d| {
                     d.bg(colors::bg_base())
                         .font_weight(FontWeight::SEMIBOLD)
@@ -1890,7 +1891,7 @@ impl Workspace {
                                 .child(icons::error())
                                 .child(e.code.clone().unwrap_or_else(|| "Error".into())),
                         )
-                        .child(div().text_size(px(13.)).child(e.message.clone()))
+                        .child(div().text_size(px(ts::BODY)).child(e.message.clone()))
                         .when_some(e.detail.clone(), |d, x| d.child(small_text(x)))
                         .when_some(e.hint.clone(), |d, x| {
                             d.child(small_text(format!("Hint: {x}")))
@@ -1902,7 +1903,7 @@ impl Workspace {
                 {
                     div()
                         .p_3()
-                        .text_size(px(13.))
+                        .text_size(px(ts::BODY))
                         .text_color(colors::ok_text())
                         .child(format!("Query OK · {}", summary_line(s)))
                         .into_any_element()
@@ -1925,7 +1926,7 @@ impl Workspace {
                 .p_2()
                 .gap_1()
                 .overflow_y_scroll()
-                .text_size(px(12.5))
+                .text_size(px(ts::SMALL))
                 .children(self.messages.iter().rev().map(|m| {
                     let color = match m.level {
                         Level::Info => colors::text_soft(),
@@ -1940,7 +1941,7 @@ impl Workspace {
                 .p_2()
                 .gap_1()
                 .overflow_y_scroll()
-                .text_size(px(12.5))
+                .text_size(px(ts::SMALL))
                 .children(self.log.iter().rev().map(|l| {
                     h_flex()
                         .gap_3()
@@ -1978,25 +1979,41 @@ impl Workspace {
         };
 
         let rows_shown = self.table.read(cx).delegate().result.rows.len() as u64;
-        let footer = match &self.run {
-            RunState::Running { started } => format!(
-                "Running · {:.1} s · {} rows so far",
-                started.elapsed().as_secs_f32(),
-                fmt_count(rows_shown)
-            ),
+        // Icon + value pairs (design rules), not a dot-separated string.
+        let footer: Vec<(Icon, String)> = match &self.run {
+            RunState::Running { started } => vec![
+                (icons::spinner(), "Running".into()),
+                (
+                    icons::history(),
+                    format!("{:.1} s", started.elapsed().as_secs_f32()),
+                ),
+                (
+                    icons::results(),
+                    format!("{} rows so far", fmt_count(rows_shown)),
+                ),
+            ],
             RunState::Done(s) => {
-                let mut t = summary_line(s);
+                let ms = format!("{:.0} ms", s.elapsed.as_secs_f64() * 1000.0);
+                let mut pairs = match s.rows_affected {
+                    Some(n) if s.rows == 0 => {
+                        vec![(icons::commit(), format!("{} rows affected", fmt_count(n)))]
+                    }
+                    _ => vec![(icons::results(), format!("{} rows", fmt_count(s.rows)))],
+                };
+                pairs.push((icons::history(), ms));
                 if s.stopped_early {
-                    t.push_str(&format!(
-                        " · stopped at {} rows",
-                        fmt_count(FETCH_LIMIT as u64)
+                    pairs.push((
+                        icons::warning(),
+                        format!("Stopped at {} rows", fmt_count(FETCH_LIMIT as u64)),
                     ));
                 }
-                t
+                pairs
             }
-            RunState::Failed(e) if e.kind == ErrorKind::Cancelled => "Cancelled".into(),
-            RunState::Failed(_) => "Failed · see Messages".into(),
-            RunState::Idle => String::new(),
+            RunState::Failed(e) if e.kind == ErrorKind::Cancelled => {
+                vec![(icons::stop(), "Cancelled".into())]
+            }
+            RunState::Failed(_) => vec![(icons::error(), "Failed: see Messages".into())],
+            RunState::Idle => Vec::new(),
         };
 
         v_flex()
@@ -2033,7 +2050,14 @@ impl Workspace {
                     .bg(colors::bg_panel())
                     .border_t_1()
                     .border_color(colors::border())
-                    .child(small_text(footer)),
+                    .gap_4()
+                    .children(footer.into_iter().map(|(icon, value)| {
+                        h_flex()
+                            .gap_1()
+                            .text_color(colors::text_muted())
+                            .child(icon.size(px(13.)))
+                            .child(small_text(value))
+                    })),
             )
     }
 
@@ -2055,7 +2079,7 @@ impl Workspace {
             .bg(colors::bg_panel())
             .border_t_1()
             .border_color(colors::border())
-            .text_size(px(12.))
+            .text_size(px(ts::SMALL))
             .text_color(colors::text_soft())
             .children(cfg.map(|c| {
                 h_flex()
@@ -2066,14 +2090,25 @@ impl Workspace {
                         matches!(self.conn, ConnState::Connected { .. }),
                     ))
                     .child(div().text_color(colors::text()).child(c.name.clone()))
-                    .when(c.environment == Environment::Prod, |d| {
-                        d.child(
-                            div()
-                                .text_color(colors::error_text())
-                                .font_weight(FontWeight::BOLD)
-                                .child("PROD"),
-                        )
-                    })
+                    // Environment as a word, not only the dot's colour.
+                    .child(
+                        div()
+                            .when(c.environment == Environment::Prod, |d| {
+                                d.text_color(colors::error_text())
+                                    .font_weight(FontWeight::BOLD)
+                            })
+                            .child(c.environment.label().to_uppercase()),
+                    )
+                    .child(
+                        div()
+                            .text_color(colors::text_muted())
+                            .child(match &self.conn {
+                                ConnState::Connected { .. } => "Connected",
+                                ConnState::Connecting => "Connecting…",
+                                ConnState::Failed(_) => "Not connected",
+                                ConnState::Disconnected => "Disconnected",
+                            }),
+                    )
             }))
             .child(if self.commit_mode == CommitMode::Manual {
                 "Manual commit"

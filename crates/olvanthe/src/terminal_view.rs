@@ -9,6 +9,7 @@ use gpui_kit::*;
 use olv_term::keys::{key_bytes, Mods};
 use olv_term::{CursorShape, Palette, Snapshot, SpawnOptions, TermEvent, Terminal};
 
+use crate::colors::type_scale as ts;
 use crate::{colors, io};
 
 const FONT_SIZE: f32 = 13.0;
@@ -401,7 +402,7 @@ impl Render for TerminalView {
                     .rounded(px(4.))
                     .bg(colors::bg_elevated())
                     .text_color(colors::text_muted())
-                    .text_size(px(12.))
+                    .text_size(px(ts::SMALL))
                     .child(text),
             );
         }

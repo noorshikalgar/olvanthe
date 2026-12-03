@@ -7,6 +7,7 @@ use olv_drivers::Value;
 use olv_grid::ResultSet;
 
 use crate::colors;
+use crate::colors::type_scale as ts;
 
 #[derive(Default)]
 pub struct ResultDelegate {
@@ -71,7 +72,7 @@ impl TableDelegate for ResultDelegate {
             .text_ellipsis()
             .whitespace_nowrap()
             .font_family("JetBrains Mono")
-            .text_size(px(12.5))
+            .text_size(px(ts::SMALL))
             .when(numeric, |d| d.text_right())
             .when(is_null, |d| d.italic().text_color(colors::text_muted()))
             .child(text)

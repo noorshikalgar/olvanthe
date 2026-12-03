@@ -42,6 +42,7 @@ icons! {
     plug => "plug",
     warning => "triangle-alert",
     error => "circle-x",
+    spinner => "loader-circle",
     sun => "sun",
     sql_file => "file-code",
     close => "x",
