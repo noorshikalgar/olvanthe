@@ -98,7 +98,16 @@ struct ConnectionForm {
     user: Entity<InputState>,
     password: Entity<InputState>,
     path: Entity<InputState>,
+    /// For SSH hosts: how to sign in.
+    ssh_auth: SshAuthChoice,
     error: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SshAuthChoice {
+    Password,
+    Key,
+    Agent,
 }
 
 enum RunEvent {
@@ -138,6 +147,10 @@ pub struct Workspace {
     settings_path: std::path::PathBuf,
     /// Main-area tabs: the SQL tab first, then terminals.
     tabs: Vec<MainTab>,
+    /// Open SSH sessions, shared by terminal tabs and tunnels.
+    ssh_pool: crate::ssh::SshPool,
+    /// Where host keys are checked and saved.
+    known_hosts: std::path::PathBuf,
     active_tab: usize,
 }
 
@@ -223,6 +236,8 @@ impl Workspace {
             _ticker: None,
             settings_path: std::path::PathBuf::new(),
             tabs: vec![MainTab::Query],
+            ssh_pool: crate::ssh::SshPool::default(),
+            known_hosts: crate::ssh::default_known_hosts(),
             active_tab: 0,
         };
         this.settings_path = this
@@ -681,6 +696,7 @@ impl Workspace {
                     .masked(true)
             }),
             path: field("File path, e.g. C:\\data\\app.sqlite", "", window, cx),
+            ssh_auth: SshAuthChoice::Password,
             error: None,
         });
         self.show_side = true;
@@ -710,6 +726,30 @@ impl Workspace {
                 }
                 config.path = Some(path);
                 config.port = None;
+            }
+            Engine::Ssh => {
+                config.host = Some(read(&form.host, cx)).filter(|s| !s.is_empty());
+                config.port = read(&form.port, cx).parse().ok().or(Some(22));
+                config.user = Some(read(&form.user, cx)).filter(|s| !s.is_empty());
+                config.ssh_auth = Some(match form.ssh_auth {
+                    SshAuthChoice::Password => olv_core::SshAuth::Password,
+                    SshAuthChoice::Agent => olv_core::SshAuth::Agent,
+                    SshAuthChoice::Key => {
+                        let path = read(&form.path, cx);
+                        if path.is_empty() {
+                            form.error =
+                                Some("Enter the private key file, e.g. ~/.ssh/id_ed25519.".into());
+                            cx.notify();
+                            return;
+                        }
+                        olv_core::SshAuth::Key { path }
+                    }
+                });
+                if config.host.is_none() || config.user.is_none() {
+                    form.error = Some("An SSH host needs a host name and a user.".into());
+                    cx.notify();
+                    return;
+                }
             }
             _ => {
                 config.host = Some(read(&form.host, cx)).filter(|s| !s.is_empty());
@@ -1041,9 +1081,9 @@ impl Workspace {
                                 .child(c.name.clone()),
                         )
                         .when(connecting, |d| d.child(small_text("connecting…")))
-                        .on_click(
-                            cx.listener(move |this, _, window, cx| this.connect(id, window, cx)),
-                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_connection(id, window, cx)
+                        }))
                         .context_menu(connection_menu(cx.entity().downgrade(), id)),
                 );
             }
@@ -1164,13 +1204,35 @@ impl Workspace {
                 .small()
                 .label(label)
                 .when(f.engine == e, |b| b.primary())
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
                     if let Some(form) = &mut this.form {
+                        if form.engine != e {
+                            // Sensible defaults for the engine just picked.
+                            let (port, user) = match e {
+                                Engine::Ssh => ("22", "root"),
+                                _ => ("5432", "postgres"),
+                            };
+                            form.port.update(cx, |s, cx| s.set_value(port, window, cx));
+                            form.user.update(cx, |s, cx| s.set_value(user, window, cx));
+                        }
                         form.engine = e;
                     }
                     cx.notify();
                 }))
         };
+        let auth_btn = |id: &'static str, a: SshAuthChoice, label: &'static str| {
+            Button::new(id)
+                .small()
+                .label(label)
+                .when(f.ssh_auth == a, |b| b.primary())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(form) = &mut this.form {
+                        form.ssh_auth = a;
+                    }
+                    cx.notify();
+                }))
+        };
+        let ssh = f.engine == Engine::Ssh;
         let env_btn = |e: Environment| {
             Button::new(SharedString::from(format!("env-{}", e.label())))
                 .small()
@@ -1203,11 +1265,39 @@ impl Workspace {
                 h_flex()
                     .gap_1()
                     .child(engine_btn("eng-pg", Engine::Postgres, "PostgreSQL"))
-                    .child(engine_btn("eng-sqlite", Engine::Sqlite, "SQLite")),
+                    .child(engine_btn("eng-sqlite", Engine::Sqlite, "SQLite"))
+                    .child(engine_btn("eng-ssh", Engine::Ssh, "SSH host")),
             )
             .child(Input::new(&f.name).small())
             .when(sqlite, |d| d.child(Input::new(&f.path).small()))
-            .when(!sqlite, |d| {
+            .when(ssh, |d| {
+                d.child(
+                    h_flex()
+                        .gap_1()
+                        .child(div().flex_1().child(Input::new(&f.host).small()))
+                        .child(div().w(px(64.)).child(Input::new(&f.port).small())),
+                )
+                .child(Input::new(&f.user).small())
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(auth_btn("auth-pw", SshAuthChoice::Password, "Password"))
+                        .child(auth_btn("auth-key", SshAuthChoice::Key, "Key file"))
+                        .child(auth_btn("auth-agent", SshAuthChoice::Agent, "Agent")),
+                )
+                .when(f.ssh_auth == SshAuthChoice::Key, |d| {
+                    d.child(Input::new(&f.path).small()).child(small_text(
+                        "Key passphrase, if any, goes in the password field.",
+                    ))
+                })
+                .when(f.ssh_auth != SshAuthChoice::Agent, |d| {
+                    d.child(Input::new(&f.password).small())
+                })
+                .child(small_text(
+                    "Leave the password empty to be asked in the terminal.",
+                ))
+            })
+            .when(!sqlite && !ssh, |d| {
                 d.child(
                     h_flex()
                         .gap_1()
@@ -1528,11 +1618,50 @@ impl Workspace {
 
     // ---- connection actions (menu and shortcuts) --------------------------
 
-    /// Opens the connection's own CLI (psql, sqlite3) in a terminal tab.
+    /// A click in the tree: databases connect, SSH hosts open a shell tab.
+    fn open_connection(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        match self.store.get(id).map(|c| c.engine) {
+            Some(Engine::Ssh) => self.open_ssh_terminal(id, window, cx),
+            Some(_) => self.connect(id, window, cx),
+            None => {}
+        }
+    }
+
+    /// Opens a shell on a saved SSH host in a new terminal tab. Prompts
+    /// (host key, password) happen inside the tab.
+    pub fn open_ssh_terminal(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(config) = self.store.get(id).cloned() else {
+            return;
+        };
+        let (cols, rows) = (120, 32);
+        let (terminal, feed, input) = olv_term::Terminal::remote(cols, rows);
+        let title = format!("{} · ssh", config.name);
+        let view = cx.new(|cx| TerminalView::from_terminal(title, Ok(terminal), window, cx));
+        cx.observe(&view, |_, _, cx| cx.notify()).detach();
+        self.tabs.push(MainTab::Terminal(view));
+        let n = self.tabs.len() - 1;
+        self.activate_tab(n, window, cx);
+        let _ = io::spawn(crate::ssh::run_terminal(
+            config,
+            self.secrets.clone(),
+            self.ssh_pool.clone(),
+            self.known_hosts.clone(),
+            feed,
+            input,
+            cols,
+            rows,
+        ));
+    }
+
+    /// Opens the connection's own CLI (psql, sqlite3, or a shell for SSH
+    /// hosts) in a terminal tab.
     fn open_cli_for(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let Some(config) = self.store.get(id).cloned() else {
             return;
         };
+        if config.engine == Engine::Ssh {
+            return self.open_ssh_terminal(id, window, cx);
+        }
         let password = self.secrets.get(id).ok().flatten();
         match cli::command_for(&config, password.as_deref(), cli::find_on_path) {
             Ok((title, opts)) => self.open_terminal(title, opts, window, cx),

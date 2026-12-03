@@ -104,6 +104,18 @@ pub enum CommitMode {
     Manual,
 }
 
+/// How an SSH host signs in. A password, when used, is in the keychain.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase", tag = "method")]
+pub enum SshAuth {
+    #[default]
+    Password,
+    /// A private key file. Its passphrase, if any, is in the keychain.
+    Key { path: String },
+    /// Keys loaded in the running SSH agent.
+    Agent,
+}
+
 /// A saved connection profile. It never holds a secret: passwords live in
 /// the OS keychain under the connection's id.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -135,6 +147,12 @@ pub struct ConnectionConfig {
     /// SQL run right after connecting, e.g. `SET search_path = app`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub init_sql: Option<String>,
+    /// For SSH hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_auth: Option<SshAuth>,
+    /// For databases: reach the server through this saved SSH host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<Uuid>,
 }
 
 impl ConnectionConfig {
@@ -153,7 +171,17 @@ impl ConnectionConfig {
             read_only: None,
             commit_mode: None,
             init_sql: None,
+            ssh_auth: None,
+            via: None,
         }
+    }
+
+    pub fn ssh(name: impl Into<String>, host: impl Into<String>, user: impl Into<String>) -> Self {
+        let mut c = Self::new(name, Engine::Ssh);
+        c.host = Some(host.into());
+        c.user = Some(user.into());
+        c.ssh_auth = Some(SshAuth::Password);
+        c
     }
 
     pub fn sqlite(name: impl Into<String>, path: impl Into<String>) -> Self {
@@ -223,5 +251,35 @@ mod tests {
         c.host = Some("db-1.internal".into());
         c.database = Some("orders".into());
         assert_eq!(c.display_target(), "app_rw@db-1.internal:5432/orders");
+    }
+}
+
+#[cfg(test)]
+mod ssh_tests {
+    use super::*;
+
+    #[test]
+    fn ssh_hosts_round_trip_through_toml() {
+        let mut c = ConnectionConfig::ssh("bastion-1", "10.0.4.12", "deploy");
+        c.ssh_auth = Some(SshAuth::Key {
+            path: "~/.ssh/id_ed25519".into(),
+        });
+        let mut db = ConnectionConfig::new("prod-orders", Engine::Postgres);
+        db.via = Some(c.id);
+        let text = toml::to_string(&c).unwrap();
+        assert!(text.contains("method = \"key\""), "{text}");
+        let back: ConnectionConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back, c);
+        assert_eq!(back.port, Some(22));
+        let back_db: ConnectionConfig = toml::from_str(&toml::to_string(&db).unwrap()).unwrap();
+        assert_eq!(back_db.via, Some(c.id));
+    }
+
+    #[test]
+    fn old_files_without_ssh_fields_still_load() {
+        let text = "id = \"6f1c9a3e-1b2d-4c5e-8f9a-0b1c2d3e4f5a\"\nname = \"x\"\nengine = \"sqlite\"\npath = \"a.db\"\n";
+        let c: ConnectionConfig = toml::from_str(text).unwrap();
+        assert_eq!(c.ssh_auth, None);
+        assert_eq!(c.via, None);
     }
 }

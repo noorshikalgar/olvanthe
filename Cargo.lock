@@ -5275,6 +5275,7 @@ dependencies = [
  "olv-drivers",
  "olv-grid",
  "olv-sql",
+ "olv-ssh",
  "olv-term",
  "proptest",
  "rusqlite",

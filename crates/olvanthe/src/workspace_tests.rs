@@ -340,3 +340,57 @@ fn open_in_terminal_runs_the_cli_or_explains(cx: &mut TestAppContext) {
         }
     });
 }
+
+// ---- SSH hosts (needs OLV_TEST_SSH=user:pass@host:port) ---------------------
+
+#[gpui::test]
+fn ssh_host_opens_a_shell_after_trusting_the_key(cx: &mut TestAppContext) {
+    let Ok(spec) = std::env::var("OLV_TEST_SSH") else {
+        eprintln!("OLV_TEST_SSH not set; skipping");
+        return;
+    };
+    let (auth, hostport) = spec.split_once('@').unwrap();
+    let (user, password) = auth.split_once(':').unwrap();
+    let (host, port) = hostport.split_once(':').unwrap();
+
+    let mut f = setup(cx, Environment::Local);
+    let mut cfg = ConnectionConfig::ssh("test-ssh", host, user);
+    cfg.port = port.parse().ok();
+    let id = cfg.id;
+    let kh = f._dir.path().join("known_hosts");
+    let secrets = Arc::new(MemorySecrets::default());
+    olv_core::SecretStore::set(&*secrets, id, password).unwrap();
+    f.ws.update(&mut f.cx, |w, _| {
+        w.store.upsert(cfg).unwrap();
+        w.known_hosts = kh.clone();
+        w.secrets = secrets;
+    });
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_ssh_terminal(id, window, cx)));
+    let t = f.ws.read_with(&f.cx, |w, _| match w.tabs.last() {
+        Some(super::MainTab::Terminal(t)) => t.clone(),
+        _ => panic!("no terminal tab"),
+    });
+
+    let wait_text = |f: &mut Fixture, needle: &str| {
+        for _ in 0..800 {
+            f.cx.executor().advance_clock(crate::io::TICK);
+            f.cx.run_until_parked();
+            if terminal_text(f, &t).contains(needle) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("never saw {needle:?}; screen:\n{}", terminal_text(f, &t));
+    };
+    wait_text(&mut f, "[y/N]");
+    f.cx.simulate_keystrokes("y enter");
+    wait_text(&mut f, "Connected.");
+    f.cx.simulate_keystrokes("e c h o space s s h - u i - o k enter");
+    // The output line itself, not the echoed command line.
+    wait_text(&mut f, "\nssh-ui-ok\n");
+    assert!(
+        std::fs::read_to_string(&kh).unwrap().len() > 20,
+        "key saved to known_hosts"
+    );
+}

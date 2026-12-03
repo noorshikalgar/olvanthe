@@ -36,9 +36,20 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (terminal, error) = match Terminal::spawn(opts) {
+        let spawned = Terminal::spawn(opts).map_err(|e| e.to_string());
+        Self::from_terminal(title, spawned, window, cx)
+    }
+
+    /// Wraps a terminal that already exists, e.g. a remote one fed by SSH.
+    pub fn from_terminal(
+        title: String,
+        terminal: Result<Terminal, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (terminal, error) = match terminal {
             Ok(t) => (Some(t), None),
-            Err(e) => (None, Some(e.to_string())),
+            Err(e) => (None, Some(e)),
         };
         // The PTY reader runs on its own thread and only sets a flag; the UI
         // looks at it once per frame.

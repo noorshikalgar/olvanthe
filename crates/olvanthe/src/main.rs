@@ -10,6 +10,7 @@ mod grid;
 mod icons;
 mod io;
 mod runtime;
+mod ssh;
 mod terminal_view;
 mod workspace;
 
