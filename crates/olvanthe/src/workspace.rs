@@ -116,16 +116,32 @@ struct PendingDanger {
     focus: FocusHandle,
 }
 
-struct ConnectionForm {
-    engine: Engine,
+/// The result of "Test connection" in the dialog.
+#[derive(Clone, Debug)]
+pub(crate) enum ConnTest {
+    Idle,
+    Testing,
+    Ok(String),
+    Failed(String),
+}
+
+pub(crate) struct ConnectionForm {
+    pub(crate) engine: Engine,
+    /// Paste a URL here to fill the fields below.
+    pub(crate) url: Entity<InputState>,
+    focus: FocusHandle,
+    /// Where focus was before the dialog opened; it goes back there.
+    before: Option<FocusHandle>,
+    pub(crate) test: ConnTest,
+    _url_changes: Subscription,
     environment: Environment,
-    name: Entity<InputState>,
-    host: Entity<InputState>,
-    port: Entity<InputState>,
-    database: Entity<InputState>,
-    user: Entity<InputState>,
-    password: Entity<InputState>,
-    path: Entity<InputState>,
+    pub(crate) name: Entity<InputState>,
+    pub(crate) host: Entity<InputState>,
+    pub(crate) port: Entity<InputState>,
+    pub(crate) database: Entity<InputState>,
+    pub(crate) user: Entity<InputState>,
+    pub(crate) password: Entity<InputState>,
+    pub(crate) path: Entity<InputState>,
     /// For SSH hosts: how to sign in.
     ssh_auth: SshAuthChoice,
     /// For databases: the SSH host to tunnel through.
@@ -151,10 +167,12 @@ enum RunEvent {
     Finished,
 }
 
-pub struct Workspace {
-    focus: FocusHandle,
-    store: ConnectionStore,
-    secrets: Arc<dyn SecretStore>,
+/// One SQL tab: its editor, its own database session, and everything about
+/// its last run. Tabs never share a session, so each has its own
+/// transaction and can run while another does.
+pub(crate) struct Doc {
+    /// "Query 3", shown on the tab.
+    title: String,
     active: Option<Uuid>,
     conn: ConnState,
     tables: Vec<TableRef>,
@@ -173,42 +191,13 @@ pub struct Workspace {
     tx_statements: usize,
     tx_since: Option<Instant>,
     pending: Option<PendingDanger>,
-    pub(crate) palette: Option<Palette>,
-    pub(crate) value_panel: Option<ValuePanel>,
+    value_panel: Option<ValuePanel>,
     /// A tab per statement that returned rows in the last run.
-    pub(crate) result_tabs: Vec<ResultTab>,
-    /// Side panel width and output panel height, kept across restarts.
-    pub(crate) side_width: f32,
-    /// The app's own memory use, refreshed every few seconds.
-    pub(crate) memory: Option<u64>,
-    pub(crate) output_height: f32,
-    pub(crate) shown_result: usize,
-    pub(crate) export_job: Option<ExportJob>,
+    result_tabs: Vec<ResultTab>,
+    shown_result: usize,
     /// The read statement behind the grid, which Export runs again.
-    pub(crate) result_sql: Option<String>,
-    form: Option<ConnectionForm>,
-    show_side: bool,
-    side_view: SideView,
-    /// Per terminal tab: origin and pin, keyed by the view's entity.
-    term_info: HashMap<EntityId, TermInfo>,
-    /// Most recently closed last.
-    closed_tabs: Vec<(TermOrigin, String)>,
-    /// Every statement that ran, kept across restarts (history.jsonl).
-    history: olv_core::History,
-    history_search: Entity<InputState>,
-    /// Show every connection's history, not only the active one's.
-    history_all: bool,
-    show_output: bool,
+    result_sql: Option<String>,
     _ticker: Option<Task<()>>,
-    /// `settings.toml`, next to `connections.toml`.
-    settings_path: std::path::PathBuf,
-    /// Main-area tabs: the SQL tab first, then terminals.
-    tabs: Vec<MainTab>,
-    /// Open SSH sessions, shared by terminal tabs and tunnels.
-    ssh_pool: crate::ssh::SshPool,
-    /// Where host keys are checked and saved.
-    known_hosts: std::path::PathBuf,
-    active_tab: usize,
     /// Where each statement of the current run starts in the editor (bytes).
     run_origins: Vec<Option<usize>>,
     /// Statements finished so far in the current run.
@@ -224,13 +213,74 @@ pub struct Workspace {
     flash_task: Option<Task<()>>,
     /// Line, column (1-based) and selected characters, for the editor footer.
     caret: (usize, usize, usize),
-    /// Briefly outlines a connection row after "show me" from the status bar.
-    reveal: Option<Uuid>,
-    reveal_task: Option<Task<()>>,
     /// Statements of the current run, so a dropped connection can offer them again.
     run_statements: Vec<String>,
     /// What was not run because the connection dropped; "Run again" sends it.
     lost_run: Option<Vec<String>>,
+    /// Connection to open when the tab first comes to the front (tabs
+    /// restored from the last session connect lazily).
+    want: Option<Uuid>,
+    _subs: Vec<Subscription>,
+}
+
+impl Doc {
+    /// The tab's identity: its editor never changes.
+    pub(crate) fn id(&self) -> EntityId {
+        self.editor.entity_id()
+    }
+
+    /// Nothing typed and nothing running: safe to reuse for another connection.
+    pub(crate) fn is_blank(&self, cx: &App) -> bool {
+        self.editor.read(cx).value().trim().is_empty()
+            && !matches!(self.run, RunState::Running { .. })
+            && !self.tx_open
+    }
+}
+
+pub struct Workspace {
+    /// The SQL tab in front: its editor, connection, results and run.
+    pub(crate) doc: Doc,
+    /// The other SQL tabs, waiting.
+    pub(crate) parked: Vec<Doc>,
+    /// Numbers the next "Query N".
+    next_query: usize,
+    /// Pinned SQL tabs (terminals keep theirs in `term_info`).
+    doc_pinned: std::collections::HashSet<EntityId>,
+    focus: FocusHandle,
+    store: ConnectionStore,
+    secrets: Arc<dyn SecretStore>,
+    pub(crate) palette: Option<Palette>,
+    /// Side panel width and output panel height, kept across restarts.
+    pub(crate) side_width: f32,
+    /// The app's own memory use, refreshed every few seconds.
+    pub(crate) memory: Option<u64>,
+    pub(crate) output_height: f32,
+    pub(crate) export_job: Option<ExportJob>,
+    pub(crate) form: Option<ConnectionForm>,
+    show_side: bool,
+    side_view: SideView,
+    /// Per terminal tab: origin and pin, keyed by the view's entity.
+    term_info: HashMap<EntityId, TermInfo>,
+    /// Most recently closed last.
+    closed_tabs: Vec<(TermOrigin, String)>,
+    /// Every statement that ran, kept across restarts (history.jsonl).
+    history: olv_core::History,
+    history_search: Entity<InputState>,
+    /// Show every connection's history, not only the active one's.
+    history_all: bool,
+    show_output: bool,
+    /// `settings.toml`, next to `connections.toml`.
+    settings_path: std::path::PathBuf,
+    /// Main-area tabs: the SQL tab first, then terminals.
+    tabs: Vec<MainTab>,
+    /// Open SSH sessions, shared by terminal tabs and tunnels.
+    ssh_pool: crate::ssh::SshPool,
+    /// Where host keys are checked and saved.
+    known_hosts: std::path::PathBuf,
+    active_tab: usize,
+    /// Briefly outlines a connection row after "show me" from the status bar.
+    reveal: Option<Uuid>,
+    reveal_task: Option<Task<()>>,
     /// `session.toml`: restored at start, saved as the user works.
     session_path: std::path::PathBuf,
     save_task: Option<Task<()>>,
@@ -238,6 +288,17 @@ pub struct Workspace {
 }
 
 /// Editor text is saved this long after the last keystroke.
+/// What a new install shows in its first tab.
+const DEMO_SQL: &str =
+    "-- Ctrl+Enter runs the statement under the cursor; Ctrl+Shift+Enter runs them all.\n\
+select status, count(*) as orders, round(sum(amount), 2) as total\n\
+from orders\n\
+group by status\n\
+order by orders desc;\n\n\
+select o.id, o.status, o.amount, c.email, o.created_at\n\
+from orders o join customers c on c.id = o.customer_id\n\
+order by o.id;\n";
+
 pub const AUTOSAVE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How long a revealed connection row stays outlined.
@@ -333,7 +394,8 @@ pub fn run_target(
 }
 
 enum MainTab {
-    Query,
+    /// A SQL tab, by its Doc id.
+    Query(EntityId),
     Terminal(Entity<TerminalView>),
 }
 
@@ -346,6 +408,11 @@ pub(crate) enum TermOrigin {
     Cli(Uuid),
     /// A shell on a saved SSH host.
     Ssh(Uuid),
+    /// A closed SQL tab: its text and connection come back with it.
+    Query {
+        connection: Option<Uuid>,
+        text: String,
+    },
 }
 
 pub(crate) struct TermInfo {
@@ -383,6 +450,7 @@ pub(crate) fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
             "Open connection in terminal (CLI)",
             Box::new(OpenInTerminal),
         ),
+        ("New SQL editor", Box::new(NewSqlEditor)),
         ("New terminal", Box::new(NewTerminal)),
         ("Close tab", Box::new(CloseTab)),
         ("Reopen closed tab", Box::new(ReopenClosedTab)),
@@ -549,7 +617,7 @@ impl Workspace {
             demo::ensure(&mut store, &dir);
         }
         let mut this = Self::with_store(store, Arc::new(KeyringSecrets), window, cx);
-        this.messages.extend(messages);
+        this.doc.messages.extend(messages);
         this
     }
 
@@ -561,92 +629,34 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let editor = cx.new(|cx| {
-            EditorState::new(window, cx)
-                .language("sql")
-                .line_number(true)
-                .default_value(
-                    "-- Ctrl+Enter runs the statement under the cursor; Ctrl+Shift+Enter runs them all.\n\
-                     select status, count(*) as orders, round(sum(amount), 2) as total\n\
-                     from orders\n\
-                     group by status\n\
-                     order by orders desc;\n\n\
-                     select o.id, o.status, o.amount, c.email, o.created_at\n\
-                     from orders o join customers c on c.id = o.customer_id\n\
-                     order by o.id;\n",
-                )
-        });
-        let table = cx.new(|cx| {
-            TableState::new(ResultDelegate::default(), window, cx)
-                .cell_selectable(true)
-                .row_header(false)
-        });
-        let (target_mark, flash_mark) = editor.update(cx, |e, cx| {
-            (
-                e.create_gutter_decorations_collection(Vec::new(), cx),
-                e.create_range_decorations_collection(Vec::new(), cx),
-            )
-        });
-        let schema = crate::completion::SharedSchema::default();
-        editor.update(cx, |e, _| {
-            e.lsp_mut().completion_provider =
-                Some(std::rc::Rc::new(crate::completion::SqlCompletions {
-                    schema: schema.clone(),
-                }));
-        });
-        // Cursor moves and edits notify the editor; keep the run target in step.
-        cx.observe(&editor, |this, _, cx| this.refresh_target(cx))
-            .detach();
+        let doc = Self::new_doc("Query 1".into(), DEMO_SQL, window, cx);
+        let first = doc.id();
         let focus = cx.focus_handle();
 
         let mut this = Self {
+            doc,
+            parked: Vec::new(),
+            next_query: 2,
+            doc_pinned: Default::default(),
             focus,
             store,
             secrets,
-            active: None,
-            conn: ConnState::Disconnected,
-            tables: Vec::new(),
-            expanded: HashMap::new(),
-            schema,
-            editor,
-            table,
-            run: RunState::Idle,
-            output_tab: OutputTab::Results,
-            messages: Vec::new(),
-            log: Vec::new(),
-            commit_mode: CommitMode::Auto,
-            tx_open: false,
-            tx_statements: 0,
-            tx_since: None,
-            pending: None,
             form: None,
             show_side: true,
             show_output: true,
-            _ticker: None,
             settings_path: std::path::PathBuf::new(),
-            tabs: vec![MainTab::Query],
-            target: None,
-            target_mark,
-            flash_mark,
-            flash_task: None,
-            caret: (1, 1, 0),
+            tabs: vec![MainTab::Query(first)],
             reveal: None,
             reveal_task: None,
-            run_statements: Vec::new(),
-            lost_run: None,
             session_path: std::path::PathBuf::new(),
             save_task: None,
             _subscriptions: Vec::new(),
             side_view: SideView::Connections,
             palette: None,
-            value_panel: None,
-            result_tabs: Vec::new(),
             side_width: SIDE_WIDTH,
             memory: crate::memory::resident_bytes(),
             output_height: OUTPUT_HEIGHT,
-            shown_result: 0,
             export_job: None,
-            result_sql: None,
             term_info: HashMap::new(),
             closed_tabs: Vec::new(),
             history: olv_core::History::memory(),
@@ -657,9 +667,6 @@ impl Workspace {
             ssh_pool: crate::ssh::SshPool::default(),
             known_hosts: crate::ssh::default_known_hosts(),
             active_tab: 0,
-            run_origins: Vec::new(),
-            run_index: 0,
-            error_at: None,
         };
         this.settings_path = this
             .store
@@ -679,26 +686,15 @@ impl Workspace {
             .output_height
             .unwrap_or(OUTPUT_HEIGHT)
             .clamp(120., 900.);
-        if let Some(text) = &saved.editor_text {
+        if !saved.tabs.is_empty() {
+            this.restore_tabs(&saved, window, cx);
+        } else if let Some(text) = &saved.editor_text {
             let cursor = position_of(text, saved.cursor);
-            this.editor.update(cx, |e, cx| {
+            this.doc.editor.update(cx, |e, cx| {
                 e.set_value(text.clone(), window, cx);
                 e.set_cursor_position(cursor, window, cx);
             });
         }
-        let table = this.table.clone();
-        this._subscriptions.push(cx.subscribe_in(
-            &table,
-            window,
-            |this, _, ev: &TableEvent, _, cx| match ev {
-                TableEvent::DoubleClickedCell(r, c) => this.show_value_at(*r, *c, cx),
-                // The open viewer follows the selection.
-                TableEvent::SelectCell(r, c) if this.value_panel.is_some() => {
-                    this.show_value_at(*r, *c, cx)
-                }
-                _ => {}
-            },
-        ));
         let search = this.history_search.clone();
         this._subscriptions.push(cx.subscribe_in(
             &search,
@@ -730,17 +726,7 @@ impl Workspace {
             }
         })
         .detach();
-        // Typing schedules an autosave; quitting saves right away.
-        let editor = this.editor.clone();
-        this._subscriptions.push(cx.subscribe_in(
-            &editor,
-            window,
-            |this, _, ev: &InputEvent, window, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    this.save_session_soon(window, cx);
-                }
-            },
-        ));
+        // Quitting saves right away.
         this._subscriptions.push(cx.on_app_quit(|this, cx| {
             this.save_task = None;
             this.save_session(cx);
@@ -748,17 +734,133 @@ impl Workspace {
         }));
 
         // Start with the editor focused, so shortcuts work before any click.
-        this.editor.update(cx, |e, cx| e.focus(window, cx));
+        this.doc.editor.update(cx, |e, cx| e.focus(window, cx));
         // Reopen the last connection, else the first, so there is something
         // to query right away.
-        let start = saved
-            .last_connection
-            .filter(|id| this.store.get(*id).is_some())
-            .or_else(|| this.store.all().first().map(|c| c.id));
-        if let Some(id) = start {
+        let start = if saved.tabs.is_empty() {
+            saved
+                .last_connection
+                .filter(|id| this.store.get(*id).is_some())
+                .or_else(|| this.store.all().first().map(|c| c.id))
+        } else {
+            this.doc.want.take()
+        };
+        if let Some(id) = start.filter(|id| this.store.get(*id).is_some()) {
             this.connect(id, window, cx);
         }
         this
+    }
+
+    /// Runs `f` with tab `id` in front for a moment, so work that finishes
+    /// in the background (a run, a connect) lands in the tab that started
+    /// it. `None` when that tab was closed meanwhile.
+    pub(crate) fn in_doc<R>(&mut self, id: EntityId, f: impl FnOnce(&mut Self) -> R) -> Option<R> {
+        if self.doc.id() == id {
+            return Some(f(self));
+        }
+        let ix = self.parked.iter().position(|d| d.id() == id)?;
+        std::mem::swap(&mut self.doc, &mut self.parked[ix]);
+        let out = f(self);
+        // `f` must not switch tabs; find the slot again to be safe.
+        let back = self
+            .parked
+            .iter()
+            .position(|d| d.id() == self.doc.id())
+            .unwrap_or(ix);
+        std::mem::swap(&mut self.doc, &mut self.parked[back]);
+        Some(out)
+    }
+
+    /// A fresh SQL tab with `text` in its editor.
+    fn new_doc(title: String, text: &str, window: &mut Window, cx: &mut Context<Self>) -> Doc {
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .language("sql")
+                .line_number(true)
+                .default_value(text.to_owned())
+        });
+        let table = cx.new(|cx| {
+            TableState::new(ResultDelegate::default(), window, cx)
+                .cell_selectable(true)
+                .row_header(false)
+        });
+        let (target_mark, flash_mark) = editor.update(cx, |e, cx| {
+            (
+                e.create_gutter_decorations_collection(Vec::new(), cx),
+                e.create_range_decorations_collection(Vec::new(), cx),
+            )
+        });
+        let schema = crate::completion::SharedSchema::default();
+        editor.update(cx, |e, _| {
+            e.lsp_mut().completion_provider =
+                Some(std::rc::Rc::new(crate::completion::SqlCompletions {
+                    schema: schema.clone(),
+                }));
+        });
+        let id = editor.entity_id();
+        let subs = vec![
+            // Cursor moves and edits notify the editor; keep the run target in step.
+            cx.observe(&editor, move |this, _, cx| {
+                if this.doc.id() == id {
+                    this.refresh_target(cx);
+                }
+            }),
+            // Typing schedules an autosave.
+            cx.subscribe_in(&editor, window, |this, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.save_session_soon(window, cx);
+                }
+            }),
+            cx.subscribe_in(&table, window, move |this, _, ev: &TableEvent, _, cx| {
+                if this.doc.id() != id {
+                    return;
+                }
+                match ev {
+                    TableEvent::DoubleClickedCell(r, c) => this.show_value_at(*r, *c, cx),
+                    // The open viewer follows the selection.
+                    TableEvent::SelectCell(r, c) if this.doc.value_panel.is_some() => {
+                        this.show_value_at(*r, *c, cx)
+                    }
+                    _ => {}
+                }
+            }),
+        ];
+        Doc {
+            title,
+            active: None,
+            conn: ConnState::Disconnected,
+            tables: Vec::new(),
+            expanded: HashMap::new(),
+            schema,
+            editor,
+            table,
+            run: RunState::Idle,
+            output_tab: OutputTab::Results,
+            messages: Vec::new(),
+            log: Vec::new(),
+            commit_mode: CommitMode::Auto,
+            tx_open: false,
+            tx_statements: 0,
+            tx_since: None,
+            pending: None,
+            value_panel: None,
+            result_tabs: Vec::new(),
+            shown_result: 0,
+            result_sql: None,
+            run_origins: Vec::new(),
+            run_index: 0,
+            error_at: None,
+            target: None,
+            target_mark,
+            flash_mark,
+            flash_task: None,
+            caret: (1, 1, 0),
+            run_statements: Vec::new(),
+            lost_run: None,
+            _ticker: None,
+            want: None,
+            _subs: subs,
+        }
     }
 
     /// Saves the session after [`AUTOSAVE`] of quiet; each call restarts the wait.
@@ -770,20 +872,33 @@ impl Workspace {
     }
 
     fn save_session(&mut self, cx: &mut Context<Self>) {
-        let (text, cursor) = self
-            .editor
-            .read_with(cx, |e, _| (e.value().to_string(), e.cursor()));
-        self.write_session(text, cursor);
-    }
-
-    fn write_session(&mut self, text: String, cursor: usize) {
         if self.session_path.as_os_str().is_empty() {
             return;
         }
+        let tabs: Vec<olv_core::SavedTab> = self
+            .query_docs()
+            .map(|d| {
+                let (text, cursor) = d
+                    .editor
+                    .read_with(cx, |e, _| (e.value().to_string(), e.cursor()));
+                olv_core::SavedTab {
+                    title: d.title.clone(),
+                    connection: d.active.or(d.want),
+                    text,
+                    cursor,
+                }
+            })
+            .collect();
+        let front = self
+            .query_docs()
+            .position(|d| d.id() == self.doc.id())
+            .unwrap_or(0);
         let state = olv_core::SessionState {
-            last_connection: self.active,
-            editor_text: Some(text),
-            cursor,
+            tabs,
+            front,
+            last_connection: self.doc.active,
+            editor_text: None,
+            cursor: 0,
             show_side: self.show_side,
             show_output: self.show_output,
             side_width: Some(self.side_width),
@@ -794,12 +909,69 @@ impl Workspace {
         }
     }
 
+    /// Brings back the SQL tabs of the last session. Only the front one
+    /// connects now; the others connect when first shown.
+    fn restore_tabs(
+        &mut self,
+        saved: &olv_core::SessionState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut docs: Vec<Doc> = saved
+            .tabs
+            .iter()
+            .map(|t| {
+                let mut d = Self::new_doc(t.title.clone(), &t.text, window, cx);
+                let at = position_of(&t.text, t.cursor);
+                d.editor
+                    .update(cx, |e, cx| e.set_cursor_position(at, window, cx));
+                d.want = t.connection.filter(|id| self.store.get(*id).is_some());
+                d
+            })
+            .collect();
+        self.next_query = saved
+            .tabs
+            .iter()
+            .filter_map(|t| t.title.strip_prefix("Query ")?.parse::<usize>().ok())
+            .max()
+            .unwrap_or(0)
+            + 1;
+        self.tabs = docs.iter().map(|d| MainTab::Query(d.id())).collect();
+        let front = saved.front.min(docs.len() - 1);
+        self.doc = docs.remove(front);
+        self.parked = docs;
+        self.active_tab = front;
+    }
+
+    /// Every SQL tab's Doc, in tab order.
+    fn query_docs(&self) -> impl Iterator<Item = &Doc> {
+        self.tabs.iter().filter_map(|t| match t {
+            MainTab::Query(id) => self.doc_ref(*id),
+            MainTab::Terminal(_) => None,
+        })
+    }
+
+    pub(crate) fn doc_ref(&self, id: EntityId) -> Option<&Doc> {
+        if self.doc.id() == id {
+            Some(&self.doc)
+        } else {
+            self.parked.iter().find(|d| d.id() == id)
+        }
+    }
+
+    /// Some SQL tab holds an open session on this connection.
+    fn is_open(&self, id: Uuid) -> bool {
+        std::iter::once(&self.doc)
+            .chain(&self.parked)
+            .any(|d| d.active == Some(id) && matches!(d.conn, ConnState::Connected { .. }))
+    }
+
     fn active_config(&self) -> Option<&ConnectionConfig> {
-        self.active.and_then(|id| self.store.get(id))
+        self.doc.active.and_then(|id| self.store.get(id))
     }
 
     fn info(&mut self, level: Level, text: impl Into<String>) {
-        self.messages.push(Message {
+        self.doc.messages.push(Message {
             level,
             text: text.into(),
         });
@@ -808,27 +980,28 @@ impl Workspace {
     // ---- connections -------------------------------------------------------
 
     fn connect(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let doc_id = self.doc.id();
         let Some(config) = self.store.get(id).cloned() else {
             return;
         };
-        if self.active == Some(id) && matches!(self.conn, ConnState::Connected { .. }) {
+        if self.doc.active == Some(id) && matches!(self.doc.conn, ConnState::Connected { .. }) {
             return;
         }
-        if self.tx_open {
+        if self.doc.tx_open {
             self.info(
                 Level::Warning,
                 "Commit or roll back the open transaction before switching connections.",
             );
-            self.output_tab = OutputTab::Messages;
+            self.doc.output_tab = OutputTab::Messages;
             cx.notify();
             return;
         }
-        self.active = Some(id);
-        self.conn = ConnState::Connecting;
-        self.tables.clear();
-        self.expanded.clear();
-        *self.schema.borrow_mut() = Default::default();
-        self.commit_mode = config.commit_mode();
+        self.doc.active = Some(id);
+        self.doc.conn = ConnState::Connecting;
+        self.doc.tables.clear();
+        self.doc.expanded.clear();
+        *self.doc.schema.borrow_mut() = Default::default();
+        self.doc.commit_mode = config.commit_mode();
         let secrets = self.secrets.clone();
         let via = config.via.and_then(|h| self.store.get(h).cloned());
         if config.via.is_some() && via.is_none() {
@@ -839,7 +1012,7 @@ impl Workspace {
                     config.name
                 ),
             );
-            self.conn = ConnState::Failed("SSH host missing".into());
+            self.doc.conn = ConnState::Failed("SSH host missing".into());
             cx.notify();
             return;
         }
@@ -848,27 +1021,8 @@ impl Workspace {
         let pending = io::spawn(async move {
             // Through an SSH host: forward a free local port to the database
             // and point the driver at it.
-            let mut target = config.clone();
-            let tunnel = match &via {
-                Some(host) => {
-                    let ssh = crate::ssh::session_for(host, &*secrets, &pool, &known_hosts)
-                        .await
-                        .map_err(DriverError::connect)?;
-                    let remote_host = config.host.clone().unwrap_or_else(|| "localhost".into());
-                    let remote_port = config.port.or(config.engine.default_port()).unwrap_or(5432);
-                    let fwd = ssh
-                        .forward(&remote_host, remote_port)
-                        .await
-                        .map_err(|e| DriverError::connect(e.to_string()))?;
-                    target.host = Some("127.0.0.1".into());
-                    target.port = Some(fwd.local.port());
-                    Some(Tunnel {
-                        forward: Arc::new(fwd),
-                        host: host.name.clone(),
-                    })
-                }
-                None => None,
-            };
+            let (target, tunnel) =
+                open_target(&config, via.as_ref(), &*secrets, &pool, &known_hosts).await?;
             let connected = olv_drivers::connect(&target, &*secrets).await;
             let mut session = match connected {
                 Ok(s) => s,
@@ -897,28 +1051,30 @@ impl Workspace {
                 .map_err(DriverError::connect)
                 .and_then(|r| r);
             let _ = this.update(cx, |this, cx| {
-                if this.active != Some(id) {
-                    return; // the user picked another connection meanwhile
-                }
-                match result {
-                    Ok((session, version, role, tables, columns, cancel, tunnel)) => {
-                        *this.schema.borrow_mut() = build_schema(&tables, columns);
-                        this.tables = tables;
-                        this.conn = ConnState::Connected {
-                            session: Arc::new(AsyncMutex::new(session)),
-                            cancel,
-                            version,
-                            role,
-                            tunnel,
-                        };
+                let _ = this.in_doc(doc_id, |this| {
+                    if this.doc.active != Some(id) {
+                        return; // the user picked another connection meanwhile
                     }
-                    Err(e) => {
-                        this.info(Level::Error, format!("Could not connect: {}", e.message));
-                        this.output_tab = OutputTab::Messages;
-                        this.conn = ConnState::Failed(e.message);
+                    match result {
+                        Ok((session, version, role, tables, columns, cancel, tunnel)) => {
+                            *this.doc.schema.borrow_mut() = build_schema(&tables, columns);
+                            this.doc.tables = tables;
+                            this.doc.conn = ConnState::Connected {
+                                session: Arc::new(AsyncMutex::new(session)),
+                                cancel,
+                                version,
+                                role,
+                                tunnel,
+                            };
+                        }
+                        Err(e) => {
+                            this.info(Level::Error, format!("Could not connect: {}", e.message));
+                            this.doc.output_tab = OutputTab::Messages;
+                            this.doc.conn = ConnState::Failed(e.message);
+                        }
                     }
-                }
-                cx.notify();
+                    cx.notify();
+                });
             });
         })
         .detach();
@@ -926,7 +1082,8 @@ impl Workspace {
     }
 
     fn refresh_tables(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ConnState::Connected { session, .. } = &self.conn else {
+        let doc_id = self.doc.id();
+        let ConnState::Connected { session, .. } = &self.doc.conn else {
             return;
         };
         let session = session.clone();
@@ -941,19 +1098,27 @@ impl Workspace {
             let executor = cx.background_executor().clone();
             if let Ok(Ok((tables, columns))) = pending.wait(&executor).await {
                 let _ = this.update_in(cx, |this, window, cx| {
-                    *this.schema.borrow_mut() = build_schema(&tables, columns);
-                    this.tables = tables;
-                    // Open tables stay open and show their new shape.
-                    let open: Vec<TableKey> = this.expanded.keys().cloned().collect();
-                    for key in open {
-                        match this.tables.iter().find(|t| table_key(t) == key).cloned() {
-                            Some(t) => this.load_detail(t, window, cx),
-                            None => {
-                                this.expanded.remove(&key);
+                    let _ = this.in_doc(doc_id, |this| {
+                        *this.doc.schema.borrow_mut() = build_schema(&tables, columns);
+                        this.doc.tables = tables;
+                        // Open tables stay open and show their new shape.
+                        let open: Vec<TableKey> = this.doc.expanded.keys().cloned().collect();
+                        for key in open {
+                            match this
+                                .doc
+                                .tables
+                                .iter()
+                                .find(|t| table_key(t) == key)
+                                .cloned()
+                            {
+                                Some(t) => this.load_detail(t, window, cx),
+                                None => {
+                                    this.doc.expanded.remove(&key);
+                                }
                             }
                         }
-                    }
-                    cx.notify();
+                        cx.notify();
+                    });
                 });
             }
         })
@@ -964,8 +1129,10 @@ impl Workspace {
 
     /// Adds a finished statement to the history file.
     fn remember(&mut self, sql: &str, result: Result<&Summary, ()>) {
-        let (Some(id), Some(name)) = (self.active, self.active_config().map(|c| c.name.clone()))
-        else {
+        let (Some(id), Some(name)) = (
+            self.doc.active,
+            self.active_config().map(|c| c.name.clone()),
+        ) else {
             return;
         };
         let mut entry = olv_core::HistoryEntry::now(id, &name, sql);
@@ -986,10 +1153,10 @@ impl Workspace {
     /// What Export would run: the query behind the grid, else the
     /// statement under the cursor. Only reads: it runs again.
     fn export_sql(&self, cx: &App) -> Result<String, String> {
-        let sql = match &self.result_sql {
+        let sql = match &self.doc.result_sql {
             Some(s) => s.clone(),
             None => {
-                let e = self.editor.read(cx);
+                let e = self.doc.editor.read(cx);
                 let text = e.value().to_string();
                 match run_target(&text, e.cursor(), e.selected_range()) {
                     Some((_, r)) => text[r].to_owned(),
@@ -1033,7 +1200,7 @@ impl Workspace {
             Ok(s) => s,
             Err(why) => {
                 self.info(Level::Warning, why);
-                self.output_tab = OutputTab::Messages;
+                self.doc.output_tab = OutputTab::Messages;
                 self.show_output = true;
                 return cx.notify();
             }
@@ -1083,7 +1250,7 @@ impl Workspace {
             );
             return cx.notify();
         }
-        let ConnState::Connected { tunnel, .. } = &self.conn else {
+        let ConnState::Connected { tunnel, .. } = &self.doc.conn else {
             self.info(
                 Level::Warning,
                 "Connect to a database first: pick one on the left.",
@@ -1321,41 +1488,41 @@ impl Workspace {
 
     /// Shows another statement's result from the last run.
     pub(crate) fn show_result(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if ix == self.shown_result || matches!(self.run, RunState::Running { .. }) {
+        if ix == self.doc.shown_result || matches!(self.doc.run, RunState::Running { .. }) {
             return;
         }
-        let Some(next) = self.result_tabs.get_mut(ix).and_then(|t| t.set.take()) else {
+        let Some(next) = self.doc.result_tabs.get_mut(ix).and_then(|t| t.set.take()) else {
             return;
         };
-        let current = self.table.update(cx, |t, cx| {
+        let current = self.doc.table.update(cx, |t, cx| {
             let d = t.delegate_mut();
             let current = d.take();
             d.load(next);
             t.refresh(cx);
             current
         });
-        if let Some(tab) = self.result_tabs.get_mut(self.shown_result) {
+        if let Some(tab) = self.doc.result_tabs.get_mut(self.doc.shown_result) {
             tab.set = Some(current);
         }
-        self.shown_result = ix;
-        self.result_sql = self.result_tabs.get(ix).map(|t| t.sql.clone());
-        self.value_panel = None;
+        self.doc.shown_result = ix;
+        self.doc.result_sql = self.doc.result_tabs.get(ix).map(|t| t.sql.clone());
+        self.doc.value_panel = None;
         cx.notify();
     }
 
     /// Rows in a result tab (the shown one reads the grid).
     fn result_tab_rows(&self, ix: usize, cx: &App) -> usize {
-        match self.result_tabs.get(ix).and_then(|t| t.set.as_ref()) {
+        match self.doc.result_tabs.get(ix).and_then(|t| t.set.as_ref()) {
             Some(set) => set.rows.len(),
-            None => self.table.read(cx).delegate().result.rows.len(),
+            None => self.doc.table.read(cx).delegate().result.rows.len(),
         }
     }
 
     fn render_result_tabs(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if self.result_tabs.len() < 2 {
+        if self.doc.result_tabs.len() < 2 {
             return None;
         }
-        let running = matches!(self.run, RunState::Running { .. });
+        let running = matches!(self.doc.run, RunState::Running { .. });
         let mut strip = h_flex()
             .id("result-tabs")
             .h(px(30.))
@@ -1365,8 +1532,8 @@ impl Workspace {
             .overflow_x_scroll()
             .border_b_1()
             .border_color(colors::border());
-        for (ix, tab) in self.result_tabs.iter().enumerate() {
-            let shown = ix == self.shown_result;
+        for (ix, tab) in self.doc.result_tabs.iter().enumerate() {
+            let shown = ix == self.doc.shown_result;
             let rows = self.result_tab_rows(ix, cx);
             strip = strip.child(
                 h_flex()
@@ -1403,7 +1570,8 @@ impl Workspace {
     // ---- value viewer -----------------------------------------------------------------
 
     fn cell_value(&self, row: usize, col: usize, cx: &App) -> Option<Value> {
-        self.table
+        self.doc
+            .table
             .read(cx)
             .delegate()
             .result
@@ -1416,8 +1584,8 @@ impl Workspace {
         let Some(v) = self.cell_value(row, col, cx) else {
             return;
         };
-        let wrap = self.value_panel.as_ref().is_none_or(|p| p.wrap);
-        self.value_panel = Some(ValuePanel {
+        let wrap = self.doc.value_panel.as_ref().is_none_or(|p| p.wrap);
+        self.doc.value_panel = Some(ValuePanel {
             row,
             col,
             mode: crate::value_view::default_mode(&v),
@@ -1427,18 +1595,20 @@ impl Workspace {
     }
 
     fn show_value(&mut self, _: &ShowValue, _: &mut Window, cx: &mut Context<Self>) {
-        if self.value_panel.take().is_some() {
+        if self.doc.value_panel.take().is_some() {
             return cx.notify();
         }
-        let (r, c) = self.table.read(cx).selected_cell().unwrap_or((0, 0));
-        self.output_tab = OutputTab::Results;
+        let (r, c) = self.doc.table.read(cx).selected_cell().unwrap_or((0, 0));
+        self.doc.output_tab = OutputTab::Results;
         self.show_output = true;
         self.show_value_at(r, c, cx);
         cx.notify();
     }
 
     pub(crate) fn copy_value(&mut self, cx: &mut Context<Self>) {
-        let Some(p) = &self.value_panel else { return };
+        let Some(p) = &self.doc.value_panel else {
+            return;
+        };
         let Some(v) = self.cell_value(p.row, p.col, cx) else {
             return;
         };
@@ -1453,6 +1623,7 @@ impl Workspace {
         use crate::value_view::{self as vv, Mode};
         let value = self.cell_value(p.row, p.col, cx);
         let column = self
+            .doc
             .table
             .read(cx)
             .delegate()
@@ -1468,7 +1639,7 @@ impl Workspace {
                 .when(p.mode == m, |b| b.primary())
                 .when(p.mode != m, |b| b.ghost())
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(p) = &mut this.value_panel {
+                    if let Some(p) = &mut this.doc.value_panel {
                         p.mode = m;
                     }
                     cx.notify();
@@ -1517,7 +1688,7 @@ impl Workspace {
                                 "Wrap lines: off"
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(p) = &mut this.value_panel {
+                                if let Some(p) = &mut this.doc.value_panel {
                                     p.wrap = !p.wrap;
                                 }
                                 cx.notify();
@@ -1538,7 +1709,7 @@ impl Workspace {
                             .icon(icons::close())
                             .tooltip("Close value viewer")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.value_panel = None;
+                                this.doc.value_panel = None;
                                 cx.notify();
                             })),
                     ),
@@ -1612,7 +1783,7 @@ impl Workspace {
         if let Some(p) = self.palette.take() {
             match p.before {
                 Some(f) => f.focus(window, cx),
-                None => self.editor.update(cx, |e, cx| e.focus(window, cx)),
+                None => self.doc.editor.update(cx, |e, cx| e.focus(window, cx)),
             }
         }
         cx.notify();
@@ -1794,7 +1965,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let text = self.editor.read(cx).value().to_string();
+        let text = self.doc.editor.read(cx).value().to_string();
         let body = text.trim_end();
         let sep = if body.is_empty() { "" } else { "\n\n" };
         let stmt = if sql.trim_end().ends_with(';') {
@@ -1805,7 +1976,7 @@ impl Workspace {
         let start = body.len() + sep.len();
         let new = format!("{body}{sep}{stmt}\n");
         let at = position_of(&new, start);
-        self.editor.update(cx, |e, cx| {
+        self.doc.editor.update(cx, |e, cx| {
             e.set_value(new, window, cx);
             e.set_cursor_position(at, window, cx);
             e.focus(window, cx);
@@ -1821,7 +1992,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.run_origins = vec![None];
+        self.doc.run_origins = vec![None];
         self.start(
             vec![sql.trim_end_matches(';').to_owned()],
             false,
@@ -1832,7 +2003,11 @@ impl Workspace {
 
     fn render_history(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.history_search.read(cx).value().to_string();
-        let scope = if self.history_all { None } else { self.active };
+        let scope = if self.history_all {
+            None
+        } else {
+            self.doc.active
+        };
         let found = self.history.search(&query, scope);
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1960,7 +2135,7 @@ impl Workspace {
                             .text_color(colors::text_muted())
                             .child("HISTORY"),
                     )
-                    .when(self.active.is_some(), |d| {
+                    .when(self.doc.active.is_some(), |d| {
                         d.child(scope_btn("hist-this", "This connection", false))
                     })
                     .child(scope_btn("hist-all", "All", true)),
@@ -1990,15 +2165,16 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let key = table_key(&table);
-        if self.expanded.remove(&key).is_none() {
-            self.expanded.insert(key, Detail::Loading);
+        if self.doc.expanded.remove(&key).is_none() {
+            self.doc.expanded.insert(key, Detail::Loading);
             self.load_detail(table, window, cx);
         }
         cx.notify();
     }
 
     fn load_detail(&mut self, table: TableRef, window: &mut Window, cx: &mut Context<Self>) {
-        let ConnState::Connected { session, .. } = &self.conn else {
+        let doc_id = self.doc.id();
+        let ConnState::Connected { session, .. } = &self.doc.conn else {
             return;
         };
         let session = session.clone();
@@ -2012,11 +2188,13 @@ impl Workspace {
                 Err(e) => Detail::Failed(e.to_string()),
             };
             let _ = this.update(cx, |this, cx| {
-                // Only if the user has not closed it meanwhile.
-                if let Some(slot) = this.expanded.get_mut(&key) {
-                    *slot = detail;
-                    cx.notify();
-                }
+                let _ = this.in_doc(doc_id, |this| {
+                    // Only if the user has not closed it meanwhile.
+                    if let Some(slot) = this.doc.expanded.get_mut(&key) {
+                        *slot = detail;
+                        cx.notify();
+                    }
+                });
             });
         })
         .detach();
@@ -2026,7 +2204,7 @@ impl Workspace {
 
     /// Recomputes what Run would execute and marks it in the gutter.
     fn refresh_target(&mut self, cx: &mut Context<Self>) {
-        let (target, caret) = self.editor.read_with(cx, |e, _| {
+        let (target, caret) = self.doc.editor.read_with(cx, |e, _| {
             let text = e.value();
             let sel = e.selected_range();
             let at = position_of(&text, e.cursor());
@@ -2036,19 +2214,19 @@ impl Workspace {
                 (at.line as usize + 1, at.character as usize + 1, selected),
             )
         });
-        if caret != self.caret {
-            self.caret = caret;
+        if caret != self.doc.caret {
+            self.doc.caret = caret;
             cx.notify();
         }
-        if target == self.target {
+        if target == self.doc.target {
             return;
         }
         let marks = target
             .iter()
             .map(|(_, r)| GutterDecoration::new(r.clone()).with_color(colors::accent().into()))
             .collect();
-        self.target_mark.set(marks, cx);
-        self.target = target;
+        self.doc.target_mark.set(marks, cx);
+        self.doc.target = target;
         cx.notify();
     }
 
@@ -2059,6 +2237,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let doc_id = self.doc.id();
         let color = gpui_kit::Hsla::from(colors::accent()).opacity(0.22);
         let fills = ranges
             .into_iter()
@@ -2068,15 +2247,17 @@ impl Workspace {
                     .with_color(color)
             })
             .collect();
-        self.flash_mark.set(fills, cx);
-        self.flash_task = Some(cx.spawn_in(window, async move |this, cx| {
+        self.doc.flash_mark.set(fills, cx);
+        self.doc.flash_task = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(FLASH).await;
-            let _ = this.update(cx, |this, cx| this.flash_mark.clear(cx));
+            let _ = this.update(cx, |this, cx| {
+                this.in_doc(doc_id, |this| this.doc.flash_mark.clear(cx))
+            });
         }));
     }
 
     fn run_statement(&mut self, _: &RunStatement, window: &mut Window, cx: &mut Context<Self>) {
-        let (text, cursor, selection) = self.editor.read_with(cx, |e, _| {
+        let (text, cursor, selection) = self.doc.editor.read_with(cx, |e, _| {
             let text = e.value().to_string();
             let sel = e.selected_range();
             (text, e.cursor(), sel)
@@ -2087,16 +2268,16 @@ impl Workspace {
         let (sql, origin) = (text[range.clone()].to_owned(), range.start);
         self.flash(vec![range], window, cx);
         // Remember where it starts, so an error position maps back to the editor.
-        self.run_origins = vec![Some(origin)];
+        self.doc.run_origins = vec![Some(origin)];
         self.start(vec![sql], false, window, cx);
     }
 
     fn run_script(&mut self, _: &RunScript, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.editor.read_with(cx, |e, _| e.value().to_string());
+        let text = self.doc.editor.read_with(cx, |e, _| e.value().to_string());
         let parts = olv_sql::split(&text);
         let stmts: Vec<String> = parts.iter().map(|s| s.text(&text).to_owned()).collect();
         if !stmts.is_empty() {
-            self.run_origins = parts.iter().map(|s| Some(s.range.start)).collect();
+            self.doc.run_origins = parts.iter().map(|s| Some(s.range.start)).collect();
             self.flash(parts.iter().map(|s| s.range.clone()).collect(), window, cx);
             self.start(stmts, false, window, cx);
         }
@@ -2104,9 +2285,9 @@ impl Workspace {
 
     /// Puts the editor's cursor at a byte offset and focuses it.
     fn jump_to(&mut self, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let text = self.editor.read(cx).value().to_string();
+        let text = self.doc.editor.read(cx).value().to_string();
         let at = position_of(&text, offset);
-        self.editor.update(cx, |e, cx| {
+        self.doc.editor.update(cx, |e, cx| {
             e.set_cursor_position(at, window, cx);
             e.focus(window, cx);
         });
@@ -2120,7 +2301,7 @@ impl Workspace {
         message: String,
         cx: &mut Context<Self>,
     ) {
-        self.editor.update(cx, |e, cx| {
+        self.doc.editor.update(cx, |e, cx| {
             let text = e.value().to_string();
             let (start, end) = (
                 position_of(&text, range.start),
@@ -2137,7 +2318,7 @@ impl Workspace {
     }
 
     fn clear_error_marks(&mut self, cx: &mut Context<Self>) {
-        self.editor.update(cx, |e, cx| {
+        self.doc.editor.update(cx, |e, cx| {
             if let Some(d) = e.diagnostics_mut().filter(|d| !d.is_empty()) {
                 d.clear();
                 cx.notify();
@@ -2153,20 +2334,21 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(self.run, RunState::Running { .. }) {
+        let doc_id = self.doc.id();
+        if matches!(self.doc.run, RunState::Running { .. }) {
             self.info(
                 Level::Warning,
                 "A statement is still running. Cancel it first (Ctrl+.).",
             );
             return;
         }
-        self.lost_run = None;
-        let ConnState::Connected { session, .. } = &self.conn else {
+        self.doc.lost_run = None;
+        let ConnState::Connected { session, .. } = &self.doc.conn else {
             self.info(
                 Level::Warning,
                 "Connect to a database first: pick one on the left.",
             );
-            self.output_tab = OutputTab::Messages;
+            self.doc.output_tab = OutputTab::Messages;
             cx.notify();
             return;
         };
@@ -2182,7 +2364,7 @@ impl Workspace {
                     Level::Error,
                     format!("{} is read-only, so this was not run: {first}", config.name),
                 );
-                self.output_tab = OutputTab::Messages;
+                self.doc.output_tab = OutputTab::Messages;
                 cx.notify();
                 return;
             }
@@ -2204,39 +2386,39 @@ impl Workspace {
                     Some(input) => input.update(cx, |s, cx| s.focus(window, cx)),
                     None => focus.focus(window, cx),
                 }
-                self.pending = Some(PendingDanger {
+                self.doc.pending = Some(PendingDanger {
                     statements,
                     message: format!("{}{target} on {}", d.kind.message(), config.name),
                     confirm,
                     focus,
                 });
-                self.output_tab = OutputTab::Results;
+                self.doc.output_tab = OutputTab::Results;
                 self.show_output = true;
                 cx.notify();
                 return;
             }
         }
-        self.pending = None;
+        self.doc.pending = None;
 
-        let manual = self.commit_mode == CommitMode::Manual;
-        let mut need_begin = manual && !self.tx_open;
-        self.table.update(cx, |t, cx| {
+        let manual = self.doc.commit_mode == CommitMode::Manual;
+        let mut need_begin = manual && !self.doc.tx_open;
+        self.doc.table.update(cx, |t, cx| {
             t.delegate_mut().reset(Vec::new());
             t.refresh(cx);
         });
-        self.result_tabs.clear();
-        self.shown_result = 0;
-        self.run_index = 0;
-        self.error_at = None;
+        self.doc.result_tabs.clear();
+        self.doc.shown_result = 0;
+        self.doc.run_index = 0;
+        self.doc.error_at = None;
         self.clear_error_marks(cx);
-        self.run = RunState::Running {
+        self.doc.run = RunState::Running {
             started: Instant::now(),
         };
-        self.output_tab = OutputTab::Results;
+        self.doc.output_tab = OutputTab::Results;
 
         let mailbox = Mailbox::new();
         let out = mailbox.clone();
-        self.run_statements = statements.clone();
+        self.doc.run_statements = statements.clone();
         // The statements run in a spawned task; the UI only reads the mailbox.
         let _ = io::spawn(async move {
             let mut s = session.lock().await;
@@ -2269,7 +2451,7 @@ impl Workspace {
 
         // Drain the mailbox once per frame. Also repaint every ~250 ms so the
         // elapsed timer in the footer moves while a slow query runs.
-        self._ticker = Some(cx.spawn_in(window, async move |this, cx| {
+        self.doc._ticker = Some(cx.spawn_in(window, async move |this, cx| {
             let mut ticks = 0u32;
             loop {
                 cx.background_executor().timer(io::TICK).await;
@@ -2278,13 +2460,15 @@ impl Workspace {
                 let finished = events.iter().any(|e| matches!(e, RunEvent::Finished));
                 let alive = this
                     .update_in(cx, |this, window, cx| {
-                        let had_events = !events.is_empty();
-                        for ev in events {
-                            this.on_run_event(ev, window, cx);
-                        }
-                        if had_events || ticks.is_multiple_of(15) {
-                            cx.notify();
-                        }
+                        let _ = this.in_doc(doc_id, |this| {
+                            let had_events = !events.is_empty();
+                            for ev in events {
+                                this.on_run_event(ev, window, cx);
+                            }
+                            if had_events || ticks.is_multiple_of(15) {
+                                cx.notify();
+                            }
+                        });
                     })
                     .is_ok();
                 if finished || !alive {
@@ -2300,11 +2484,12 @@ impl Workspace {
             RunEvent::Columns(cols) => {
                 // A new result: park the shown one in its tab, show the new one.
                 let sql = self
+                    .doc
                     .run_statements
-                    .get(self.run_index)
+                    .get(self.doc.run_index)
                     .cloned()
                     .unwrap_or_default();
-                let parked = self.table.update(cx, |t, cx| {
+                let parked = self.doc.table.update(cx, |t, cx| {
                     let d = t.delegate_mut();
                     let old = (!d.result.columns.is_empty()).then(|| d.take());
                     d.reset(cols);
@@ -2312,18 +2497,18 @@ impl Workspace {
                     old
                 });
                 if let (Some(old), Some(tab)) =
-                    (parked, self.result_tabs.get_mut(self.shown_result))
+                    (parked, self.doc.result_tabs.get_mut(self.doc.shown_result))
                 {
                     tab.set = Some(old);
                 }
-                self.result_tabs.push(ResultTab {
+                self.doc.result_tabs.push(ResultTab {
                     name: source_table(&sql).unwrap_or_else(|| "result".into()),
                     sql,
                     set: None,
                 });
-                self.shown_result = self.result_tabs.len() - 1;
+                self.doc.shown_result = self.doc.result_tabs.len() - 1;
             }
-            RunEvent::Rows(rows) => self.table.update(cx, |t, cx| {
+            RunEvent::Rows(rows) => self.doc.table.update(cx, |t, cx| {
                 t.delegate_mut().push_rows(rows);
                 t.refresh(cx);
             }),
@@ -2332,34 +2517,39 @@ impl Workspace {
                     .active_config()
                     .map(|c| c.name.clone())
                     .unwrap_or_default();
-                let origin = self.run_origins.get(self.run_index).copied().flatten();
-                self.run_index += 1;
+                let origin = self
+                    .doc
+                    .run_origins
+                    .get(self.doc.run_index)
+                    .copied()
+                    .flatten();
+                self.doc.run_index += 1;
                 match result {
                     Ok(summary) => {
                         for n in &summary.notices {
                             self.info(Level::Info, n.clone());
                         }
-                        if wrote && self.commit_mode == CommitMode::Manual {
-                            if !self.tx_open {
-                                self.tx_since = Some(Instant::now());
+                        if wrote && self.doc.commit_mode == CommitMode::Manual {
+                            if !self.doc.tx_open {
+                                self.doc.tx_since = Some(Instant::now());
                             }
-                            self.tx_open = true;
-                            self.tx_statements += 1;
+                            self.doc.tx_open = true;
+                            self.doc.tx_statements += 1;
                         }
                         if is_ddl(&sql) {
                             self.refresh_tables(window, cx);
                         }
                         self.remember(&sql, Ok(&summary));
                         if !wrote {
-                            self.result_sql = Some(sql.clone());
+                            self.doc.result_sql = Some(sql.clone());
                         }
-                        self.log.push(LogEntry {
+                        self.doc.log.push(LogEntry {
                             sql,
                             connection,
                             ok: true,
                             detail: summary_line(&summary),
                         });
-                        self.run = RunState::Done(summary);
+                        self.doc.run = RunState::Done(summary);
                     }
                     Err(e) => {
                         let mut text = match &e.code {
@@ -2367,7 +2557,7 @@ impl Workspace {
                             None => e.message.clone(),
                         };
                         // Map the server's character position back to the editor.
-                        self.error_at = match (e.position, origin) {
+                        self.doc.error_at = match (e.position, origin) {
                             (Some(p), Some(o)) => {
                                 let byte = sql
                                     .char_indices()
@@ -2381,7 +2571,7 @@ impl Workspace {
                         // Underline it: from the server's spot to the end of that
                         // word, or the whole statement when it gave no spot.
                         if let (Some(o), false) = (origin, e.kind == ErrorKind::Cancelled) {
-                            let range = match self.error_at {
+                            let range = match self.doc.error_at {
                                 Some(at) => at..word_end(&sql, at - o) + o,
                                 None => o..o + sql.len(),
                             };
@@ -2402,19 +2592,20 @@ impl Workspace {
                         if e.kind != ErrorKind::Cancelled {
                             self.remember(&sql, Err(()));
                         }
-                        self.log.push(LogEntry {
+                        self.doc.log.push(LogEntry {
                             sql,
                             connection,
                             ok: false,
                             detail: e.message.clone(),
                         });
                         let lost = e.kind == ErrorKind::Connect;
-                        self.run = RunState::Failed(e);
+                        self.doc.run = RunState::Failed(e);
                         if lost {
                             // This statement and the ones after it never ran.
                             let rest = self
+                                .doc
                                 .run_statements
-                                .get(self.run_index.saturating_sub(1)..)
+                                .get(self.doc.run_index.saturating_sub(1)..)
                                 .map(<[String]>::to_vec)
                                 .unwrap_or_default();
                             self.connection_lost(rest, window, cx);
@@ -2423,8 +2614,8 @@ impl Workspace {
                 }
             }
             RunEvent::Finished => {
-                if matches!(self.run, RunState::Running { .. }) {
-                    self.run = RunState::Idle;
+                if matches!(self.doc.run, RunState::Running { .. }) {
+                    self.doc.run = RunState::Idle;
                 }
             }
         }
@@ -2435,32 +2626,32 @@ impl Workspace {
     /// once, say what happened, and offer to run the lost statements again;
     /// never re-run by itself, since a write may already have landed.
     fn connection_lost(&mut self, rest: Vec<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.active else { return };
-        if self.tx_open {
+        let Some(id) = self.doc.active else { return };
+        if self.doc.tx_open {
             self.info(
                 Level::Warning,
                 "The open transaction ended with the connection; the server rolled it back.",
             );
         }
-        self.tx_open = false;
-        self.tx_statements = 0;
-        self.tx_since = None;
+        self.doc.tx_open = false;
+        self.doc.tx_statements = 0;
+        self.doc.tx_since = None;
         self.info(Level::Warning, "Connection lost. Reconnecting…");
-        self.conn = ConnState::Disconnected;
-        self.lost_run = (!rest.is_empty()).then_some(rest);
+        self.doc.conn = ConnState::Disconnected;
+        self.doc.lost_run = (!rest.is_empty()).then_some(rest);
         self.connect(id, window, cx);
     }
 
     fn run_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(statements) = self.lost_run.take() {
-            self.run_origins = vec![None; statements.len()];
+        if let Some(statements) = self.doc.lost_run.take() {
+            self.doc.run_origins = vec![None; statements.len()];
             self.start(statements, false, window, cx);
         }
     }
 
     /// Enter in the danger guard: runs only once the typed name matches.
     fn confirm_danger(&mut self, _: &ConfirmDanger, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(p) = &self.pending else { return };
+        let Some(p) = &self.doc.pending else { return };
         let name = self
             .active_config()
             .map(|c| c.name.clone())
@@ -2470,26 +2661,26 @@ impl Workspace {
             .as_ref()
             .is_none_or(|i| i.read(cx).value().trim() == name);
         if ok {
-            let p = self.pending.take().expect("checked above");
+            let p = self.doc.pending.take().expect("checked above");
             // The banner (and its focused field) goes away: give the keyboard
             // back to the editor so Commit/Rollback shortcuts keep working.
-            self.editor.update(cx, |e, cx| e.focus(window, cx));
+            self.doc.editor.update(cx, |e, cx| e.focus(window, cx));
             self.start(p.statements, true, window, cx);
         }
     }
 
     /// Esc in the danger guard: nothing runs, and typing goes back to the editor.
     fn cancel_danger(&mut self, _: &CancelDanger, window: &mut Window, cx: &mut Context<Self>) {
-        if self.pending.take().is_some() {
+        if self.doc.pending.take().is_some() {
             self.info(Level::Info, "Cancelled. Nothing was run.");
-            self.editor.update(cx, |e, cx| e.focus(window, cx));
+            self.doc.editor.update(cx, |e, cx| e.focus(window, cx));
             cx.notify();
         }
     }
 
     fn cancel_query(&mut self, _: &CancelQuery, _: &mut Window, cx: &mut Context<Self>) {
         if let (RunState::Running { .. }, ConnState::Connected { cancel, .. }) =
-            (&self.run, &self.conn)
+            (&self.doc.run, &self.doc.conn)
         {
             cancel.cancel();
             self.info(Level::Warning, "Cancel requested.");
@@ -2498,14 +2689,15 @@ impl Workspace {
     }
 
     fn finish_transaction(&mut self, commit: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.tx_open {
+        let doc_id = self.doc.id();
+        if !self.doc.tx_open {
             return;
         }
-        let ConnState::Connected { session, .. } = &self.conn else {
+        let ConnState::Connected { session, .. } = &self.doc.conn else {
             return;
         };
         let session = session.clone();
-        let n = self.tx_statements;
+        let n = self.doc.tx_statements;
         let pending = io::spawn(async move {
             let mut s = session.lock().await;
             if commit {
@@ -2522,20 +2714,22 @@ impl Workspace {
                 .map_err(DriverError::query)
                 .and_then(|r| r);
             let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(()) => {
-                        this.tx_open = false;
-                        this.tx_statements = 0;
-                        this.tx_since = None;
-                        let verb = if commit { "Committed" } else { "Rolled back" };
-                        this.info(
-                            Level::Info,
-                            format!("{verb} {n} statement{}.", if n == 1 { "" } else { "s" }),
-                        );
+                let _ = this.in_doc(doc_id, |this| {
+                    match result {
+                        Ok(()) => {
+                            this.doc.tx_open = false;
+                            this.doc.tx_statements = 0;
+                            this.doc.tx_since = None;
+                            let verb = if commit { "Committed" } else { "Rolled back" };
+                            this.info(
+                                Level::Info,
+                                format!("{verb} {n} statement{}.", if n == 1 { "" } else { "s" }),
+                            );
+                        }
+                        Err(e) => this.info(Level::Error, e.message),
                     }
-                    Err(e) => this.info(Level::Error, e.message),
-                }
-                cx.notify();
+                    cx.notify();
+                });
             });
         })
         .detach();
@@ -2550,13 +2744,13 @@ impl Workspace {
     }
 
     fn toggle_commit_mode(&mut self, _: &ToggleCommitMode, _: &mut Window, cx: &mut Context<Self>) {
-        if self.tx_open {
+        if self.doc.tx_open {
             self.info(
                 Level::Warning,
                 "Commit or roll back before switching to auto-commit.",
             );
         } else {
-            self.commit_mode = match self.commit_mode {
+            self.doc.commit_mode = match self.doc.commit_mode {
                 CommitMode::Auto => CommitMode::Manual,
                 CommitMode::Manual => CommitMode::Auto,
             };
@@ -2567,7 +2761,7 @@ impl Workspace {
     /// Peeks at a table from the schema tree. The editor is left alone: the
     /// user's SQL is never replaced as a side effect.
     fn preview(&mut self, sql: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.run_origins = vec![None];
+        self.doc.run_origins = vec![None];
         self.start(
             vec![sql.trim_end_matches(';').to_owned()],
             false,
@@ -2579,91 +2773,195 @@ impl Workspace {
     // ---- new connection form ----------------------------------------------
 
     fn open_form(&mut self, _: &NewConnection, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(f) = &self.form {
+            f.url.update(cx, |s, cx| s.focus(window, cx));
+            return;
+        }
+        // Read focus before a field takes it, so closing gives it back.
+        let before = window.focused(cx);
         let field =
             |placeholder: &str, value: &str, window: &mut Window, cx: &mut Context<Self>| {
                 let (p, v) = (placeholder.to_owned(), value.to_owned());
                 cx.new(|cx| InputState::new(window, cx).placeholder(p).default_value(v))
             };
+        let url = field(
+            "postgres://user:password@host:5432/database",
+            "",
+            window,
+            cx,
+        );
+        let url_changes =
+            cx.subscribe_in(&url, window, |this, url, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    let text = url.read(cx).value().to_string();
+                    this.fill_from_url(&text, window, cx);
+                }
+            });
+        url.update(cx, |s, cx| s.focus(window, cx));
         self.form = Some(ConnectionForm {
             engine: Engine::Postgres,
             environment: Environment::Local,
-            name: field("Name, e.g. local-pg", "", window, cx),
-            host: field("Host", "localhost", window, cx),
-            port: field("Port", "5432", window, cx),
-            database: field("Database", "postgres", window, cx),
-            user: field("User", "postgres", window, cx),
-            password: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("Password (saved in the OS keychain)")
-                    .masked(true)
-            }),
-            path: field("File path, e.g. C:\\data\\app.sqlite", "", window, cx),
+            url,
+            focus: cx.focus_handle(),
+            before,
+            test: ConnTest::Idle,
+            _url_changes: url_changes,
+            name: field("Optional: \"database on host\" if empty", "", window, cx),
+            host: field("localhost", "localhost", window, cx),
+            port: field("5432", "5432", window, cx),
+            database: field("postgres", "postgres", window, cx),
+            user: field("postgres", "postgres", window, cx),
+            password: cx.new(|cx| InputState::new(window, cx).masked(true)),
+            path: field("C:\\data\\app.sqlite", "", window, cx),
             ssh_auth: SshAuthChoice::Password,
             via: None,
             error: None,
         });
-        self.show_side = true;
         cx.notify();
     }
 
-    fn save_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn close_form(&mut self, _: &ConnDialogClose, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(f) = self.form.take() {
+            match f.before {
+                Some(h) => h.focus(window, cx),
+                None => self.doc.editor.update(cx, |e, cx| e.focus(window, cx)),
+            }
+        }
+        cx.notify();
+    }
+
+    fn submit_form(&mut self, _: &ConnDialogSubmit, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_form(window, cx);
+    }
+
+    /// Picking an engine fills its usual port and user.
+    fn pick_engine(&mut self, e: Engine, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = &mut self.form else { return };
+        if form.engine != e {
+            let (port, user) = match e {
+                Engine::Ssh => ("22", "root"),
+                Engine::Mysql => ("3306", "root"),
+                _ => ("5432", "postgres"),
+            };
+            set_input(&form.port, port, window, cx);
+            set_input(&form.user, user, window, cx);
+            form.engine = e;
+            form.test = ConnTest::Idle;
+            form.error = None;
+        }
+        cx.notify();
+    }
+
+    /// A pasted URL fills the fields it names; half-typed text fills nothing.
+    pub(crate) fn fill_from_url(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(u) = crate::conn_url::parse(text) else {
+            return;
+        };
+        if let Some(e) = u.engine {
+            self.pick_engine(e, window, cx);
+        }
+        let Some(f) = &mut self.form else { return };
+        let port = u.port.map(|p| p.to_string());
+        for (input, value) in [
+            (&f.host, u.host.as_deref()),
+            (&f.port, port.as_deref()),
+            (&f.database, u.database.as_deref()),
+            (&f.user, u.user.as_deref()),
+            (&f.password, u.password.as_deref()),
+            (&f.path, u.path.as_deref()),
+        ] {
+            if let Some(v) = value {
+                set_input(input, v, window, cx);
+            }
+        }
+        f.test = ConnTest::Idle;
+        f.error = None;
+        cx.notify();
+    }
+
+    /// The connection the dialog describes, and the password typed (may be
+    /// empty). `None` after putting the reason in the dialog.
+    fn form_config(&mut self, cx: &mut Context<Self>) -> Option<(ConnectionConfig, String)> {
+        let form = self.form.as_mut()?;
         let read =
             |e: &Entity<InputState>, cx: &Context<Self>| e.read(cx).value().trim().to_owned();
-        let name = read(&form.name, cx);
+        let fail = |form: &mut ConnectionForm, why: &str| {
+            form.error = Some(why.to_owned());
+            form.test = ConnTest::Idle;
+            None
+        };
+        let (host, database, user, path) = (
+            read(&form.host, cx),
+            read(&form.database, cx),
+            read(&form.user, cx),
+            read(&form.path, cx),
+        );
+        let mut name = read(&form.name, cx);
         if name.is_empty() {
-            form.error = Some("Give the connection a name.".into());
-            cx.notify();
-            return;
+            name = crate::conn_url::default_name(form.engine, &host, &database, &user, &path);
         }
         let mut config = ConnectionConfig::new(name, form.engine);
         config.environment = form.environment;
         if form.engine != Engine::Sqlite && form.engine != Engine::Ssh {
             config.via = form.via;
         }
-        let password = read(&form.password, cx);
+        let port = read(&form.port, cx);
+        if form.engine != Engine::Sqlite && !port.is_empty() && port.parse::<u16>().is_err() {
+            return fail(form, "The port is a number from 1 to 65535.");
+        }
         match form.engine {
             Engine::Sqlite => {
-                let path = read(&form.path, cx);
                 if path.is_empty() {
-                    form.error = Some("Enter the SQLite file path.".into());
-                    cx.notify();
-                    return;
+                    return fail(form, "Enter the SQLite file path.");
                 }
                 config.path = Some(path);
                 config.port = None;
             }
             Engine::Ssh => {
-                config.host = Some(read(&form.host, cx)).filter(|s| !s.is_empty());
-                config.port = read(&form.port, cx).parse().ok().or(Some(22));
-                config.user = Some(read(&form.user, cx)).filter(|s| !s.is_empty());
+                config.host = Some(host).filter(|s| !s.is_empty());
+                config.port = port.parse().ok().or(Some(22));
+                config.user = Some(user).filter(|s| !s.is_empty());
                 config.ssh_auth = Some(match form.ssh_auth {
                     SshAuthChoice::Password => olv_core::SshAuth::Password,
                     SshAuthChoice::Agent => olv_core::SshAuth::Agent,
                     SshAuthChoice::Key => {
-                        let path = read(&form.path, cx);
                         if path.is_empty() {
-                            form.error =
-                                Some("Enter the private key file, e.g. ~/.ssh/id_ed25519.".into());
-                            cx.notify();
-                            return;
+                            return fail(
+                                form,
+                                "Enter the private key file, e.g. ~/.ssh/id_ed25519.",
+                            );
                         }
                         olv_core::SshAuth::Key { path }
                     }
                 });
                 if config.host.is_none() || config.user.is_none() {
-                    form.error = Some("An SSH host needs a host name and a user.".into());
-                    cx.notify();
-                    return;
+                    return fail(form, "An SSH host needs a host name and a user.");
                 }
             }
             _ => {
-                config.host = Some(read(&form.host, cx)).filter(|s| !s.is_empty());
-                config.port = read(&form.port, cx).parse().ok();
-                config.database = Some(read(&form.database, cx)).filter(|s| !s.is_empty());
-                config.user = Some(read(&form.user, cx)).filter(|s| !s.is_empty());
+                if host.is_empty() {
+                    return fail(form, "Enter the host, e.g. localhost or 10.0.0.5.");
+                }
+                config.host = Some(host);
+                config.port = port.parse().ok();
+                config.database = Some(database).filter(|s| !s.is_empty());
+                config.user = Some(user).filter(|s| !s.is_empty());
             }
         }
+        form.error = None;
+        Some((config, read(&form.password, cx)))
+    }
+
+    fn save_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((config, password)) = self.form_config(cx) else {
+            cx.notify();
+            return;
+        };
         if !password.is_empty() {
             if let Err(e) = self.secrets.set(config.id, &password) {
                 if let Some(f) = &mut self.form {
@@ -2681,9 +2979,137 @@ impl Workspace {
             cx.notify();
             return;
         }
-        self.form = None;
+        self.close_form(&ConnDialogClose, window, cx);
         self.connect(id, window, cx);
     }
+
+    /// Connects with what the dialog holds, without saving anything, and
+    /// says how it went: "Connected · PostgreSQL 17.2 · 41 ms".
+    pub(crate) fn test_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.form.as_ref().map(|f| &f.test), Some(ConnTest::Testing)) {
+            return;
+        }
+        let Some((config, password)) = self.form_config(cx) else {
+            cx.notify();
+            return;
+        };
+        let via = config.via.and_then(|h| self.store.get(h).cloned());
+        let secrets: Arc<dyn SecretStore> = Arc::new(TypedPassword {
+            id: config.id,
+            password: Some(password).filter(|p| !p.is_empty()),
+            inner: self.secrets.clone(),
+        });
+        let pool = self.ssh_pool.clone();
+        let known_hosts = self.known_hosts.clone();
+        let pending = io::spawn(async move {
+            let started = Instant::now();
+            let done = |what: String| format!("{what} · {} ms", started.elapsed().as_millis());
+            if config.engine == Engine::Ssh {
+                // Signs in only; nothing is kept for later.
+                crate::ssh::session_for(
+                    &config,
+                    &*secrets,
+                    &crate::ssh::SshPool::default(),
+                    &known_hosts,
+                )
+                .await
+                .map_err(DriverError::connect)?;
+                return Ok(done("Signed in".into()));
+            }
+            let (target, _tunnel) =
+                open_target(&config, via.as_ref(), &*secrets, &pool, &known_hosts).await?;
+            let mut session = olv_drivers::connect(&target, &*secrets).await?;
+            let version = session.server_version().await.unwrap_or_default();
+            Ok::<_, DriverError>(done(if version.is_empty() {
+                "Connected".into()
+            } else {
+                format!("Connected · {version}")
+            }))
+        });
+        if let Some(f) = &mut self.form {
+            f.test = ConnTest::Testing;
+        }
+        cx.spawn_in(window, async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            let result = pending
+                .wait(&executor)
+                .await
+                .map_err(DriverError::connect)
+                .and_then(|r| r);
+            let _ = this.update(cx, |this, cx| {
+                if let Some(f) = &mut this.form {
+                    f.test = match result {
+                        Ok(msg) => ConnTest::Ok(msg),
+                        Err(e) => ConnTest::Failed(e.message),
+                    };
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+}
+
+/// Through an SSH host: forward a free local port to the database and point
+/// a copy of the config at it. Direct connections come back unchanged.
+async fn open_target(
+    config: &ConnectionConfig,
+    via: Option<&ConnectionConfig>,
+    secrets: &dyn SecretStore,
+    pool: &crate::ssh::SshPool,
+    known_hosts: &std::path::Path,
+) -> Result<(ConnectionConfig, Option<Tunnel>), DriverError> {
+    let mut target = config.clone();
+    let Some(host) = via else {
+        return Ok((target, None));
+    };
+    let ssh = crate::ssh::session_for(host, secrets, pool, known_hosts)
+        .await
+        .map_err(DriverError::connect)?;
+    let remote_host = config.host.clone().unwrap_or_else(|| "localhost".into());
+    let remote_port = config.port.or(config.engine.default_port()).unwrap_or(5432);
+    let fwd = ssh
+        .forward(&remote_host, remote_port)
+        .await
+        .map_err(|e| DriverError::connect(e.to_string()))?;
+    target.host = Some("127.0.0.1".into());
+    target.port = Some(fwd.local.port());
+    Ok((
+        target,
+        Some(Tunnel {
+            forward: Arc::new(fwd),
+            host: host.name.clone(),
+        }),
+    ))
+}
+
+/// Secrets for "Test connection": the password typed in the dialog for the
+/// connection being made, the keychain for everything else (its SSH host).
+struct TypedPassword {
+    id: Uuid,
+    password: Option<String>,
+    inner: Arc<dyn SecretStore>,
+}
+
+impl SecretStore for TypedPassword {
+    fn get(&self, id: Uuid) -> Result<Option<String>, olv_core::SecretError> {
+        match (&self.password, id == self.id) {
+            (Some(p), true) => Ok(Some(p.clone())),
+            _ => self.inner.get(id),
+        }
+    }
+    fn set(&self, id: Uuid, secret: &str) -> Result<(), olv_core::SecretError> {
+        self.inner.set(id, secret)
+    }
+    fn delete(&self, id: Uuid) -> Result<(), olv_core::SecretError> {
+        self.inner.delete(id)
+    }
+}
+
+fn set_input(e: &Entity<InputState>, v: &str, window: &mut Window, cx: &mut App) {
+    let v = v.to_owned();
+    e.update(cx, |s, cx| s.set_value(v, window, cx));
 }
 
 fn is_ddl(sql: &str) -> bool {
@@ -3115,7 +3541,7 @@ impl Workspace {
     fn set_theme(&mut self, theme: olv_core::ThemeChoice, cx: &mut Context<Self>) {
         colors::apply(theme, cx);
         // The gutter mark carries a colour: redraw it in the new accent.
-        self.target = None;
+        self.doc.target = None;
         self.refresh_target(cx);
         if let Err(e) = (olv_core::Settings { theme }).save(&self.settings_path) {
             self.info(Level::Warning, format!("Theme changed but not saved: {e}"));
@@ -3232,7 +3658,7 @@ impl Workspace {
             ))
     }
 
-    fn render_side_panel(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_side_panel(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut list = v_flex().gap(px(1.)).px_1p5();
         for env in [
             Environment::Prod,
@@ -3263,12 +3689,17 @@ impl Workspace {
             );
             for c in conns {
                 let id = c.id;
-                let active = self.active == Some(id);
-                let connected = active && matches!(self.conn, ConnState::Connected { .. });
-                let connecting = active && matches!(self.conn, ConnState::Connecting);
+                // `active`: the SQL tab in front uses it. `connected`: some tab does.
+                let active = self.doc.active == Some(id) && self.front_is_query();
+                let connected = self.is_open(id);
+                let connecting = active && matches!(self.doc.conn, ConnState::Connecting);
                 list = list.child(
                     h_flex()
                         .id(SharedString::from(format!("conn-{id}")))
+                        .debug_selector({
+                            let name = c.name.clone();
+                            move || format!("conn-{name}")
+                        })
                         .h(px(32.))
                         .pl(px(20.))
                         .pr_2()
@@ -3303,14 +3734,14 @@ impl Workspace {
         }
 
         let mut schema = v_flex().px_1p5().text_size(px(ts::SMALL));
-        if self.active_config().is_some() && matches!(self.conn, ConnState::Connected { .. }) {
+        if self.active_config().is_some() && matches!(self.doc.conn, ConnState::Connected { .. }) {
             let (style, current_db) = match self.active_config() {
                 Some(c) if c.engine == Engine::Mysql => {
                     (olv_sql::QuoteStyle::Backtick, c.database.clone())
                 }
                 _ => (olv_sql::QuoteStyle::Double, None),
             };
-            for t in &self.tables {
+            for t in &self.doc.tables {
                 // Catalog names are data: quote them, never paste them raw.
                 let name = olv_sql::quote_ident(&t.name, style);
                 let qualified = match &t.schema {
@@ -3320,7 +3751,7 @@ impl Workspace {
                     _ => name,
                 };
                 let sql = format!("select * from {qualified} limit 100;");
-                let detail = self.expanded.get(&table_key(t));
+                let detail = self.doc.expanded.get(&table_key(t));
                 let toggle = t.clone();
                 schema = schema.child(
                     h_flex()
@@ -3380,7 +3811,7 @@ impl Workspace {
                     schema = schema.child(render_detail(&qualified, detail));
                 }
             }
-            if self.tables.is_empty() {
+            if self.doc.tables.is_empty() {
                 schema = schema.child(div().px_2().child(small_text("No tables yet.")));
             }
         }
@@ -3416,9 +3847,6 @@ impl Workspace {
                             ),
                     ),
             )
-            .when_some(self.form.as_ref(), |d, f| {
-                d.child(self.render_form(f, window, cx))
-            })
             .child(list)
             .child(
                 v_flex()
@@ -3449,52 +3877,250 @@ impl Workspace {
             )
     }
 
-    fn render_form(
-        &self,
-        f: &ConnectionForm,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let engine_btn = |id: &'static str, e: Engine, label: &'static str| {
+    fn render_conn_dialog(&self, f: &ConnectionForm, cx: &mut Context<Self>) -> impl IntoElement {
+        let label = |t: &'static str| {
+            div()
+                .text_size(px(ts::SMALL))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(colors::text_soft())
+                .child(t)
+        };
+        let field = |t: &'static str, input: AnyElement| {
+            v_flex().gap_1().min_w_0().child(label(t)).child(input)
+        };
+        let input = |e: &Entity<InputState>| Input::new(e).into_any_element();
+        let chip = |id: SharedString, on: bool| {
             Button::new(id)
                 .small()
-                .label(label)
-                .when(f.engine == e, |b| b.primary())
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if let Some(form) = &mut this.form {
-                        if form.engine != e {
-                            // Sensible defaults for the engine just picked.
-                            let (port, user) = match e {
-                                Engine::Ssh => ("22", "root"),
-                                Engine::Mysql => ("3306", "root"),
-                                _ => ("5432", "postgres"),
-                            };
-                            form.port.update(cx, |s, cx| s.set_value(port, window, cx));
-                            form.user.update(cx, |s, cx| s.set_value(user, window, cx));
-                        }
-                        form.engine = e;
-                    }
-                    cx.notify();
-                }))
+                .when(on, |b| b.primary())
+                .when(!on, |b| b.outline())
         };
-        let auth_btn = |id: &'static str, a: SshAuthChoice, label: &'static str| {
-            Button::new(id)
-                .small()
-                .label(label)
-                .when(f.ssh_auth == a, |b| b.primary())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if let Some(form) = &mut this.form {
-                        form.ssh_auth = a;
-                    }
-                    cx.notify();
-                }))
+
+        // Left: what kind of connection.
+        let engine_item = |id: &'static str,
+                           e: Engine,
+                           icon: gpui_kit::component::Icon,
+                           title: &'static str,
+                           sub: &'static str| {
+            let on = f.engine == e;
+            h_flex()
+                .id(id)
+                .debug_selector(move || id.into())
+                .gap_2p5()
+                .px_2p5()
+                .py_2()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .when(on, |d| {
+                    d.bg(colors::bg_selected()).text_color(colors::text())
+                })
+                .when(!on, |d| {
+                    d.text_color(colors::text_soft())
+                        .hover(|d| d.bg(colors::bg_panel()).text_color(colors::text()))
+                })
+                .child(icon.size(px(16.)))
+                .child(
+                    v_flex()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(ts::BODY))
+                                .when(on, |d| d.font_weight(FontWeight::SEMIBOLD))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(ts::SMALL))
+                                .text_color(colors::text_muted())
+                                .child(sub),
+                        ),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| this.pick_engine(e, window, cx)))
         };
+        let rail = v_flex()
+            .w(px(200.))
+            .flex_shrink_0()
+            .p_2()
+            .gap_1()
+            .border_r_1()
+            .border_color(colors::border())
+            .child(engine_item(
+                "eng-pg",
+                Engine::Postgres,
+                icons::database(),
+                "PostgreSQL",
+                "Database server",
+            ))
+            .child(engine_item(
+                "eng-mysql",
+                Engine::Mysql,
+                icons::server(),
+                "MySQL",
+                "Also MariaDB",
+            ))
+            .child(engine_item(
+                "eng-sqlite",
+                Engine::Sqlite,
+                icons::sqlite_file(),
+                "SQLite",
+                "A file on disk",
+            ))
+            .child(engine_item(
+                "eng-ssh",
+                Engine::Ssh,
+                icons::terminal(),
+                "SSH host",
+                "Terminal and tunnels",
+            ));
+
+        // Right: the fields for that kind.
         let ssh = f.engine == Engine::Ssh;
+        let sqlite = f.engine == Engine::Sqlite;
+        let server = !ssh && !sqlite;
+        let host_port = || {
+            h_flex()
+                .gap_2()
+                .items_start()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(field("Host", input(&f.host))),
+                )
+                .child(div().w(px(96.)).child(field("Port", input(&f.port))))
+        };
+        let password_input = || Input::new(&f.password).mask_toggle().into_any_element();
+        let mut body = v_flex().gap_3p5();
+        if !ssh {
+            body = body
+                .child(
+                    v_flex()
+                        .gap_1()
+                        .child(field("Connection URL", input(&f.url)))
+                        .child(small_text(
+                            "Optional. Paste one and the fields below fill in.",
+                        )),
+                )
+                .child(div().h(px(1.)).bg(colors::border()));
+        }
+        if server {
+            body = body
+                .child(field("Name", input(&f.name)))
+                .child(host_port())
+                .child(field("Database", input(&f.database)))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_start()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(field("User", input(&f.user))),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(field("Password", password_input())),
+                        ),
+                )
+                .child(small_text(
+                    "The password goes in the OS keychain, never in a file.",
+                ));
+            // Connect through: direct, or one of the saved SSH hosts.
+            let hosts: Vec<(Uuid, String)> = self
+                .store
+                .all()
+                .iter()
+                .filter(|c| c.engine == Engine::Ssh)
+                .map(|c| (c.id, c.name.clone()))
+                .collect();
+            let no_hosts = hosts.is_empty();
+            let via_btn = |key: String, target: Option<Uuid>, text: String| {
+                chip(key.into(), f.via == target)
+                    .label(text)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(form) = &mut this.form {
+                            form.via = target;
+                        }
+                        cx.notify();
+                    }))
+            };
+            body = body.child(
+                v_flex()
+                    .gap_1()
+                    .child(label("Connect through"))
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .child(via_btn("via-direct".into(), None, "Direct".into()))
+                            .children(hosts.into_iter().map(|(id, name)| {
+                                via_btn(format!("via-{id}"), Some(id), format!("SSH: {name}"))
+                            })),
+                    )
+                    .when(no_hosts, |d| {
+                        d.child(small_text(
+                            "To reach it through a server, add that server as an SSH host first.",
+                        ))
+                    }),
+            );
+        }
+        if sqlite {
+            body = body.child(field("Name", input(&f.name))).child(
+                v_flex()
+                    .gap_1()
+                    .child(field("File", input(&f.path)))
+                    .child(small_text("The full path to the .sqlite or .db file.")),
+            );
+        }
+        if ssh {
+            let auth_btn = |id: &'static str, a: SshAuthChoice, text: &'static str| {
+                chip(id.into(), f.ssh_auth == a)
+                    .label(text)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(form) = &mut this.form {
+                            form.ssh_auth = a;
+                        }
+                        cx.notify();
+                    }))
+            };
+            body = body
+                .child(field("Name", input(&f.name)))
+                .child(host_port())
+                .child(field("User", input(&f.user)))
+                .child(
+                    v_flex().gap_1().child(label("Sign in with")).child(
+                        h_flex()
+                            .gap_1()
+                            .child(auth_btn("auth-pw", SshAuthChoice::Password, "Password"))
+                            .child(auth_btn("auth-key", SshAuthChoice::Key, "Key file"))
+                            .child(auth_btn("auth-agent", SshAuthChoice::Agent, "SSH agent")),
+                    ),
+                )
+                .when(f.ssh_auth == SshAuthChoice::Key, |d| {
+                    d.child(field("Key file", input(&f.path)))
+                })
+                .when(f.ssh_auth != SshAuthChoice::Agent, |d| {
+                    d.child(
+                        v_flex()
+                            .gap_1()
+                            .child(field(
+                                if f.ssh_auth == SshAuthChoice::Key {
+                                    "Key passphrase"
+                                } else {
+                                    "Password"
+                                },
+                                password_input(),
+                            ))
+                            .child(small_text("Leave it empty to be asked in the terminal.")),
+                    )
+                });
+        }
         let env_btn = |e: Environment| {
-            Button::new(SharedString::from(format!("env-{}", e.label())))
-                .small()
+            chip(format!("env-{}", e.label()).into(), f.environment == e)
                 .label(e.label())
-                .when(f.environment == e, |b| b.primary())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(form) = &mut this.form {
                         form.environment = e;
@@ -3502,150 +4128,163 @@ impl Workspace {
                     cx.notify();
                 }))
         };
-        let sqlite = f.engine == Engine::Sqlite;
-        v_flex()
-            .mx_2()
-            .mb_2()
-            .p_2()
-            .gap_2()
-            .rounded(px(8.))
-            .bg(colors::bg_elevated())
-            .border_1()
-            .border_color(colors::border())
-            .child(
-                div()
-                    .text_size(px(ts::BODY))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("New connection"),
-            )
-            .child(
-                h_flex()
-                    .gap_1()
-                    .child(engine_btn("eng-pg", Engine::Postgres, "PostgreSQL"))
-                    .child(engine_btn("eng-mysql", Engine::Mysql, "MySQL / MariaDB"))
-                    .child(engine_btn("eng-sqlite", Engine::Sqlite, "SQLite"))
-                    .child(engine_btn("eng-ssh", Engine::Ssh, "SSH host")),
-            )
-            .child(Input::new(&f.name).small())
-            .when(sqlite, |d| d.child(Input::new(&f.path).small()))
-            .when(ssh, |d| {
-                d.child(
-                    h_flex()
-                        .gap_1()
-                        .child(div().flex_1().child(Input::new(&f.host).small()))
-                        .child(div().w(px(64.)).child(Input::new(&f.port).small())),
-                )
-                .child(Input::new(&f.user).small())
+        body = body.child(
+            v_flex()
+                .gap_1()
+                .child(label("Environment"))
                 .child(
                     h_flex()
                         .gap_1()
-                        .child(auth_btn("auth-pw", SshAuthChoice::Password, "Password"))
-                        .child(auth_btn("auth-key", SshAuthChoice::Key, "Key file"))
-                        .child(auth_btn("auth-agent", SshAuthChoice::Agent, "Agent")),
+                        .child(env_btn(Environment::Local))
+                        .child(env_btn(Environment::Dev))
+                        .child(env_btn(Environment::Staging))
+                        .child(env_btn(Environment::Prod)),
                 )
-                .when(f.ssh_auth == SshAuthChoice::Key, |d| {
-                    d.child(Input::new(&f.path).small()).child(small_text(
-                        "Key passphrase, if any, goes in the password field.",
-                    ))
-                })
-                .when(f.ssh_auth != SshAuthChoice::Agent, |d| {
-                    d.child(Input::new(&f.password).small())
-                })
-                .child(small_text(
-                    "Leave the password empty to be asked in the terminal.",
-                ))
-            })
-            .when(!sqlite && !ssh, |d| {
-                // Connect through: direct, or one of the saved SSH hosts.
-                let hosts: Vec<(Uuid, String)> = self
-                    .store
-                    .all()
-                    .iter()
-                    .filter(|c| c.engine == Engine::Ssh)
-                    .map(|c| (c.id, c.name.clone()))
-                    .collect();
-                let via_btn = |key: String, target: Option<Uuid>, label: String| {
-                    Button::new(SharedString::from(key))
-                        .small()
-                        .label(label)
-                        .when(f.via == target, |b| b.primary())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(form) = &mut this.form {
-                                form.via = target;
-                            }
-                            cx.notify();
-                        }))
-                };
-                d.child(small_text("Connect through")).child(
-                    h_flex()
-                        .flex_wrap()
-                        .gap_1()
-                        .child(via_btn("via-direct".into(), None, "Direct".into()))
-                        .children(
-                            hosts
-                                .into_iter()
-                                .map(|(id, name)| via_btn(format!("via-{id}"), Some(id), name)),
-                        ),
-                )
-            })
-            .when(!sqlite && !ssh, |d| {
-                d.child(
-                    h_flex()
-                        .gap_1()
-                        .child(div().flex_1().child(Input::new(&f.host).small()))
-                        .child(div().w(px(64.)).child(Input::new(&f.port).small())),
-                )
-                .child(Input::new(&f.database).small())
-                .child(Input::new(&f.user).small())
-                .child(Input::new(&f.password).small())
-            })
-            .child(small_text("Environment"))
+                .when(f.environment == Environment::Prod, |d| {
+                    d.child(small_text("Prod opens read-only, with manual commit."))
+                }),
+        );
+
+        // Footer: test on the left with its result, save on the right.
+        let status = match (&f.error, &f.test) {
+            (Some(e), _) => Some((icons::error(), colors::error_text(), e.clone())),
+            (None, ConnTest::Testing) => Some((
+                icons::spinner(),
+                colors::text_muted(),
+                "Testing…".to_owned(),
+            )),
+            (None, ConnTest::Ok(m)) => Some((icons::ok_mark(), colors::ok_text(), m.clone())),
+            (None, ConnTest::Failed(m)) => Some((icons::error(), colors::error_text(), m.clone())),
+            (None, ConnTest::Idle) => None,
+        };
+        let testing = matches!(f.test, ConnTest::Testing);
+        let footer = h_flex()
+            .px_4()
+            .py_3()
+            .gap_2()
+            .border_t_1()
+            .border_color(colors::border())
             .child(
-                h_flex()
-                    .gap_1()
-                    .child(env_btn(Environment::Local))
-                    .child(env_btn(Environment::Dev))
-                    .child(env_btn(Environment::Staging))
-                    .child(env_btn(Environment::Prod)),
+                Button::new("form-test")
+                    .debug_selector(|| "form-test".into())
+                    .small()
+                    .outline()
+                    .icon(icons::plug())
+                    .label("Test connection")
+                    .disabled(testing)
+                    .on_click(cx.listener(|this, _, window, cx| this.test_connection(window, cx))),
             )
-            .when(f.environment == Environment::Prod, |d| {
-                d.child(small_text("Prod opens read-only with manual commit."))
-            })
-            .when_some(f.error.clone(), |d, e| {
-                d.child(
-                    div()
-                        .text_size(px(ts::SMALL))
-                        .text_color(colors::error_text())
-                        .child(e),
-                )
-            })
             .child(
                 h_flex()
-                    .gap_1()
-                    .justify_end()
-                    .child(Button::new("form-cancel").small().label("Cancel").on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.form = None;
-                            cx.notify();
-                        }),
-                    ))
+                    .id("form-status")
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1p5()
+                    .text_size(px(ts::SMALL))
+                    .when_some(status, |d, (icon, color, text)| {
+                        d.text_color(color)
+                            .child(icon.size(px(14.)).flex_shrink_0())
+                            .child(div().truncate().child(text.clone()))
+                            .tooltip(move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(text.clone())
+                                    .build(window, cx)
+                            })
+                    }),
+            )
+            .child(
+                Button::new("form-cancel")
+                    .debug_selector(|| "form-cancel".into())
+                    .small()
+                    .ghost()
+                    .label("Cancel")
+                    .tooltip("Close without saving (Esc)")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_form(&ConnDialogClose, window, cx)
+                    })),
+            )
+            .child(
+                Button::new("form-save")
+                    .debug_selector(|| "form-save".into())
+                    .small()
+                    .primary()
+                    .label("Save and connect")
+                    .tooltip("Save and connect (Enter)")
+                    .on_click(cx.listener(|this, _, window, cx| this.save_form(window, cx))),
+            );
+
+        // A scrim over the window. Clicking it does nothing: a stray click
+        // must not throw away what was typed.
+        div()
+            .id("conn-dialog-scrim")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::hsla(0., 0., 0., 0.45))
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .child(
+                v_flex()
+                    .id("conn-dialog")
+                    .key_context("ConnectionDialog")
+                    .track_focus(&f.focus)
+                    .on_action(cx.listener(Self::close_form))
+                    .on_action(cx.listener(Self::submit_form))
+                    .w(px(720.))
+                    .h(px(600.))
+                    .max_h(gpui::relative(0.92))
+                    .bg(colors::bg_elevated())
+                    .border_1()
+                    .border_color(colors::border())
+                    .rounded(px(10.))
+                    .shadow_lg()
                     .child(
-                        Button::new("form-save")
-                            .small()
-                            .primary()
-                            .label("Save and connect")
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.save_form(window, cx)),
+                        h_flex()
+                            .px_4()
+                            .h(px(48.))
+                            .flex_shrink_0()
+                            .border_b_1()
+                            .border_color(colors::border())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("New connection"),
+                            )
+                            .child(
+                                Button::new("form-close")
+                                    .debug_selector(|| "form-close".into())
+                                    .ghost()
+                                    .small()
+                                    .icon(icons::close())
+                                    .tooltip("Close (Esc)")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_form(&ConnDialogClose, window, cx)
+                                    })),
                             ),
-                    ),
+                    )
+                    .child(
+                        h_flex().flex_1().min_h_0().items_start().child(rail).child(
+                            div()
+                                .id("conn-dialog-body")
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .overflow_y_scroll()
+                                .p_4()
+                                .child(body),
+                        ),
+                    )
+                    .child(footer),
             )
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let cfg = self.active_config();
         let prod = cfg.is_some_and(|c| c.environment == Environment::Prod);
-        let running = matches!(self.run, RunState::Running { .. });
-        let manual = self.commit_mode == CommitMode::Manual;
+        let running = matches!(self.doc.run, RunState::Running { .. });
+        let manual = self.doc.commit_mode == CommitMode::Manual;
         let m = mod_key();
         h_flex()
             .min_h(px(36.))
@@ -3680,11 +4319,11 @@ impl Workspace {
                         .primary()
                         .small()
                         .icon(icons::play())
-                        .label(match self.target {
+                        .label(match self.doc.target {
                             Some((RunTarget::Selection, _)) => "Run selection",
                             _ => "Run",
                         })
-                        .tooltip(match self.target {
+                        .tooltip(match self.doc.target {
                             Some((RunTarget::Selection, _)) => {
                                 format!("Run the selected text ({m}+Enter)")
                             }
@@ -3734,7 +4373,7 @@ impl Workspace {
                         this.toggle_commit_mode(&ToggleCommitMode, w, cx)
                     })),
             )
-            .when(self.tx_open, |d| {
+            .when(self.doc.tx_open, |d| {
                 d.child(
                     Button::new("commit")
                         .success()
@@ -3783,7 +4422,6 @@ impl Workspace {
     }
 
     fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let env = self.active_config().map(|c| c.environment);
         let mut bar = h_flex()
             .id("tab-bar")
             .h(px(36.))
@@ -3794,8 +4432,16 @@ impl Workspace {
             .border_color(colors::border());
         for (ix, tab) in self.tabs.iter().enumerate() {
             let active = ix == self.active_tab;
+            let mut running = false;
+            let mut subtitle = None;
             let (label, strip, closable): (String, Option<Environment>, bool) = match tab {
-                MainTab::Query => ("query.sql".into(), env, false),
+                MainTab::Query(id) => {
+                    let d = self.doc_ref(*id).expect("every SQL tab has a Doc");
+                    running = matches!(d.run, RunState::Running { .. });
+                    let conn = d.active.or(d.want).and_then(|c| self.store.get(c));
+                    subtitle = conn.map(|c| c.name.clone());
+                    (d.title.clone(), conn.map(|c| c.environment), true)
+                }
                 MainTab::Terminal(t) => {
                     let t = t.read(cx);
                     let mut title = t.title.clone();
@@ -3806,7 +4452,8 @@ impl Workspace {
                 }
             };
             let icon = match tab {
-                MainTab::Query => icons::sql_file(),
+                _ if running => icons::spinner(),
+                MainTab::Query(_) => icons::sql_file(),
                 MainTab::Terminal(_) => icons::terminal(),
             };
             let pinned = self.is_pinned(ix);
@@ -3820,6 +4467,7 @@ impl Workspace {
             bar = bar.child(
                 h_flex()
                     .id(("tab", ix))
+                    .debug_selector(move || format!("tab-{ix}"))
                     .relative()
                     .h_full()
                     .pl_3()
@@ -3845,6 +4493,15 @@ impl Workspace {
                     }))
                     .child(icon.size(px(13.)))
                     .child(div().max_w(px(220.)).truncate().child(label))
+                    .children(subtitle.map(|t| {
+                        div()
+                            .max_w(px(160.))
+                            .truncate()
+                            .text_size(px(ts::SMALL))
+                            .font_weight(FontWeight::NORMAL)
+                            .text_color(colors::text_muted())
+                            .child(t)
+                    }))
                     .when(pinned, |d| {
                         d.child(
                             Button::new(("unpin-tab", ix))
@@ -3884,7 +4541,10 @@ impl Workspace {
             .enumerate()
             .map(|(ix, t)| {
                 let label = match t {
-                    MainTab::Query => "query.sql".to_owned(),
+                    MainTab::Query(id) => self
+                        .doc_ref(*id)
+                        .map(|d| d.title.clone())
+                        .unwrap_or_default(),
                     MainTab::Terminal(t) => t.read(cx).title.clone(),
                 };
                 (ix, label, ix == self.active_tab)
@@ -3911,17 +4571,84 @@ impl Workspace {
                     }),
             )
         });
+        let ws = cx.entity().downgrade();
         bar.child(
-            Button::new("new-terminal")
+            Button::new("new-tab")
+                .debug_selector(|| "new-tab".into())
                 .ghost()
                 .small()
                 .icon(icons::plus())
-                .tooltip(format!("New terminal ({}+Shift+`)", mod_key()))
-                .on_click(cx.listener(|this, _, w, cx| this.new_terminal(&NewTerminal, w, cx))),
+                .tooltip("New tab")
+                .dropdown_menu(move |menu, _, _| {
+                    let (a, b) = (ws.clone(), ws.clone());
+                    menu.item(
+                        PopupMenuItem::new("New SQL editor")
+                            .icon(icons::sql_file())
+                            .action(Box::new(NewSqlEditor))
+                            .on_click(move |_, window, cx| {
+                                let _ = a.update(cx, |this, cx| {
+                                    this.new_sql_editor(&NewSqlEditor, window, cx)
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new("New terminal")
+                            .icon(icons::terminal())
+                            .action(Box::new(NewTerminal))
+                            .on_click(move |_, window, cx| {
+                                let _ = b.update(cx, |this, cx| {
+                                    this.new_terminal(&NewTerminal, window, cx)
+                                });
+                            }),
+                    )
+                }),
         )
     }
 
     // ---- tabs ---------------------------------------------------------------
+
+    /// Every tab closed: say what to do next, with the shortcuts.
+    fn render_no_tabs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let m = mod_key();
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .child(
+                div()
+                    .text_size(px(ts::BODY))
+                    .text_color(colors::text_soft())
+                    .child("No tabs open"),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new("empty-new-sql")
+                            .debug_selector(|| "empty-new-sql".into())
+                            .small()
+                            .primary()
+                            .icon(icons::sql_file())
+                            .label(format!("New SQL editor  {m}+T"))
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.new_sql_editor(&NewSqlEditor, w, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("empty-new-term")
+                            .small()
+                            .outline()
+                            .icon(icons::terminal())
+                            .label(format!("New terminal  {m}+Shift+`"))
+                            .on_click(
+                                cx.listener(|this, _, w, cx| {
+                                    this.new_terminal(&NewTerminal, w, cx)
+                                }),
+                            ),
+                    ),
+            )
+    }
 
     fn new_terminal(&mut self, _: &NewTerminal, window: &mut Window, cx: &mut Context<Self>) {
         let (program, args) = olv_term::default_shell();
@@ -3961,7 +4688,11 @@ impl Workspace {
         }
         self.active_tab = ix;
         match &self.tabs[ix] {
-            MainTab::Query => self.editor.update(cx, |e, cx| e.focus(window, cx)),
+            MainTab::Query(id) => {
+                let id = *id;
+                self.switch_doc(id, window, cx);
+                self.doc.editor.update(cx, |e, cx| e.focus(window, cx));
+            }
             MainTab::Terminal(t) => {
                 let handle = t.read(cx).focus_handle(cx);
                 handle.focus(window, cx);
@@ -3971,29 +4702,161 @@ impl Workspace {
     }
 
     fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(MainTab::Terminal(t)) = self.tabs.get(ix) else {
-            return; // the SQL tab stays
+        let closed = match self.tabs.get(ix) {
+            None => return,
+            Some(MainTab::Terminal(t)) => {
+                let title = t.read(cx).title.clone();
+                self.term_info
+                    .remove(&t.entity_id())
+                    .map(|info| (info.origin, title))
+            }
+            Some(MainTab::Query(id)) => {
+                let id = *id;
+                let d = self.doc_ref(id).expect("every SQL tab has a Doc");
+                // Work in flight must be finished on purpose, not by a stray click.
+                let why = if d.tx_open {
+                    Some("Commit or roll back its transaction first.")
+                } else if matches!(d.run, RunState::Running { .. }) {
+                    Some("Stop its running query first.")
+                } else {
+                    None
+                };
+                if let Some(why) = why {
+                    let title = d.title.clone();
+                    self.activate_tab(ix, window, cx);
+                    self.info(Level::Warning, format!("{title} stays open. {why}"));
+                    self.doc.output_tab = OutputTab::Messages;
+                    cx.notify();
+                    return;
+                }
+                let origin = TermOrigin::Query {
+                    connection: d.active.or(d.want),
+                    text: d.editor.read(cx).value().to_string(),
+                };
+                let title = d.title.clone();
+                self.doc_pinned.remove(&id);
+                if self.doc.id() == id {
+                    // The front Doc leaves: another SQL tab (or a blank one,
+                    // kept off the tab bar) takes its place.
+                    let next = match self.parked.pop() {
+                        Some(d) => d,
+                        None => {
+                            let n = self.next_query;
+                            self.next_query += 1;
+                            Self::new_doc(format!("Query {n}"), "", window, cx)
+                        }
+                    };
+                    self.doc = next;
+                } else {
+                    self.parked.retain(|d| d.id() != id);
+                }
+                Some((origin, title))
+            }
         };
-        let title = t.read(cx).title.clone();
-        if let Some(info) = self.term_info.remove(&t.entity_id()) {
-            self.closed_tabs.push((info.origin, title));
+        if let Some(closed) = closed {
+            self.closed_tabs.push(closed);
             if self.closed_tabs.len() > CLOSED_TABS {
                 self.closed_tabs.remove(0);
             }
         }
         self.tabs.remove(ix);
+        if self.tabs.is_empty() {
+            self.active_tab = 0;
+            self.save_session_soon(window, cx);
+            cx.notify();
+            return;
+        }
         let next = if self.active_tab >= ix {
             self.active_tab.saturating_sub(1)
         } else {
             self.active_tab
         };
         self.activate_tab(next.min(self.tabs.len() - 1), window, cx);
+        self.save_session_soon(window, cx);
+    }
+
+    /// Brings SQL tab `id` to the front. The one it replaces waits in
+    /// `parked` (or goes, if it had no tab).
+    fn switch_doc(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.doc.id() == id {
+            return;
+        }
+        let Some(ix) = self.parked.iter().position(|d| d.id() == id) else {
+            return;
+        };
+        let next = self.parked.remove(ix);
+        let prev = std::mem::replace(&mut self.doc, next);
+        if self
+            .tabs
+            .iter()
+            .any(|t| matches!(t, MainTab::Query(i) if *i == prev.id()))
+        {
+            self.parked.push(prev);
+        }
+        if let Some(c) = self.doc.want.take() {
+            if self.store.get(c).is_some() {
+                self.connect(c, window, cx);
+            }
+        }
+        self.refresh_target(cx);
+        cx.notify();
+    }
+
+    /// A new SQL tab, in front, on `connection` (if any).
+    fn open_query_tab(
+        &mut self,
+        connection: Option<Uuid>,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let n = self.next_query;
+        self.next_query += 1;
+        let doc = Self::new_doc(format!("Query {n}"), text, window, cx);
+        let id = doc.id();
+        let prev = std::mem::replace(&mut self.doc, doc);
+        if self
+            .tabs
+            .iter()
+            .any(|t| matches!(t, MainTab::Query(i) if *i == prev.id()))
+        {
+            self.parked.push(prev);
+        }
+        // Next to the tab the user is on, like a browser.
+        let at = (self.active_tab + 1).min(self.tabs.len());
+        self.tabs.insert(at, MainTab::Query(id));
+        self.active_tab = at;
+        if let Some(c) = connection.filter(|c| self.store.get(*c).is_some()) {
+            self.connect(c, window, cx);
+        }
+        self.doc.editor.update(cx, |e, cx| e.focus(window, cx));
+        self.save_session_soon(window, cx);
+        cx.notify();
+    }
+
+    /// Ctrl+T / "+" > New SQL editor: a blank tab on the same connection as
+    /// the SQL tab in front.
+    fn new_sql_editor(&mut self, _: &NewSqlEditor, window: &mut Window, cx: &mut Context<Self>) {
+        let on = self.doc.active.or(self.doc.want);
+        // A blank front Doc with no tab (all tabs were closed) is reused.
+        let shown = self
+            .tabs
+            .iter()
+            .any(|t| matches!(t, MainTab::Query(i) if *i == self.doc.id()));
+        if !shown && self.doc.is_blank(cx) {
+            let id = self.doc.id();
+            let at = (self.active_tab + 1).min(self.tabs.len());
+            self.tabs.insert(at, MainTab::Query(id));
+            self.activate_tab(at, window, cx);
+            return;
+        }
+        self.open_query_tab(on, "", window, cx);
     }
 
     fn tab_id(&self, ix: usize) -> Option<EntityId> {
         match self.tabs.get(ix)? {
             MainTab::Terminal(t) => Some(t.entity_id()),
-            MainTab::Query => None,
+            MainTab::Query(id) => Some(*id),
         }
     }
 
@@ -4002,24 +4865,25 @@ impl Workspace {
     }
 
     pub(crate) fn is_pinned(&self, ix: usize) -> bool {
-        self.tab_id(ix)
-            .and_then(|id| self.term_info.get(&id))
-            .is_some_and(|i| i.pinned)
+        self.tab_id(ix).is_some_and(|id| {
+            self.doc_pinned.contains(&id) || self.term_info.get(&id).is_some_and(|i| i.pinned)
+        })
     }
 
-    /// Pinned tabs sit together right after the SQL tab, in pin order.
+    /// Pinned tabs sit together at the start, in pin order.
     pub(crate) fn toggle_pin(&mut self, id: EntityId, cx: &mut Context<Self>) {
         let Some(ix) = self.tab_index(id) else { return };
         let active = self.tab_id(self.active_tab);
-        let Some(info) = self.term_info.get_mut(&id) else {
-            return;
-        };
-        info.pinned = !info.pinned;
+        if let Some(info) = self.term_info.get_mut(&id) {
+            info.pinned = !info.pinned;
+        } else if !self.doc_pinned.remove(&id) {
+            self.doc_pinned.insert(id);
+        }
         // Pinning joins the end of the pinned group; unpinning makes it the
         // first unpinned tab.
         let tab = self.tabs.remove(ix);
         let others_pinned = (0..self.tabs.len()).filter(|&i| self.is_pinned(i)).count();
-        self.tabs.insert(1 + others_pinned, tab);
+        self.tabs.insert(others_pinned, tab);
         self.active_tab = match active {
             Some(a) => self.tab_index(a).unwrap_or(0),
             None => 0,
@@ -4068,7 +4932,8 @@ impl Workspace {
         self.close_by_ids(ids, window, cx);
     }
 
-    /// Opens the last closed terminal again, the same way it was opened.
+    /// Opens the last closed tab again: a terminal the way it was opened, a
+    /// SQL tab with its text and connection.
     pub(crate) fn reopen_closed_tab(
         &mut self,
         _: &ReopenClosedTab,
@@ -4081,6 +4946,10 @@ impl Workspace {
             return;
         };
         match origin {
+            TermOrigin::Query { connection, text } => {
+                self.open_query_tab(connection, &text, window, cx);
+                self.doc.title = title;
+            }
             TermOrigin::Shell => self.new_terminal(&NewTerminal, window, cx),
             TermOrigin::Cli(id) | TermOrigin::Ssh(id) if self.store.get(id).is_none() => {
                 self.info(
@@ -4097,12 +4966,42 @@ impl Workspace {
     // ---- connection actions (menu and shortcuts) --------------------------
 
     /// A click in the tree: databases connect, SSH hosts open a shell tab.
+    ///
+    /// For a database: go to a SQL tab already on it; else use the tab in
+    /// front if it is blank; else open a new tab. Never re-points a tab that
+    /// holds someone's SQL.
     fn open_connection(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         match self.store.get(id).map(|c| c.engine) {
             Some(Engine::Ssh) => self.open_ssh_terminal(id, window, cx),
-            Some(_) => self.connect(id, window, cx),
+            Some(_) => {
+                if self.doc.active == Some(id) && self.front_is_query() {
+                    if !matches!(
+                        self.doc.conn,
+                        ConnState::Connected { .. } | ConnState::Connecting
+                    ) {
+                        self.connect(id, window, cx);
+                    }
+                    return;
+                }
+                let on_it = self.tabs.iter().position(|t| {
+                    matches!(t, MainTab::Query(d)
+                        if self.doc_ref(*d).is_some_and(|d| d.active.or(d.want) == Some(id)))
+                });
+                if let Some(ix) = on_it {
+                    self.activate_tab(ix, window, cx);
+                } else if self.front_is_query() && self.doc.is_blank(cx) {
+                    self.connect(id, window, cx);
+                } else {
+                    self.open_query_tab(Some(id), "", window, cx);
+                }
+            }
             None => {}
         }
+    }
+
+    /// The tab in front is a SQL tab (not a terminal, not "no tabs").
+    fn front_is_query(&self) -> bool {
+        matches!(self.tabs.get(self.active_tab), Some(MainTab::Query(_)))
     }
 
     /// Opens a shell on a saved SSH host in a new terminal tab. Prompts
@@ -4159,16 +5058,16 @@ impl Workspace {
             }
             Err(e) => {
                 self.info(Level::Warning, e.to_string());
-                self.output_tab = OutputTab::Messages;
+                self.doc.output_tab = OutputTab::Messages;
                 self.show_output = true;
                 cx.notify();
             }
         }
     }
 
+    /// "Open SQL editor" on a connection: always a new tab, on it.
     fn open_sql_for(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
-        self.connect(id, window, cx);
-        self.activate_tab(0, window, cx);
+        self.open_query_tab(Some(id), "", window, cx);
     }
 
     fn reconnect_id(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
@@ -4178,23 +5077,38 @@ impl Workspace {
     }
 
     /// Closes the session. Refuses while a transaction is open.
+    /// Closes every SQL tab's session on this connection. Refuses (and says
+    /// which tab) while any of them has a transaction open.
     fn disconnect_id(&mut self, id: Uuid, cx: &mut Context<Self>) -> bool {
-        if self.active != Some(id) {
-            return true;
-        }
-        if self.tx_open {
+        let docs: Vec<EntityId> = std::iter::once(&self.doc)
+            .chain(&self.parked)
+            .filter(|d| d.active == Some(id))
+            .map(|d| d.id())
+            .collect();
+        if let Some(busy) = docs
+            .iter()
+            .filter_map(|d| self.doc_ref(*d))
+            .find(|d| d.tx_open)
+        {
+            let title = busy.title.clone();
             self.info(
                 Level::Warning,
-                "Commit or roll back the open transaction before disconnecting.",
+                format!(
+                    "Commit or roll back the open transaction in {title} before disconnecting."
+                ),
             );
-            self.output_tab = OutputTab::Messages;
+            self.doc.output_tab = OutputTab::Messages;
             cx.notify();
             return false;
         }
-        self.conn = ConnState::Disconnected;
-        self.tables.clear();
-        self.expanded.clear();
-        *self.schema.borrow_mut() = Default::default();
+        for d in docs {
+            self.in_doc(d, |this| {
+                this.doc.conn = ConnState::Disconnected;
+                this.doc.tables.clear();
+                this.doc.expanded.clear();
+                *this.doc.schema.borrow_mut() = Default::default();
+            });
+        }
         cx.notify();
         true
     }
@@ -4215,19 +5129,19 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(id) = self.active {
+        if let Some(id) = self.doc.active {
             self.open_cli_for(id, window, cx);
         }
     }
 
     fn reconnect(&mut self, _: &Reconnect, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = self.active {
+        if let Some(id) = self.doc.active {
             self.reconnect_id(id, window, cx);
         }
     }
 
     fn disconnect(&mut self, _: &Disconnect, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = self.active {
+        if let Some(id) = self.doc.active {
             self.disconnect_id(id, cx);
         }
     }
@@ -4238,7 +5152,7 @@ impl Workspace {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(id) = self.active {
+        if let Some(id) = self.doc.active {
             self.copy_url_for(id, cx);
         }
     }
@@ -4248,6 +5162,9 @@ impl Workspace {
     }
 
     fn next_tab(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.is_empty() {
+            return;
+        }
         let next = (self.active_tab + 1) % self.tabs.len();
         self.activate_tab(next, window, cx);
     }
@@ -4311,7 +5228,7 @@ impl Workspace {
                             .small()
                             .label("Cancel")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.pending = None;
+                                this.doc.pending = None;
                                 cx.notify();
                             })),
                     )
@@ -4336,10 +5253,10 @@ impl Workspace {
 
     /// Thin line under the editor: where the caret is and what Run will do.
     fn render_editor_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (line, col, selected) = self.caret;
-        let text = self.editor.read(cx).value().to_string();
+        let (line, col, selected) = self.doc.caret;
+        let text = self.doc.editor.read(cx).value().to_string();
         let total = olv_sql::split(&text).len();
-        let target = match self.target {
+        let target = match self.doc.target {
             Some((RunTarget::Selection, _)) => format!(
                 "{} selected · Run runs the selection",
                 fmt_count(selected as u64)
@@ -4377,12 +5294,13 @@ impl Workspace {
         // Built first: the tab closures below hold `cx`.
         let result_tabs = self.render_result_tabs(cx);
         let value_panel = self
+            .doc
             .value_panel
             .as_ref()
             .map(|p| self.render_value_panel(p, cx).into_any_element());
-        let has_rows = !self.table.read(cx).delegate().result.rows.is_empty();
+        let has_rows = !self.doc.table.read(cx).delegate().result.rows.is_empty();
         let ws = cx.entity().downgrade();
-        let export_btn = (has_rows && self.output_tab == OutputTab::Results).then(|| {
+        let export_btn = (has_rows && self.doc.output_tab == OutputTab::Results).then(|| {
             Button::new("export-menu")
                 .ghost()
                 .xsmall()
@@ -4405,27 +5323,27 @@ impl Workspace {
                     menu
                 })
         });
-        let value_btn = (has_rows && self.output_tab == OutputTab::Results).then(|| {
+        let value_btn = (has_rows && self.doc.output_tab == OutputTab::Results).then(|| {
             Button::new("show-value")
                 .xsmall()
                 .icon(icons::value())
                 .label("Value")
-                .when(self.value_panel.is_some(), |b| b.primary())
-                .when(self.value_panel.is_none(), |b| b.ghost())
+                .when(self.doc.value_panel.is_some(), |b| b.primary())
+                .when(self.doc.value_panel.is_none(), |b| b.ghost())
                 .tooltip(
                     "Show the selected cell in full: text, JSON or hex (or double-click a cell)",
                 )
                 .on_click(cx.listener(|this, _, w, cx| this.show_value(&ShowValue, w, cx)))
         });
-        let rows = self.table.read(cx).delegate().result.rows.len();
-        let results_label = match &self.run {
+        let rows = self.doc.table.read(cx).delegate().result.rows.len();
+        let results_label = match &self.doc.run {
             RunState::Done(_) | RunState::Running { .. } if rows > 0 => {
                 format!("Results [{}]", fmt_count(rows as u64))
             }
             _ => "Results".into(),
         };
         let tab = |id: &'static str, label: String, t: OutputTab| {
-            let active = self.output_tab == t;
+            let active = self.doc.output_tab == t;
             let icon = match t {
                 OutputTab::Results => icons::results(),
                 OutputTab::Messages => icons::messages(),
@@ -4450,11 +5368,12 @@ impl Workspace {
                 .child(icon.size(px(14.)))
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.output_tab = t;
+                    this.doc.output_tab = t;
                     cx.notify();
                 }))
         };
         let errors = self
+            .doc
             .messages
             .iter()
             .filter(|m| m.level == Level::Error)
@@ -4465,9 +5384,11 @@ impl Workspace {
             "Messages".into()
         };
 
-        let body: AnyElement = match self.output_tab {
-            OutputTab::Results => match &self.run {
-                RunState::Failed(e) if self.table.read(cx).delegate().result.columns.is_empty() => {
+        let body: AnyElement = match self.doc.output_tab {
+            OutputTab::Results => match &self.doc.run {
+                RunState::Failed(e)
+                    if self.doc.table.read(cx).delegate().result.columns.is_empty() =>
+                {
                     v_flex()
                         .p_3()
                         .gap_1()
@@ -4488,8 +5409,8 @@ impl Workspace {
                             d.child(small_text(format!("Hint: {x}")))
                         })
                         // The connection dropped: say so plainly and offer the rerun.
-                        .when_some(self.lost_run.as_ref(), |d, lost| {
-                            let ready = matches!(self.conn, ConnState::Connected { .. });
+                        .when_some(self.doc.lost_run.as_ref(), |d, lost| {
+                            let ready = matches!(self.doc.conn, ConnState::Connected { .. });
                             let n = lost.len();
                             d.child(
                                 h_flex()
@@ -4518,8 +5439,8 @@ impl Workspace {
                             )
                         })
                         // The user wants to fix it: take them to the spot.
-                        .when_some(self.error_at, |d, at| {
-                            let text = self.editor.read(cx).value().to_string();
+                        .when_some(self.doc.error_at, |d, at| {
+                            let text = self.doc.editor.read(cx).value().to_string();
                             let before = &text[..at.min(text.len())];
                             let line = before.matches('\n').count() + 1;
                             let col = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
@@ -4538,7 +5459,8 @@ impl Workspace {
                         .into_any_element()
                 }
                 RunState::Done(s)
-                    if s.rows == 0 && self.table.read(cx).delegate().result.columns.is_empty() =>
+                    if s.rows == 0
+                        && self.doc.table.read(cx).delegate().result.columns.is_empty() =>
                 {
                     div()
                         .p_3()
@@ -4547,13 +5469,15 @@ impl Workspace {
                         .child(format!("Query OK · {}", summary_line(s)))
                         .into_any_element()
                 }
-                RunState::Idle if self.table.read(cx).delegate().result.columns.is_empty() => div()
-                    .p_3()
-                    .child(small_text(format!(
-                        "Run a query with {}+Enter. Results show up here as they stream in.",
-                        mod_key()
-                    )))
-                    .into_any_element(),
+                RunState::Idle if self.doc.table.read(cx).delegate().result.columns.is_empty() => {
+                    div()
+                        .p_3()
+                        .child(small_text(format!(
+                            "Run a query with {}+Enter. Results show up here as they stream in.",
+                            mod_key()
+                        )))
+                        .into_any_element()
+                }
                 _ => v_flex()
                     .size_full()
                     .children(result_tabs)
@@ -4563,7 +5487,7 @@ impl Workspace {
                             .min_h_0()
                             .child(
                                 div().flex_1().min_w_0().h_full().child(
-                                    DataTable::new(&self.table)
+                                    DataTable::new(&self.doc.table)
                                         .small()
                                         .stripe(true)
                                         .bordered(false),
@@ -4579,7 +5503,7 @@ impl Workspace {
                 .gap_1()
                 .overflow_y_scroll()
                 .text_size(px(ts::SMALL))
-                .children(self.messages.iter().rev().map(|m| {
+                .children(self.doc.messages.iter().rev().map(|m| {
                     let color = match m.level {
                         Level::Info => colors::text_soft(),
                         Level::Warning => colors::warn(),
@@ -4594,7 +5518,7 @@ impl Workspace {
                 .gap_1()
                 .overflow_y_scroll()
                 .text_size(px(ts::SMALL))
-                .children(self.log.iter().rev().map(|l| {
+                .children(self.doc.log.iter().rev().map(|l| {
                     h_flex()
                         .gap_3()
                         .child(
@@ -4630,9 +5554,9 @@ impl Workspace {
                 .into_any_element(),
         };
 
-        let rows_shown = self.table.read(cx).delegate().result.rows.len() as u64;
+        let rows_shown = self.doc.table.read(cx).delegate().result.rows.len() as u64;
         // Icon + value pairs (design rules), not a dot-separated string.
-        let footer: Vec<(Icon, String)> = match &self.run {
+        let footer: Vec<(Icon, String)> = match &self.doc.run {
             RunState::Running { started } => vec![
                 (icons::spinner(), "Running".into()),
                 (
@@ -4692,7 +5616,7 @@ impl Workspace {
                             .child(small_text(format!("Toggle panel {}+J", mod_key()))),
                     ),
             )
-            .when_some(self.pending.as_ref(), |d, p| {
+            .when_some(self.doc.pending.as_ref(), |d, p| {
                 d.child(self.render_danger(p, cx))
             })
             .child(div().flex_1().min_h_0().child(body))
@@ -4717,7 +5641,7 @@ impl Workspace {
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let cfg = self.active_config();
-        let conn_text = match (&self.conn, cfg) {
+        let conn_text = match (&self.doc.conn, cfg) {
             (
                 ConnState::Connected {
                     version,
@@ -4750,7 +5674,10 @@ impl Workspace {
             .text_color(colors::text_soft())
             .children(cfg.map(|c| {
                 let id = c.id;
-                let offline = matches!(self.conn, ConnState::Failed(_) | ConnState::Disconnected);
+                let offline = matches!(
+                    self.doc.conn,
+                    ConnState::Failed(_) | ConnState::Disconnected
+                );
                 h_flex()
                     .id("status-connection")
                     .gap_1p5()
@@ -4770,7 +5697,7 @@ impl Workspace {
                     .child(icons::plug().size(px(12.)))
                     .child(env_dot(
                         c.environment,
-                        matches!(self.conn, ConnState::Connected { .. }),
+                        matches!(self.doc.conn, ConnState::Connected { .. }),
                     ))
                     .child(div().text_color(colors::text()).child(c.name.clone()))
                     // Environment as a word, not only the dot's colour.
@@ -4785,7 +5712,7 @@ impl Workspace {
                     .child(
                         div()
                             .text_color(colors::text_muted())
-                            .child(match &self.conn {
+                            .child(match &self.doc.conn {
                                 ConnState::Connected { .. } => "Connected",
                                 ConnState::Connecting => "Connecting…",
                                 ConnState::Failed(_) => "Not connected",
@@ -4794,7 +5721,7 @@ impl Workspace {
                     )
                     // Which role: a superuser can do anything, so say so.
                     .when_some(
-                        match &self.conn {
+                        match &self.doc.conn {
                             ConnState::Connected { role, .. } => role.clone(),
                             _ => None,
                         },
@@ -4825,7 +5752,7 @@ impl Workspace {
                     .rounded(px(4.))
                     .cursor_pointer()
                     .hover(|d| d.bg(colors::bg_selected()))
-                    .child(if self.commit_mode == CommitMode::Manual {
+                    .child(if self.doc.commit_mode == CommitMode::Manual {
                         "Manual commit"
                     } else {
                         "Auto-commit"
@@ -4834,8 +5761,9 @@ impl Workspace {
                         this.toggle_commit_mode(&ToggleCommitMode, w, cx)
                     })),
             )
-            .when(self.tx_open, |d| {
+            .when(self.doc.tx_open, |d| {
                 let mins = self
+                    .doc
                     .tx_since
                     .map(|t| t.elapsed().as_secs() / 60)
                     .unwrap_or(0);
@@ -4849,8 +5777,8 @@ impl Workspace {
                         .text_color(colors::warn())
                         .child(format!(
                             "Transaction open · {} statement{} · {mins} min",
-                            self.tx_statements,
-                            if self.tx_statements == 1 { "" } else { "s" }
+                            self.doc.tx_statements,
+                            if self.doc.tx_statements == 1 { "" } else { "s" }
                         )),
                 )
             })
@@ -4883,7 +5811,10 @@ impl Workspace {
                 cx.notify();
             });
         }));
-        if matches!(self.conn, ConnState::Failed(_) | ConnState::Disconnected) {
+        if matches!(
+            self.doc.conn,
+            ConnState::Failed(_) | ConnState::Disconnected
+        ) {
             self.connect(id, window, cx);
         }
         cx.notify();
@@ -4902,7 +5833,7 @@ impl Workspace {
     }
 
     fn focus_editor(&mut self, _: &FocusEditor, window: &mut Window, cx: &mut Context<Self>) {
-        self.editor.update(cx, |e, cx| e.focus(window, cx));
+        self.doc.editor.update(cx, |e, cx| e.focus(window, cx));
     }
 }
 
@@ -4912,7 +5843,7 @@ impl Render for Workspace {
             Some(MainTab::Terminal(t)) => Some(t.clone()),
             _ => None,
         };
-        let query_active = active_terminal.is_none();
+        let query_active = self.front_is_query();
         v_flex()
             .size_full()
             .key_context("Workspace")
@@ -4929,6 +5860,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::focus_editor))
             .on_action(cx.listener(Self::toggle_theme))
             .on_action(cx.listener(Self::new_terminal))
+            .on_action(cx.listener(Self::new_sql_editor))
             .on_action(cx.listener(Self::close_active_tab))
             .on_action(cx.listener(Self::reopen_closed_tab))
             .on_action(cx.listener(Self::next_tab))
@@ -5013,13 +5945,18 @@ impl Render for Workspace {
                                                     resizable_panel().child(
                                                         match &active_terminal {
                                                             Some(t) => t.clone().into_any_element(),
+                                                            None if !query_active => self
+                                                                .render_no_tabs(cx)
+                                                                .into_any_element(),
                                                             None => v_flex()
                                                                 .size_full()
                                                                 .child(
                                                                     div().flex_1().min_h_0().child(
-                                                                        Editor::new(&self.editor)
-                                                                            .h_full()
-                                                                            .bordered(false),
+                                                                        Editor::new(
+                                                                            &self.doc.editor,
+                                                                        )
+                                                                        .h_full()
+                                                                        .bordered(false),
                                                                     ),
                                                                 )
                                                                 .child(
@@ -5043,6 +5980,9 @@ impl Render for Workspace {
                     ),
             )
             .child(self.render_status_bar(cx))
+            .when_some(self.form.as_ref(), |d, f| {
+                d.child(self.render_conn_dialog(f, cx))
+            })
             .when_some(self.palette.as_ref(), |d, p| {
                 d.child(self.render_palette(p, window, cx))
             })

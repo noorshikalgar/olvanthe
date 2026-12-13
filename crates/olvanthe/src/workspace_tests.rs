@@ -9,7 +9,7 @@ use olv_core::{CommitMode, ConnectionConfig, ConnectionStore, Environment, Memor
 
 // Explicit imports: a glob from the parent would bring GPUI's `test` macro
 // into scope and shadow the built-in `#[test]` that `#[gpui::test]` emits.
-use super::{run_target, ConnState, Level, RunState, RunTarget, Workspace};
+use super::{run_target, ConnState, ConnTest, Level, RunState, RunTarget, Workspace};
 
 struct Fixture {
     ws: Entity<Workspace>,
@@ -52,7 +52,7 @@ fn setup(cx: &mut TestAppContext, env: Environment) -> Fixture {
         _dir: dir,
     };
     wait(&mut f, "connected", |w| {
-        matches!(w.conn, ConnState::Connected { .. })
+        matches!(w.doc.conn, ConnState::Connected { .. })
     });
     f
 }
@@ -73,7 +73,7 @@ fn wait(f: &mut Fixture, what: &str, done: impl Fn(&Workspace) -> bool) {
 }
 
 fn set_sql(f: &mut Fixture, sql: &str) {
-    let editor = f.ws.read_with(&f.cx, |w, _| w.editor.clone());
+    let editor = f.ws.read_with(&f.cx, |w, _| w.doc.editor.clone());
     f.cx.update(|window, cx| {
         editor.update(cx, |e, cx| e.set_value(sql.to_owned(), window, cx));
     });
@@ -82,11 +82,13 @@ fn set_sql(f: &mut Fixture, sql: &str) {
 }
 
 fn finished(w: &Workspace) -> bool {
-    matches!(w.run, RunState::Done(_) | RunState::Failed(_))
+    matches!(w.doc.run, RunState::Done(_) | RunState::Failed(_))
 }
 
 fn rows(f: &Fixture) -> usize {
-    f.ws.read_with(&f.cx, |w, cx| w.table.read(cx).delegate().result.rows.len())
+    f.ws.read_with(&f.cx, |w, cx| {
+        w.doc.table.read(cx).delegate().result.rows.len()
+    })
 }
 
 fn count_items(f: &Fixture) -> i64 {
@@ -103,8 +105,8 @@ fn ctrl_enter_runs_the_statement_in_the_editor(cx: &mut TestAppContext) {
     wait(&mut f, "query finished", finished);
     assert_eq!(rows(&f), 3);
     f.ws.read_with(&f.cx, |w, _| {
-        assert_eq!(w.log.len(), 1);
-        assert!(w.log[0].ok);
+        assert_eq!(w.doc.log.len(), 1);
+        assert!(w.doc.log[0].ok);
     });
 }
 
@@ -117,7 +119,7 @@ fn ctrl_shift_enter_runs_the_whole_script(cx: &mut TestAppContext) {
     );
     f.cx.simulate_keystrokes("ctrl-shift-enter");
     wait(&mut f, "script finished", |w| {
-        w.log.len() == 2 && finished(w)
+        w.doc.log.len() == 2 && finished(w)
     });
     assert_eq!(rows(&f), 4);
     assert_eq!(count_items(&f), 4);
@@ -129,10 +131,11 @@ fn errors_go_to_messages(cx: &mut TestAppContext) {
     set_sql(&mut f, "select * from missing_table");
     f.cx.simulate_keystrokes("ctrl-enter");
     wait(&mut f, "query failed", |w| {
-        matches!(w.run, RunState::Failed(_))
+        matches!(w.doc.run, RunState::Failed(_))
     });
     f.ws.read_with(&f.cx, |w, _| {
         assert!(w
+            .doc
             .messages
             .iter()
             .any(|m| m.level == Level::Error && m.text.contains("missing_table")));
@@ -146,7 +149,11 @@ fn danger_guard_stops_delete_without_where(cx: &mut TestAppContext) {
     f.cx.simulate_keystrokes("ctrl-enter");
     f.cx.run_until_parked();
     f.ws.read_with(&f.cx, |w, _| {
-        let p = w.pending.as_ref().expect("danger guard should be showing");
+        let p = w
+            .doc
+            .pending
+            .as_ref()
+            .expect("danger guard should be showing");
         assert!(p.message.contains("DELETE without WHERE"));
         assert!(p.confirm.is_none(), "Local needs a click, not a typed name");
     });
@@ -161,6 +168,7 @@ fn prod_danger_guard_asks_for_the_name(cx: &mut TestAppContext) {
     f.cx.run_until_parked();
     f.ws.read_with(&f.cx, |w, _| {
         assert!(w
+            .doc
             .pending
             .as_ref()
             .and_then(|p| p.confirm.as_ref())
@@ -175,20 +183,22 @@ fn manual_commit_and_rollback_shortcuts(cx: &mut TestAppContext) {
     f.cx.simulate_keystrokes("ctrl-alt-a"); // switch to manual commit
     assert!(f
         .ws
-        .read_with(&f.cx, |w, _| w.commit_mode == CommitMode::Manual));
+        .read_with(&f.cx, |w, _| w.doc.commit_mode == CommitMode::Manual));
 
     set_sql(&mut f, "insert into items (name) values ('x')");
     f.cx.simulate_keystrokes("ctrl-enter");
-    wait(&mut f, "insert finished", |w| finished(w) && w.tx_open);
+    wait(&mut f, "insert finished", |w| finished(w) && w.doc.tx_open);
     f.cx.simulate_keystrokes("ctrl-alt-backspace");
-    wait(&mut f, "rolled back", |w| !w.tx_open);
+    wait(&mut f, "rolled back", |w| !w.doc.tx_open);
     assert_eq!(count_items(&f), 3);
 
     set_sql(&mut f, "insert into items (name) values ('y')");
     f.cx.simulate_keystrokes("ctrl-enter");
-    wait(&mut f, "insert finished", |w| w.tx_open && w.log.len() == 2);
+    wait(&mut f, "insert finished", |w| {
+        w.doc.tx_open && w.doc.log.len() == 2
+    });
     f.cx.simulate_keystrokes("ctrl-alt-enter");
-    wait(&mut f, "committed", |w| !w.tx_open);
+    wait(&mut f, "committed", |w| !w.doc.tx_open);
     assert_eq!(count_items(&f), 4);
 }
 
@@ -301,10 +311,10 @@ fn disconnect_and_reconnect_shortcuts(cx: &mut TestAppContext) {
     f.cx.simulate_keystrokes("ctrl-shift-d");
     assert!(f
         .ws
-        .read_with(&f.cx, |w, _| matches!(w.conn, ConnState::Disconnected)));
+        .read_with(&f.cx, |w, _| matches!(w.doc.conn, ConnState::Disconnected)));
     f.cx.simulate_keystrokes("ctrl-r");
     wait(&mut f, "reconnected", |w| {
-        matches!(w.conn, ConnState::Connected { .. })
+        matches!(w.doc.conn, ConnState::Connected { .. })
     });
 }
 
@@ -335,6 +345,7 @@ fn open_in_terminal_runs_the_cli_or_explains(cx: &mut TestAppContext) {
         } else {
             assert_eq!(w.tabs.len(), 1);
             assert!(w
+                .doc
                 .messages
                 .iter()
                 .any(|m| m.text.contains("sqlite3 is not installed")));
@@ -467,15 +478,15 @@ fn postgres_behind_a_bastion_in_one_click(cx: &mut TestAppContext) {
     f.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_connection(pg_id, window, cx)));
     wait(&mut f, "connected through the tunnel", |w| {
         matches!(
-            &w.conn,
+            &w.doc.conn,
             ConnState::Connected {
                 tunnel: Some(_),
                 ..
             }
-        ) || matches!(w.conn, ConnState::Failed(_))
+        ) || matches!(w.doc.conn, ConnState::Failed(_))
     });
     f.ws.read_with(&f.cx, |w, _| {
-        if let ConnState::Failed(e) = &w.conn {
+        if let ConnState::Failed(e) = &w.doc.conn {
             panic!("tunnel connect failed: {e}");
         }
     });
@@ -483,7 +494,7 @@ fn postgres_behind_a_bastion_in_one_click(cx: &mut TestAppContext) {
     f.cx.simulate_keystrokes("ctrl-enter");
     wait(&mut f, "query finished", finished);
     f.ws.read_with(&f.cx, |w, cx| {
-        let r = &w.table.read(cx).delegate().result;
+        let r = &w.doc.table.read(cx).delegate().result;
         assert_eq!(r.rows.len(), 1);
         assert_eq!(r.rows[0][0], olv_drivers::Value::Int(42));
     });
@@ -492,7 +503,7 @@ fn postgres_behind_a_bastion_in_one_click(cx: &mut TestAppContext) {
 // ---- intent audit -----------------------------------------------------------
 
 fn editor_text(f: &Fixture) -> String {
-    f.ws.read_with(&f.cx, |w, cx| w.editor.read(cx).value().to_string())
+    f.ws.read_with(&f.cx, |w, cx| w.doc.editor.read(cx).value().to_string())
 }
 
 #[gpui::test]
@@ -517,7 +528,7 @@ fn danger_guard_enter_runs_and_escape_cancels(cx: &mut TestAppContext) {
     f.cx.simulate_keystrokes("ctrl-enter");
     f.cx.run_until_parked();
     f.cx.simulate_keystrokes("escape");
-    assert!(f.ws.read_with(&f.cx, |w, _| w.pending.is_none()));
+    assert!(f.ws.read_with(&f.cx, |w, _| w.doc.pending.is_none()));
     assert_eq!(count_items(&f), 3, "Esc must not run it");
 
     f.cx.simulate_keystrokes("ctrl-enter");
@@ -532,7 +543,7 @@ fn prod_guard_enter_needs_the_typed_name(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Prod);
     // Prod opens read-only; switch it off for this test.
     f.ws.update(&mut f.cx, |w, _| {
-        let id = w.active.unwrap();
+        let id = w.doc.active.unwrap();
         let mut c = w.store.get(id).unwrap().clone();
         c.read_only = Some(false);
         w.store.upsert(c).unwrap();
@@ -540,7 +551,7 @@ fn prod_guard_enter_needs_the_typed_name(cx: &mut TestAppContext) {
     // The open session is still read-only: reconnect to pick up the change.
     f.cx.simulate_keystrokes("ctrl-r");
     wait(&mut f, "reconnected", |w| {
-        matches!(w.conn, ConnState::Connected { .. })
+        matches!(w.doc.conn, ConnState::Connected { .. })
     });
     set_sql(&mut f, "delete from items");
     f.cx.simulate_keystrokes("ctrl-enter");
@@ -548,16 +559,16 @@ fn prod_guard_enter_needs_the_typed_name(cx: &mut TestAppContext) {
     f.cx.simulate_keystrokes("enter");
     f.cx.run_until_parked();
     assert!(
-        f.ws.read_with(&f.cx, |w, _| w.pending.is_some()),
+        f.ws.read_with(&f.cx, |w, _| w.doc.pending.is_some()),
         "Enter with no name does nothing"
     );
     f.cx.simulate_input("test-db");
     f.cx.simulate_keystrokes("enter");
-    wait(&mut f, "delete finished", |w| finished(w) && w.tx_open);
+    wait(&mut f, "delete finished", |w| finished(w) && w.doc.tx_open);
     // Prod uses manual commit: nothing is gone until the user commits.
     assert_eq!(count_items(&f), 3);
     f.cx.simulate_keystrokes("ctrl-alt-enter");
-    wait(&mut f, "committed", |w| !w.tx_open);
+    wait(&mut f, "committed", |w| !w.doc.tx_open);
     assert_eq!(count_items(&f), 0);
 }
 
@@ -569,8 +580,8 @@ fn sql_errors_jump_to_their_position(cx: &mut TestAppContext) {
     let ws = f.ws.clone();
     f.cx.update(|window, cx| {
         ws.update(cx, |w, cx| {
-            w.run_origins = vec![Some(10)];
-            w.run_index = 0;
+            w.doc.run_origins = vec![Some(10)];
+            w.doc.run_index = 0;
             w.on_run_event(
                 super::RunEvent::StatementDone {
                     sql: "select nope from items".into(),
@@ -588,11 +599,12 @@ fn sql_errors_jump_to_their_position(cx: &mut TestAppContext) {
         })
     });
     let at =
-        f.ws.read_with(&f.cx, |w, _| w.error_at)
+        f.ws.read_with(&f.cx, |w, _| w.doc.error_at)
             .expect("error located");
     assert_eq!(at, 17, "byte offset of `nope` in the editor");
     f.cx.update(|window, cx| ws.update(cx, |w, cx| w.jump_to(at, window, cx)));
-    let cursor = f.ws.read_with(&f.cx, |w, cx| w.editor.read(cx).cursor());
+    let cursor =
+        f.ws.read_with(&f.cx, |w, cx| w.doc.editor.read(cx).cursor());
     assert_eq!(cursor, 17);
 }
 
@@ -634,7 +646,7 @@ fn run_target_follows_cursor_and_selection(cx: &mut TestAppContext) {
     let sql = "select 1;
 select name from items where id < 3;";
     set_sql(&mut f, sql);
-    let editor = f.ws.read_with(&f.cx, |w, _| w.editor.clone());
+    let editor = f.ws.read_with(&f.cx, |w, _| w.doc.editor.clone());
     let second = sql.find("select name").unwrap();
     f.cx.update(|_, cx| {
         editor.update(cx, |e, cx| e.set_selected_range(second + 2..second + 2, cx))
@@ -642,15 +654,21 @@ select name from items where id < 3;";
     f.cx.run_until_parked();
     f.ws.read_with(&f.cx, |w, cx| {
         assert_eq!(
-            w.target,
+            w.doc.target,
             Some((RunTarget::Statement, second..sql.len() - 1))
         );
-        assert_eq!(w.target_mark.get_ranges(cx), vec![second..sql.len() - 1]);
+        assert_eq!(
+            w.doc.target_mark.get_ranges(cx),
+            vec![second..sql.len() - 1]
+        );
     });
     f.cx.update(|_, cx| editor.update(cx, |e, cx| e.set_selected_range(second..second + 22, cx)));
     f.cx.run_until_parked();
     f.ws.read_with(&f.cx, |w, _| {
-        assert_eq!(w.target, Some((RunTarget::Selection, second..second + 22)));
+        assert_eq!(
+            w.doc.target,
+            Some((RunTarget::Selection, second..second + 22))
+        );
     });
     // Only the selected part runs: all 3 rows, not the 2 the full statement gives.
     f.cx.simulate_keystrokes("ctrl-enter");
@@ -668,17 +686,17 @@ select name from items;";
     // The cursor starts at the top, so the first statement runs.
     f.cx.simulate_keystrokes("ctrl-enter");
     f.ws.read_with(&f.cx, |w, cx| {
-        assert_eq!(w.flash_mark.get_ranges(cx), vec![0..8]);
+        assert_eq!(w.doc.flash_mark.get_ranges(cx), vec![0..8]);
     });
     f.cx.executor().advance_clock(super::FLASH);
     f.cx.run_until_parked();
     f.ws.read_with(&f.cx, |w, cx| {
-        assert!(w.flash_mark.get_ranges(cx).is_empty())
+        assert!(w.doc.flash_mark.get_ranges(cx).is_empty())
     });
     // Run all flashes every statement.
     f.cx.simulate_keystrokes("ctrl-shift-enter");
     f.ws.read_with(&f.cx, |w, cx| {
-        assert_eq!(w.flash_mark.get_ranges(cx).len(), 2)
+        assert_eq!(w.doc.flash_mark.get_ranges(cx).len(), 2)
     });
 }
 
@@ -688,10 +706,10 @@ fn errors_are_underlined_in_the_editor(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
     let sql = "select 1;\nselect nope from items;";
     set_sql(&mut f, sql);
-    let editor = f.ws.read_with(&f.cx, |w, _| w.editor.clone());
+    let editor = f.ws.read_with(&f.cx, |w, _| w.doc.editor.clone());
     f.cx.simulate_keystrokes("ctrl-shift-enter");
     wait(&mut f, "script failed", |w| {
-        matches!(w.run, RunState::Failed(_))
+        matches!(w.doc.run, RunState::Failed(_))
     });
     let nope = sql.find("nope").unwrap();
     f.cx.read(|cx| {
@@ -724,11 +742,11 @@ fn word_end_covers_the_name() {
 fn typing_suggests_columns_of_the_query_table(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
     wait(&mut f, "schema loaded", |w| {
-        !w.schema.borrow().tables.is_empty()
+        !w.doc.schema.borrow().tables.is_empty()
     });
     let sql = "select * from items where ";
     set_sql(&mut f, sql);
-    let editor = f.ws.read_with(&f.cx, |w, _| w.editor.clone());
+    let editor = f.ws.read_with(&f.cx, |w, _| w.doc.editor.clone());
     f.cx.update(|_, cx| editor.update(cx, |e, cx| e.set_selected_range(sql.len()..sql.len(), cx)));
     f.cx.simulate_input("na");
     f.cx.run_until_parked();
@@ -754,12 +772,12 @@ fn typing_suggests_columns_of_the_query_table(cx: &mut TestAppContext) {
 fn status_bar_connection_reveals_it(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
     wait(&mut f, "connected", |w| {
-        matches!(w.conn, ConnState::Connected { .. })
+        matches!(w.doc.conn, ConnState::Connected { .. })
     });
     f.cx.simulate_keystrokes("ctrl-b");
     let id = f.ws.read_with(&f.cx, |w, _| {
         assert!(!w.show_side);
-        w.active.unwrap()
+        w.doc.active.unwrap()
     });
     f.cx.update(|window, cx| f.ws.update(cx, |w, cx| w.reveal_connection(id, window, cx)));
     f.ws.read_with(&f.cx, |w, _| {
@@ -808,7 +826,7 @@ fn dropped_connection_reconnects_and_offers_run_again(cx: &mut TestAppContext) {
     let ws = f.ws.clone();
     f.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_connection(id, window, cx)));
     wait(&mut f, "connected", |w| {
-        w.active == Some(id) && matches!(w.conn, ConnState::Connected { .. })
+        w.doc.active == Some(id) && matches!(w.doc.conn, ConnState::Connected { .. })
     });
 
     // Learn our backend's pid, then end it from a second session.
@@ -816,7 +834,7 @@ fn dropped_connection_reconnects_and_offers_run_again(cx: &mut TestAppContext) {
     f.cx.simulate_keystrokes("ctrl-enter");
     wait(&mut f, "pid", finished);
     let pid = f.ws.read_with(&f.cx, |w, cx| {
-        w.table.read(cx).delegate().result.rows[0][0].to_string()
+        w.doc.table.read(cx).delegate().result.rows[0][0].to_string()
     });
     crate::runtime::rt().block_on(async {
         let mut admin = olv_drivers::connect(&pg, &*secrets).await.unwrap();
@@ -832,25 +850,26 @@ fn dropped_connection_reconnects_and_offers_run_again(cx: &mut TestAppContext) {
     set_sql(&mut f, "select 40 + 2");
     f.cx.simulate_keystrokes("ctrl-enter");
     wait(&mut f, "reconnected with a rerun offer", |w| {
-        matches!(w.conn, ConnState::Connected { .. })
-            && w.lost_run.as_deref() == Some(&["select 40 + 2".to_string()][..])
+        matches!(w.doc.conn, ConnState::Connected { .. })
+            && w.doc.lost_run.as_deref() == Some(&["select 40 + 2".to_string()][..])
     });
     f.ws.read_with(&f.cx, |w, _| {
         assert!(w
+            .doc
             .messages
             .iter()
             .any(|m| m.text.contains("Connection lost")));
     });
     f.cx.update(|window, cx| ws.update(cx, |w, cx| w.run_again(window, cx)));
     wait(&mut f, "rerun finished", |w| {
-        matches!(w.run, RunState::Done(_))
+        matches!(w.doc.run, RunState::Done(_))
     });
     f.ws.read_with(&f.cx, |w, cx| {
         assert_eq!(
-            w.table.read(cx).delegate().result.rows[0][0],
+            w.doc.table.read(cx).delegate().result.rows[0][0],
             olv_drivers::Value::Int(42)
         );
-        assert!(w.lost_run.is_none());
+        assert!(w.doc.lost_run.is_none());
     });
 }
 
@@ -866,11 +885,11 @@ fn the_session_is_restored_after_a_restart(cx: &mut TestAppContext) {
     let ws = f.ws.clone();
     f.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_connection(other_id, window, cx)));
     wait(&mut f, "second connected", |w| {
-        w.active == Some(other_id) && matches!(w.conn, ConnState::Connected { .. })
+        w.doc.active == Some(other_id) && matches!(w.doc.conn, ConnState::Connected { .. })
     });
 
     set_sql(&mut f, "select 1;");
-    let editor = f.ws.read_with(&f.cx, |w, _| w.editor.clone());
+    let editor = f.ws.read_with(&f.cx, |w, _| w.doc.editor.clone());
     f.cx.update(|_, cx| editor.update(cx, |e, cx| e.set_selected_range(9..9, cx)));
     f.cx.simulate_input("\nselect name from items");
     f.cx.simulate_keystrokes("ctrl-j"); // hide the output panel
@@ -884,22 +903,22 @@ fn the_session_is_restored_after_a_restart(cx: &mut TestAppContext) {
     vcx.read(|cx| {
         let w = again.read(cx);
         assert_eq!(
-            w.editor.read(cx).value().to_string(),
+            w.doc.editor.read(cx).value().to_string(),
             "select 1;\nselect name from items"
         );
         assert_eq!(
-            w.editor.read(cx).cursor(),
+            w.doc.editor.read(cx).cursor(),
             "select 1;\nselect name from items".len()
         );
         assert!(!w.show_output);
-        assert_eq!(w.active, Some(other_id));
+        assert_eq!(w.doc.active, Some(other_id));
     });
 }
 
 // ---- schema browser -------------------------------------------------------------
 
 fn detail_columns(w: &Workspace) -> Option<Vec<(String, bool)>> {
-    match w.expanded.get(&(None, "items".to_string()))? {
+    match w.doc.expanded.get(&(None, "items".to_string()))? {
         super::Detail::Ready(d) => Some(
             d.columns
                 .iter()
@@ -915,9 +934,10 @@ fn detail_columns(w: &Workspace) -> Option<Vec<(String, bool)>> {
 #[gpui::test]
 fn tree_opens_a_table_to_its_columns(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
-    wait(&mut f, "tables", |w| !w.tables.is_empty());
+    wait(&mut f, "tables", |w| !w.doc.tables.is_empty());
     let items = f.ws.read_with(&f.cx, |w, _| {
-        w.tables
+        w.doc
+            .tables
             .iter()
             .find(|t| t.name == "items")
             .cloned()
@@ -938,7 +958,7 @@ fn tree_opens_a_table_to_its_columns(cx: &mut TestAppContext) {
     f.cx.simulate_keystrokes("ctrl-enter");
     f.cx.run_until_parked();
     // ALTER passes the danger guard first: Enter confirms.
-    assert!(f.ws.read_with(&f.cx, |w, _| w.pending.is_some()));
+    assert!(f.ws.read_with(&f.cx, |w, _| w.doc.pending.is_some()));
     f.cx.simulate_keystrokes("enter");
     wait(&mut f, "reloaded", |w| {
         detail_columns(w).is_some_and(|c| c.len() == 3)
@@ -947,7 +967,7 @@ fn tree_opens_a_table_to_its_columns(cx: &mut TestAppContext) {
     f.cx.update(|window, cx| {
         f.ws.update(cx, |w, cx| w.toggle_table(items.clone(), window, cx))
     });
-    f.ws.read_with(&f.cx, |w, _| assert!(w.expanded.is_empty()));
+    f.ws.read_with(&f.cx, |w, _| assert!(w.doc.expanded.is_empty()));
 }
 
 // ---- query history ---------------------------------------------------------------
@@ -958,7 +978,7 @@ fn tree_opens_a_table_to_its_columns(cx: &mut TestAppContext) {
 fn history_keeps_what_ran(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
     wait(&mut f, "connected", |w| {
-        matches!(w.conn, ConnState::Connected { .. })
+        matches!(w.doc.conn, ConnState::Connected { .. })
     });
     set_sql(&mut f, "select name from items;");
     f.cx.simulate_keystrokes("ctrl-enter");
@@ -992,9 +1012,9 @@ fn history_keeps_what_ran(cx: &mut TestAppContext) {
         })
     });
     f.ws.read_with(&f.cx, |w, cx| {
-        let text = w.editor.read(cx).value().to_string();
+        let text = w.doc.editor.read(cx).value().to_string();
         assert_eq!(text, "select 1;\n\nselect name from items;\n");
-        let (_, range) = w.target.clone().expect("a run target");
+        let (_, range) = w.doc.target.clone().expect("a run target");
         assert_eq!(&text[range], "select name from items");
     });
 
@@ -1023,20 +1043,23 @@ fn tab_ids(f: &Fixture) -> Vec<Option<gpui::EntityId>> {
     })
 }
 
-/// Pinned tabs move next to the SQL tab and survive "close others / to the
-/// right"; closed terminals come back with Reopen (also Ctrl+Alt+T).
+/// Every tab works the same: pinned ones move to the front and survive
+/// "close others / to the right"; any closed tab comes back with Reopen
+/// (Ctrl+Alt+T), a SQL tab with its text and connection.
 #[gpui::test]
 fn tabs_pin_close_others_and_reopen(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
+    let q = f.ws.read_with(&f.cx, |w, _| w.doc.id());
+    let sql = editor_text(&f);
     let t1 = open_cmd(&mut f).entity_id();
     let t2 = open_cmd(&mut f).entity_id();
     let t3 = open_cmd(&mut f).entity_id();
-    assert_eq!(tab_ids(&f), [None, Some(t1), Some(t2), Some(t3)]);
+    assert_eq!(tab_ids(&f), [Some(q), Some(t1), Some(t2), Some(t3)]);
 
     f.cx.update(|_, cx| f.ws.update(cx, |w, cx| w.toggle_pin(t3, cx)));
-    assert_eq!(tab_ids(&f), [None, Some(t3), Some(t1), Some(t2)]);
+    assert_eq!(tab_ids(&f), [Some(t3), Some(q), Some(t1), Some(t2)]);
     f.ws.read_with(&f.cx, |w, _| {
-        assert!(w.is_pinned(1));
+        assert!(w.is_pinned(0));
         assert_eq!(
             w.tab_id(w.active_tab),
             Some(t3),
@@ -1047,29 +1070,34 @@ fn tabs_pin_close_others_and_reopen(cx: &mut TestAppContext) {
     f.cx.update(|window, cx| {
         f.ws.update(cx, |w, cx| w.close_other_tabs(Some(t1), window, cx))
     });
-    assert_eq!(tab_ids(&f), [None, Some(t3), Some(t1)], "pinned tabs stay");
+    assert_eq!(tab_ids(&f), [Some(t3), Some(t1)], "pinned tabs stay");
     f.ws.read_with(&f.cx, |w, _| {
-        assert_eq!(w.closed_tabs.len(), 1);
+        assert_eq!(w.closed_tabs.len(), 2);
         assert_eq!(w.tab_id(w.active_tab), Some(t1));
     });
 
-    // Reopen from the SQL tab with the shortcut.
-    f.cx.update(|window, cx| f.ws.update(cx, |w, cx| w.activate_tab(0, window, cx)));
+    // Reopen twice: the last terminal, then the SQL tab with its text.
+    f.cx.simulate_keystrokes("ctrl-alt-t");
     f.cx.simulate_keystrokes("ctrl-alt-t");
     f.ws.read_with(&f.cx, |w, _| {
         assert_eq!(w.tabs.len(), 4);
         assert!(w.closed_tabs.is_empty());
-        assert_eq!(w.active_tab, 3, "the reopened tab is focused");
+        assert!(w.front_is_query(), "the reopened SQL tab is in front");
+        assert_eq!(w.doc.title, "Query 1");
+    });
+    assert_eq!(editor_text(&f), sql, "its SQL came back");
+    wait(&mut f, "reconnected", |w| {
+        matches!(w.doc.conn, ConnState::Connected { .. })
     });
 
-    // From the SQL tab, "close to the right" leaves only pinned tabs.
+    // From the first tab, "close to the right" leaves only pinned tabs... and
+    // the tab it was asked from.
     f.cx.update(|window, cx| {
-        f.ws.update(cx, |w, cx| w.close_tabs_to_right(None, window, cx))
+        f.ws.update(cx, |w, cx| w.close_tabs_to_right(Some(t3), window, cx))
     });
-    assert_eq!(tab_ids(&f), [None, Some(t3)]);
-
+    assert_eq!(tab_ids(&f), [Some(t3)]);
     f.cx.update(|_, cx| f.ws.update(cx, |w, cx| w.toggle_pin(t3, cx)));
-    f.ws.read_with(&f.cx, |w, _| assert!(!w.is_pinned(1)));
+    f.ws.read_with(&f.cx, |w, _| assert!(!w.is_pinned(0)));
 }
 
 // ---- command palette ---------------------------------------------------------------
@@ -1105,7 +1133,7 @@ fn palette_type(f: &mut Fixture, text: &str) {
 fn palette_runs_commands(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
     wait(&mut f, "connected", |w| {
-        matches!(w.conn, ConnState::Connected { .. })
+        matches!(w.doc.conn, ConnState::Connected { .. })
     });
     set_sql(&mut f, "select name from items;");
 
@@ -1133,7 +1161,7 @@ fn palette_runs_commands(cx: &mut TestAppContext) {
         assert_eq!(w.tabs.len(), 1);
     });
     // Focus goes back where it was, so shortcuts keep working.
-    let editor = f.ws.read_with(&f.cx, |w, _| w.editor.clone());
+    let editor = f.ws.read_with(&f.cx, |w, _| w.doc.editor.clone());
     f.cx.update(|window, cx| {
         assert!(gpui::Focusable::focus_handle(editor.read(cx), cx).is_focused(window))
     });
@@ -1151,7 +1179,7 @@ fn palette_runs_commands(cx: &mut TestAppContext) {
 // ---- value viewer ------------------------------------------------------------------
 
 fn emit(f: &mut Fixture, ev: gpui_kit::component::table::TableEvent) {
-    let table = f.ws.read_with(&f.cx, |w, _| w.table.clone());
+    let table = f.ws.read_with(&f.cx, |w, _| w.doc.table.clone());
     f.cx.update(|_, cx| table.update(cx, |_, cx| cx.emit(ev)));
     f.cx.run_until_parked();
 }
@@ -1164,7 +1192,7 @@ fn value_viewer_shows_a_cell_in_full(cx: &mut TestAppContext) {
     use gpui_kit::component::table::TableEvent;
     let mut f = setup(cx, Environment::Local);
     wait(&mut f, "connected", |w| {
-        matches!(w.conn, ConnState::Connected { .. })
+        matches!(w.doc.conn, ConnState::Connected { .. })
     });
     set_sql(
         &mut f,
@@ -1175,13 +1203,13 @@ fn value_viewer_shows_a_cell_in_full(cx: &mut TestAppContext) {
 
     emit(&mut f, TableEvent::DoubleClickedCell(1, 0));
     f.ws.read_with(&f.cx, |w, _| {
-        let p = w.value_panel.as_ref().expect("viewer open");
+        let p = w.doc.value_panel.as_ref().expect("viewer open");
         assert_eq!((p.row, p.col, p.mode), (1, 0, Mode::Text));
     });
 
     emit(&mut f, TableEvent::SelectCell(2, 1));
     f.ws.read_with(&f.cx, |w, _| {
-        let p = w.value_panel.as_ref().unwrap();
+        let p = w.doc.value_panel.as_ref().unwrap();
         assert_eq!((p.row, p.col, p.mode), (2, 1, Mode::Json));
     });
 
@@ -1199,7 +1227,7 @@ fn value_viewer_shows_a_cell_in_full(cx: &mut TestAppContext) {
             w.show_value(&crate::actions::ShowValue, window, cx)
         })
     });
-    assert!(f.ws.read_with(&f.cx, |w, _| w.value_panel.is_none()));
+    assert!(f.ws.read_with(&f.cx, |w, _| w.doc.value_panel.is_none()));
 }
 
 // ---- export --------------------------------------------------------------------------
@@ -1237,7 +1265,7 @@ fn export_streams_rows_to_a_file(cx: &mut TestAppContext) {
     use super::ExportKind;
     let mut f = setup(cx, Environment::Local);
     wait(&mut f, "connected", |w| {
-        matches!(w.conn, ConnState::Connected { .. })
+        matches!(w.doc.conn, ConnState::Connected { .. })
     });
     set_sql(&mut f, "select id, name from items order by id;");
     f.cx.simulate_keystrokes("ctrl-enter");
@@ -1279,7 +1307,7 @@ fn export_streams_rows_to_a_file(cx: &mut TestAppContext) {
 
     // A write is never re-run by Export.
     f.ws.update(&mut f.cx, |w, _| {
-        w.result_sql = Some("delete from items".into())
+        w.doc.result_sql = Some("delete from items".into())
     });
     f.cx.update(|window, cx| {
         f.ws.update(cx, |w, cx| {
@@ -1292,7 +1320,7 @@ fn export_streams_rows_to_a_file(cx: &mut TestAppContext) {
 
     // Cancel: no file, no leftover part.
     f.ws.update(&mut f.cx, |w, _| {
-        w.result_sql = Some(
+        w.doc.result_sql = Some(
             "with recursive n(x) as (select 1 union all select x + 1 from n where x < 2000000) select x from n"
                 .into(),
         )
@@ -1318,7 +1346,7 @@ fn export_streams_rows_to_a_file(cx: &mut TestAppContext) {
 fn run_all_keeps_a_result_per_statement(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
     wait(&mut f, "connected", |w| {
-        matches!(w.conn, ConnState::Connected { .. })
+        matches!(w.doc.conn, ConnState::Connected { .. })
     });
     set_sql(
         &mut f,
@@ -1326,12 +1354,12 @@ fn run_all_keeps_a_result_per_statement(cx: &mut TestAppContext) {
     );
     f.cx.simulate_keystrokes("ctrl-shift-enter");
     wait(&mut f, "all ran", |w| {
-        matches!(w.run, RunState::Done(_)) && w.result_tabs.len() == 3
+        matches!(w.doc.run, RunState::Done(_)) && w.doc.result_tabs.len() == 3
     });
     f.ws.read_with(&f.cx, |w, _| {
-        let names: Vec<_> = w.result_tabs.iter().map(|t| t.name.as_str()).collect();
+        let names: Vec<_> = w.doc.result_tabs.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["items", "items", "result"]);
-        assert_eq!(w.shown_result, 2, "the last result shows first");
+        assert_eq!(w.doc.shown_result, 2, "the last result shows first");
     });
     assert_eq!(rows(&f), 1);
 
@@ -1343,7 +1371,7 @@ fn run_all_keeps_a_result_per_statement(cx: &mut TestAppContext) {
         assert_eq!(w.result_tab_rows(0, cx), 3);
         assert_eq!(w.result_tab_rows(2, cx), 1);
         assert_eq!(
-            w.result_sql.as_deref(),
+            w.doc.result_sql.as_deref(),
             Some("select name from items where id < 3")
         );
     });
@@ -1363,4 +1391,391 @@ fn panel_sizes_survive_a_restart(cx: &mut TestAppContext) {
     let saved = olv_core::SessionState::load(&path);
     assert_eq!(saved.side_width, Some(333.));
     assert_eq!(saved.output_height, Some(900.));
+}
+
+// ---- user actions shared by journey tests ---------------------------------------------
+
+/// Clicks the element tagged `debug_selector(sel)`, like the mouse would.
+/// Fails if it is not on screen (hidden things cannot be clicked).
+fn click(f: &mut Fixture, sel: &'static str) {
+    f.cx.run_until_parked();
+    let b =
+        f.cx.debug_bounds(sel)
+            .unwrap_or_else(|| panic!("{sel} is not on screen"));
+    f.cx.simulate_click(b.center(), gpui::Modifiers::none());
+    f.cx.run_until_parked();
+}
+
+fn on_screen(f: &mut Fixture, sel: &'static str) -> bool {
+    f.cx.run_until_parked();
+    f.cx.debug_bounds(sel).is_some()
+}
+
+fn input_text(
+    f: &Fixture,
+    pick: impl Fn(&super::ConnectionForm) -> &Entity<gpui_kit::component::input::InputState>,
+) -> String {
+    f.ws.read_with(&f.cx, |w, cx| {
+        pick(w.form.as_ref().expect("dialog open"))
+            .read(cx)
+            .value()
+            .to_string()
+    })
+}
+
+fn connection_count(f: &Fixture) -> usize {
+    f.ws.read_with(&f.cx, |w, _| w.store.all().len())
+}
+
+// ---- new connection dialog ------------------------------------------------------------
+
+/// Ctrl+N, paste a URL, every labelled field fills in; Esc closes without
+/// saving and the caret goes back to the editor.
+#[gpui::test]
+fn pasting_a_url_fills_the_dialog(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let before = connection_count(&f);
+    f.cx.simulate_keystrokes("ctrl-n");
+    assert!(on_screen(&mut f, "form-save"), "the dialog shows");
+    f.cx.simulate_input("postgres://app:s3cr%40t@db.lan:6543/shop");
+    f.cx.run_until_parked();
+    assert_eq!(input_text(&f, |f| &f.host), "db.lan");
+    assert_eq!(input_text(&f, |f| &f.port), "6543");
+    assert_eq!(input_text(&f, |f| &f.database), "shop");
+    assert_eq!(input_text(&f, |f| &f.user), "app");
+    assert_eq!(input_text(&f, |f| &f.password), "s3cr@t");
+
+    f.cx.simulate_keystrokes("escape");
+    f.cx.run_until_parked();
+    assert!(!on_screen(&mut f, "form-save"), "Esc closes it");
+    assert_eq!(connection_count(&f), before, "nothing saved");
+    assert!(editor_has_focus(&mut f), "the caret is back in the editor");
+}
+
+fn editor_has_focus(f: &mut Fixture) -> bool {
+    let editor = f.ws.read_with(&f.cx, |w, _| w.doc.editor.clone());
+    f.cx.update(|window, cx| gpui::Focusable::focus_handle(editor.read(cx), cx).is_focused(window))
+}
+
+/// A SQLite URL switches the engine; Name left empty gets a sensible name;
+/// Enter saves and connects.
+#[gpui::test]
+fn enter_saves_and_connects_with_a_default_name(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let file = f._dir.path().join("orders.sqlite");
+    f.cx.simulate_keystrokes("ctrl-n");
+    f.cx.simulate_input(&format!(
+        "sqlite:///{}",
+        file.display().to_string().replace('\\', "/")
+    ));
+    f.cx.run_until_parked();
+    f.ws.read_with(&f.cx, |w, _| {
+        assert_eq!(w.form.as_ref().unwrap().engine, olv_core::Engine::Sqlite)
+    });
+    assert!(on_screen(&mut f, "form-save"));
+    f.cx.simulate_keystrokes("enter");
+    wait(&mut f, "connected to the new file", |w| {
+        w.form.is_none()
+            && matches!(w.doc.conn, ConnState::Connected { .. })
+            && w.active_config().is_some_and(|c| c.name == "orders.sqlite")
+    });
+}
+
+/// Saving with a missing field keeps the dialog open and says what to fix.
+#[gpui::test]
+fn the_dialog_says_what_is_missing(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let before = connection_count(&f);
+    f.cx.simulate_keystrokes("ctrl-n");
+    click(&mut f, "eng-sqlite");
+    click(&mut f, "form-save");
+    f.ws.read_with(&f.cx, |w, _| {
+        let form = w.form.as_ref().expect("still open");
+        assert_eq!(form.error.as_deref(), Some("Enter the SQLite file path."));
+    });
+    click(&mut f, "eng-pg");
+    f.ws.read_with(&f.cx, |w, _| {
+        assert!(
+            w.form.as_ref().unwrap().error.is_none(),
+            "a new choice clears the old complaint"
+        )
+    });
+    let port =
+        f.ws.read_with(&f.cx, |w, _| w.form.as_ref().unwrap().port.clone());
+    f.cx.update(|window, cx| port.update(cx, |s, cx| s.set_value("54x2".to_owned(), window, cx)));
+    click(&mut f, "form-save");
+    f.ws.read_with(&f.cx, |w, _| {
+        assert_eq!(
+            w.form.as_ref().unwrap().error.as_deref(),
+            Some("The port is a number from 1 to 65535.")
+        );
+    });
+    click(&mut f, "form-close");
+    assert!(!on_screen(&mut f, "form-save"));
+    assert_eq!(connection_count(&f), before);
+}
+
+/// Test connection reports success or the server's reason, and saves nothing.
+#[gpui::test]
+fn test_connection_reports_without_saving(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let before = connection_count(&f);
+    let db = f.db.display().to_string().replace('\\', "/");
+    f.cx.simulate_keystrokes("ctrl-n");
+    f.cx.simulate_input(&format!("sqlite:///{db}"));
+    click(&mut f, "form-test");
+    wait(
+        &mut f,
+        "test passed",
+        |w| matches!(&w.form.as_ref().unwrap().test, ConnTest::Ok(m) if m.starts_with("Connected")),
+    );
+
+    let path =
+        f.ws.read_with(&f.cx, |w, _| w.form.as_ref().unwrap().path.clone());
+    f.cx.update(|window, cx| {
+        path.update(cx, |s, cx| {
+            s.set_value("Z:/no/such/dir/x.db".to_owned(), window, cx)
+        })
+    });
+    click(&mut f, "form-test");
+    wait(&mut f, "test failed", |w| {
+        matches!(&w.form.as_ref().unwrap().test, ConnTest::Failed(_))
+    });
+    click(&mut f, "form-cancel");
+    assert_eq!(connection_count(&f), before, "testing never saves");
+}
+
+// ---- SQL tabs: many editors, each on its own connection --------------------------------
+
+/// A second SQLite database next to the fixture's, saved as a connection.
+fn add_sqlite(f: &mut Fixture, name: &str) -> uuid::Uuid {
+    let path = f._dir.path().join(format!("{name}.sqlite"));
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch(
+        "create table things (id integer primary key, label text);
+         insert into things (label) values ('x'), ('y');",
+    )
+    .unwrap();
+    drop(conn);
+    let mut c = ConnectionConfig::sqlite(name, path.to_string_lossy());
+    c.read_only = Some(false);
+    let id = c.id;
+    f.ws.update(&mut f.cx, |w, cx| {
+        w.store.upsert(c).unwrap();
+        cx.notify();
+    });
+    f.cx.run_until_parked();
+    id
+}
+
+fn query_tab_count(f: &Fixture) -> usize {
+    f.ws.read_with(&f.cx, |w, _| w.query_docs().count())
+}
+
+fn front_connection(f: &Fixture) -> Option<String> {
+    f.ws.read_with(&f.cx, |w, _| w.active_config().map(|c| c.name.clone()))
+}
+
+fn right_click(f: &mut Fixture, s: &'static str) {
+    f.cx.run_until_parked();
+    let b =
+        f.cx.debug_bounds(s)
+            .unwrap_or_else(|| panic!("{s} is not on screen"));
+    let at = b.center();
+    f.cx.simulate_mouse_down(at, gpui::MouseButton::Right, gpui::Modifiers::none());
+    f.cx.simulate_mouse_up(at, gpui::MouseButton::Right, gpui::Modifiers::none());
+    f.cx.run_until_parked();
+}
+
+/// Ctrl+T opens a blank SQL tab on the same database, with its own session;
+/// the first tab keeps its SQL.
+#[gpui::test]
+fn ctrl_t_opens_another_sql_editor(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let first_sql = editor_text(&f);
+    f.cx.simulate_keystrokes("ctrl-t");
+    wait(&mut f, "second tab connected", |w| {
+        matches!(w.doc.conn, ConnState::Connected { .. })
+    });
+    assert_eq!(query_tab_count(&f), 2);
+    assert_eq!(editor_text(&f), "", "the new tab starts empty");
+    assert_eq!(front_connection(&f).as_deref(), Some("test-db"));
+    f.ws.read_with(&f.cx, |w, _| assert_eq!(w.doc.title, "Query 2"));
+    assert!(editor_has_focus(&mut f), "ready to type");
+
+    click(&mut f, "tab-0");
+    assert_eq!(
+        editor_text(&f),
+        first_sql,
+        "the first tab still has its SQL"
+    );
+}
+
+/// "+" on the tab bar offers both kinds of tab.
+#[gpui::test]
+fn plus_offers_sql_editor_and_terminal(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    click(&mut f, "new-tab");
+    f.cx.simulate_keystrokes("down enter");
+    f.cx.run_until_parked();
+    assert_eq!(query_tab_count(&f), 2, "first item: New SQL editor");
+
+    click(&mut f, "new-tab");
+    f.cx.simulate_keystrokes("down down enter");
+    f.cx.run_until_parked();
+    f.ws.read_with(&f.cx, |w, _| {
+        assert_eq!(w.tabs.len(), 3);
+        assert!(!w.front_is_query(), "second item: New terminal");
+    });
+}
+
+/// Right-click a connection > Open SQL editor: a new tab on it; the tab
+/// that was in front keeps its SQL and its own connection.
+#[gpui::test]
+fn open_sql_editor_from_the_tree_opens_a_new_tab(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    add_sqlite(&mut f, "warehouse");
+    let first_sql = editor_text(&f);
+    right_click(&mut f, "conn-warehouse");
+    f.cx.simulate_keystrokes("down enter");
+    wait(&mut f, "warehouse connected", |w| {
+        matches!(w.doc.conn, ConnState::Connected { .. })
+    });
+    assert_eq!(query_tab_count(&f), 2);
+    assert_eq!(front_connection(&f).as_deref(), Some("warehouse"));
+
+    click(&mut f, "tab-0");
+    assert_eq!(editor_text(&f), first_sql);
+    assert_eq!(front_connection(&f).as_deref(), Some("test-db"));
+    f.ws.read_with(&f.cx, |w, _| {
+        assert!(
+            matches!(w.doc.conn, ConnState::Connected { .. }),
+            "still connected"
+        );
+        let ids: Vec<_> = w.store.all().iter().map(|c| c.id).collect();
+        assert!(
+            ids.iter().all(|id| w.is_open(*id)),
+            "both connections open at once"
+        );
+    });
+}
+
+/// A click on a connection in the tree never re-points a tab that holds
+/// SQL: it goes to the tab on that connection, or opens one.
+#[gpui::test]
+fn clicking_a_connection_goes_to_its_tab(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    add_sqlite(&mut f, "warehouse");
+    click(&mut f, "conn-warehouse");
+    wait(&mut f, "warehouse tab", |w| {
+        matches!(w.doc.conn, ConnState::Connected { .. }) && w.query_docs().count() == 2
+    });
+    assert_eq!(front_connection(&f).as_deref(), Some("warehouse"));
+
+    click(&mut f, "conn-test-db");
+    f.ws.read_with(&f.cx, |w, _| {
+        assert_eq!(w.query_docs().count(), 2, "no third tab");
+        assert_eq!(w.active_tab, 0, "back to the tab already on test-db");
+    });
+
+    // A blank tab is simply used.
+    f.cx.simulate_keystrokes("ctrl-t");
+    click(&mut f, "conn-warehouse");
+    f.ws.read_with(&f.cx, |w, _| assert_eq!(w.query_docs().count(), 3));
+    assert_eq!(
+        front_connection(&f).as_deref(),
+        Some("warehouse"),
+        "went to the tab already on warehouse"
+    );
+}
+
+/// A query keeps running in its tab while the user works in another, and
+/// its rows land in its own grid.
+#[gpui::test]
+fn a_run_lands_in_the_tab_that_started_it(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    set_sql(
+        &mut f,
+        "with recursive n(i) as (select 1 union all select i + 1 from n where i < 300000) select count(*) as c from n;",
+    );
+    f.cx.simulate_keystrokes("ctrl-enter");
+    f.cx.simulate_keystrokes("ctrl-t");
+    f.ws.read_with(&f.cx, |w, _| assert_eq!(w.active_tab, 1));
+    wait(&mut f, "first tab finished in the background", |w| {
+        w.parked.iter().any(|d| matches!(d.run, RunState::Done(_)))
+    });
+    assert_eq!(rows(&f), 0, "the new tab's grid stays empty");
+    click(&mut f, "tab-0");
+    assert_eq!(rows(&f), 1, "the count arrived in the first tab");
+}
+
+/// A tab with an open transaction cannot be closed by accident.
+#[gpui::test]
+fn closing_a_tab_in_a_transaction_is_refused(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    f.ws.update(&mut f.cx, |w, _| w.doc.commit_mode = CommitMode::Manual);
+    set_sql(&mut f, "update items set name = 'z' where id = 1;");
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "in a transaction", |w| w.doc.tx_open && finished(w));
+    f.cx.simulate_keystrokes("ctrl-w");
+    f.ws.read_with(&f.cx, |w, _| {
+        assert_eq!(w.query_docs().count(), 1, "still open");
+        assert!(w
+            .doc
+            .messages
+            .last()
+            .unwrap()
+            .text
+            .contains("Commit or roll back"));
+    });
+}
+
+/// Closing every tab shows a way back; nothing crashes on Ctrl+Tab.
+#[gpui::test]
+fn closing_every_tab_offers_a_new_one(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    f.cx.simulate_keystrokes("ctrl-w");
+    f.ws.read_with(&f.cx, |w, _| assert!(w.tabs.is_empty()));
+    assert!(on_screen(&mut f, "empty-new-sql"));
+    f.cx.simulate_keystrokes("ctrl-tab");
+    click(&mut f, "empty-new-sql");
+    f.ws.read_with(&f.cx, |w, _| {
+        assert_eq!(w.tabs.len(), 1);
+        assert!(w.front_is_query());
+    });
+}
+
+/// Every SQL tab, with its SQL and connection, comes back after a restart;
+/// only the front one connects straight away.
+#[gpui::test]
+fn sql_tabs_come_back_after_a_restart(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let wh = add_sqlite(&mut f, "warehouse");
+    set_sql(&mut f, "select 1;");
+    f.ws.update_in(&mut f.cx, |w, window, cx| w.open_sql_for(wh, window, cx));
+    set_sql(&mut f, "select * from things;");
+    click(&mut f, "tab-0");
+    f.ws.update(&mut f.cx, |w, cx| w.save_session(cx));
+    let store_path = f.ws.read_with(&f.cx, |w, _| w.store.path().to_path_buf());
+
+    let store = ConnectionStore::load(store_path).unwrap();
+    let (ws2, cx2) = cx.add_window_view(|window, cx| {
+        Workspace::with_store(store, Arc::new(MemorySecrets::default()), window, cx)
+    });
+    cx2.run_until_parked();
+    ws2.read_with(cx2, |w, cx| {
+        let tabs: Vec<_> = w
+            .query_docs()
+            .map(|d| (d.title.clone(), d.editor.read(cx).value().to_string()))
+            .collect();
+        assert_eq!(
+            tabs,
+            [
+                ("Query 1".to_owned(), "select 1;".to_owned()),
+                ("Query 2".to_owned(), "select * from things;".to_owned())
+            ]
+        );
+        assert_eq!(w.active_tab, 0);
+        assert_eq!(w.parked[0].want, Some(wh), "connects when first shown");
+    });
 }

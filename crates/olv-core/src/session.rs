@@ -14,8 +14,28 @@ fn yes() -> bool {
     true
 }
 
+/// One SQL tab as it was left.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SavedTab {
+    pub title: String,
+    #[serde(default)]
+    pub connection: Option<Uuid>,
+    #[serde(default)]
+    pub text: String,
+    /// Caret as a byte offset into `text`.
+    #[serde(default)]
+    pub cursor: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionState {
+    /// Every SQL tab, left to right. Empty in files from before tabs, which
+    /// use `editor_text` instead.
+    #[serde(default, rename = "tab")]
+    pub tabs: Vec<SavedTab>,
+    /// Which of `tabs` was in front.
+    #[serde(default)]
+    pub front: usize,
     #[serde(default)]
     pub last_connection: Option<Uuid>,
     /// `None` until the user has typed anything: the demo text shows then.
@@ -38,6 +58,8 @@ pub struct SessionState {
 impl Default for SessionState {
     fn default() -> Self {
         Self {
+            tabs: Vec::new(),
+            front: 0,
             last_connection: None,
             editor_text: None,
             cursor: 0,
@@ -96,6 +118,21 @@ mod tests {
             show_output: true,
             side_width: Some(340.0),
             output_height: None,
+            tabs: vec![
+                SavedTab {
+                    title: "Query 1".into(),
+                    connection: None,
+                    text: "select 1;".into(),
+                    cursor: 3,
+                },
+                SavedTab {
+                    title: "Query 4".into(),
+                    connection: Some(Uuid::new_v4()),
+                    text: String::new(),
+                    cursor: 0,
+                },
+            ],
+            front: 1,
         };
         s.save(&path).unwrap();
         assert_eq!(SessionState::load(&path), s);

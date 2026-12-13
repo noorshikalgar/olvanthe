@@ -26,7 +26,12 @@ pub enum StoreError {
 }
 
 /// `%APPDATA%\Olvanthe` on Windows; the matching config folder elsewhere.
+/// Where settings live. `OLVANTHE_CONFIG_DIR` points a copy of the app at
+/// its own folder (portable use, demos, screenshots).
 pub fn config_dir() -> Result<PathBuf, StoreError> {
+    if let Some(dir) = std::env::var_os("OLVANTHE_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        return Ok(PathBuf::from(dir));
+    }
     directories::ProjectDirs::from("dev", "olvanthe", "Olvanthe")
         .map(|d| d.config_dir().to_path_buf())
         .ok_or(StoreError::NoConfigDir)

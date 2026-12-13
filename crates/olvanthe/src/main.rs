@@ -6,6 +6,7 @@ mod actions;
 mod cli;
 mod colors;
 mod completion;
+mod conn_url;
 mod demo;
 mod grid;
 mod icons;

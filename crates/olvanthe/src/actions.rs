@@ -17,6 +17,7 @@ actions!(
         FocusEditor,
         ToggleTheme,
         NewTerminal,
+        NewSqlEditor,
         CloseTab,
         ReopenClosedTab,
         NextTab,
@@ -36,6 +37,8 @@ actions!(
         PaletteDown,
         PaletteRun,
         PaletteClose,
+        ConnDialogClose,
+        ConnDialogSubmit,
     ]
 );
 
@@ -75,6 +78,7 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new(m!("1"), FocusEditor, ctx),
             KeyBinding::new(m!("k", "t"), ToggleTheme, ctx),
             KeyBinding::new(m!("shift-`"), NewTerminal, ctx),
+            KeyBinding::new(m!("t"), NewSqlEditor, ctx),
             KeyBinding::new(m!("w"), CloseTab, ctx),
             KeyBinding::new(m!("shift-w"), CloseTab, ctx),
             KeyBinding::new(m!("alt-t"), ReopenClosedTab, ctx),
@@ -106,6 +110,15 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new("down", PaletteDown, Some(ctx)),
             KeyBinding::new("enter", PaletteRun, Some(ctx)),
             KeyBinding::new("escape", PaletteClose, Some(ctx)),
+        ]);
+    }
+
+    // The connection dialog: Esc closes, Enter saves and connects, also
+    // from inside its fields.
+    for ctx in ["ConnectionDialog", "ConnectionDialog > Input"] {
+        cx.bind_keys([
+            KeyBinding::new("enter", ConnDialogSubmit, Some(ctx)),
+            KeyBinding::new("escape", ConnDialogClose, Some(ctx)),
         ]);
     }
 

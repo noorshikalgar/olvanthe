@@ -67,4 +67,6 @@ icons! {
     unplug => "unplug",
     reconnect => "refresh-cw",
     moon => "moon",
+    server => "server",
+    sqlite_file => "hard-drive",
 }
