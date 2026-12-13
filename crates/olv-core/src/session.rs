@@ -28,6 +28,11 @@ pub struct SessionState {
     pub show_side: bool,
     #[serde(default = "yes")]
     pub show_output: bool,
+    /// Panel sizes the user dragged to, in pixels.
+    #[serde(default)]
+    pub side_width: Option<f32>,
+    #[serde(default)]
+    pub output_height: Option<f32>,
 }
 
 impl Default for SessionState {
@@ -38,6 +43,8 @@ impl Default for SessionState {
             cursor: 0,
             show_side: true,
             show_output: true,
+            side_width: None,
+            output_height: None,
         }
     }
 }
@@ -87,6 +94,8 @@ mod tests {
             cursor: 7,
             show_side: false,
             show_output: true,
+            side_width: Some(340.0),
+            output_height: None,
         };
         s.save(&path).unwrap();
         assert_eq!(SessionState::load(&path), s);

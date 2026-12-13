@@ -175,6 +175,14 @@ pub struct Workspace {
     pending: Option<PendingDanger>,
     pub(crate) palette: Option<Palette>,
     pub(crate) value_panel: Option<ValuePanel>,
+    /// A tab per statement that returned rows in the last run.
+    pub(crate) result_tabs: Vec<ResultTab>,
+    /// Side panel width and output panel height, kept across restarts.
+    pub(crate) side_width: f32,
+    /// The app's own memory use, refreshed every few seconds.
+    pub(crate) memory: Option<u64>,
+    pub(crate) output_height: f32,
+    pub(crate) shown_result: usize,
     pub(crate) export_job: Option<ExportJob>,
     /// The read statement behind the grid, which Export runs again.
     pub(crate) result_sql: Option<String>,
@@ -484,6 +492,21 @@ pub(crate) fn thousands(n: u64) -> String {
     out
 }
 
+/// Default panel sizes, until the user drags them.
+const SIDE_WIDTH: f32 = 280.;
+const OUTPUT_HEIGHT: f32 = 360.;
+
+/// One statement's result when a run returns several.
+pub(crate) struct ResultTab {
+    /// "orders", from the statement's FROM, else "result".
+    pub(crate) name: String,
+    /// The statement, so Export follows the shown tab.
+    pub(crate) sql: String,
+    /// Parked here while another tab is shown; `None` for the shown one
+    /// (its rows live in the grid).
+    pub(crate) set: Option<olv_grid::ResultSet>,
+}
+
 /// The value viewer beside the grid: one cell in full.
 pub(crate) struct ValuePanel {
     pub(crate) row: usize,
@@ -617,6 +640,11 @@ impl Workspace {
             side_view: SideView::Connections,
             palette: None,
             value_panel: None,
+            result_tabs: Vec::new(),
+            side_width: SIDE_WIDTH,
+            memory: crate::memory::resident_bytes(),
+            output_height: OUTPUT_HEIGHT,
+            shown_result: 0,
             export_job: None,
             result_sql: None,
             term_info: HashMap::new(),
@@ -646,6 +674,11 @@ impl Workspace {
         let saved = olv_core::SessionState::load(&this.session_path);
         this.show_side = saved.show_side;
         this.show_output = saved.show_output;
+        this.side_width = saved.side_width.unwrap_or(SIDE_WIDTH).clamp(200., 520.);
+        this.output_height = saved
+            .output_height
+            .unwrap_or(OUTPUT_HEIGHT)
+            .clamp(120., 900.);
         if let Some(text) = &saved.editor_text {
             let cursor = position_of(text, saved.cursor);
             this.editor.update(cx, |e, cx| {
@@ -676,6 +709,27 @@ impl Workspace {
                 }
             },
         ));
+        // Memory in the status bar: re-read every 2 s, redraw on a 1 MB change.
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(2))
+                .await;
+            let now = crate::memory::resident_bytes();
+            let alive = this.update(cx, |this, cx| {
+                let moved = match (this.memory, now) {
+                    (Some(a), Some(b)) => a.abs_diff(b) >= 1 << 20,
+                    (a, b) => a != b,
+                };
+                if moved {
+                    this.memory = now;
+                    cx.notify();
+                }
+            });
+            if alive.is_err() {
+                break;
+            }
+        })
+        .detach();
         // Typing schedules an autosave; quitting saves right away.
         let editor = this.editor.clone();
         this._subscriptions.push(cx.subscribe_in(
@@ -732,6 +786,8 @@ impl Workspace {
             cursor,
             show_side: self.show_side,
             show_output: self.show_output,
+            side_width: Some(self.side_width),
+            output_height: Some(self.output_height),
         };
         if let Err(e) = state.save(&self.session_path) {
             self.info(Level::Warning, format!("Could not save the session: {e}"));
@@ -1243,6 +1299,105 @@ impl Workspace {
                 )
                 .into_any_element(),
         })
+    }
+
+    /// A panel edge was dragged: remember it (saved with the session).
+    pub(crate) fn panel_resized(
+        &mut self,
+        side: Option<f32>,
+        output: Option<f32>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(w) = side {
+            self.side_width = w.clamp(200., 520.);
+        }
+        if let Some(h) = output {
+            self.output_height = h.clamp(120., 900.);
+        }
+        self.save_session(cx);
+    }
+
+    // ---- result tabs --------------------------------------------------------------------
+
+    /// Shows another statement's result from the last run.
+    pub(crate) fn show_result(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix == self.shown_result || matches!(self.run, RunState::Running { .. }) {
+            return;
+        }
+        let Some(next) = self.result_tabs.get_mut(ix).and_then(|t| t.set.take()) else {
+            return;
+        };
+        let current = self.table.update(cx, |t, cx| {
+            let d = t.delegate_mut();
+            let current = d.take();
+            d.load(next);
+            t.refresh(cx);
+            current
+        });
+        if let Some(tab) = self.result_tabs.get_mut(self.shown_result) {
+            tab.set = Some(current);
+        }
+        self.shown_result = ix;
+        self.result_sql = self.result_tabs.get(ix).map(|t| t.sql.clone());
+        self.value_panel = None;
+        cx.notify();
+    }
+
+    /// Rows in a result tab (the shown one reads the grid).
+    fn result_tab_rows(&self, ix: usize, cx: &App) -> usize {
+        match self.result_tabs.get(ix).and_then(|t| t.set.as_ref()) {
+            Some(set) => set.rows.len(),
+            None => self.table.read(cx).delegate().result.rows.len(),
+        }
+    }
+
+    fn render_result_tabs(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.result_tabs.len() < 2 {
+            return None;
+        }
+        let running = matches!(self.run, RunState::Running { .. });
+        let mut strip = h_flex()
+            .id("result-tabs")
+            .h(px(30.))
+            .flex_shrink_0()
+            .px_2()
+            .gap_1()
+            .overflow_x_scroll()
+            .border_b_1()
+            .border_color(colors::border());
+        for (ix, tab) in self.result_tabs.iter().enumerate() {
+            let shown = ix == self.shown_result;
+            let rows = self.result_tab_rows(ix, cx);
+            strip = strip.child(
+                h_flex()
+                    .id(("result-tab", ix))
+                    .h(px(24.))
+                    .px_2()
+                    .gap_1p5()
+                    .flex_shrink_0()
+                    .rounded(px(4.))
+                    .text_size(px(ts::SMALL))
+                    .when(shown, |d| {
+                        d.bg(colors::bg_selected())
+                            .text_color(colors::text())
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!shown, |d| {
+                        d.text_color(colors::text_muted()).when(!running, |d| {
+                            d.cursor_pointer()
+                                .hover(|d| d.bg(colors::bg_elevated()).text_color(colors::text()))
+                        })
+                    })
+                    .child(format!("{}: {}", ix + 1, tab.name))
+                    .child(
+                        div()
+                            .text_color(colors::text_muted())
+                            .child(format!("[{}]", thousands(rows as u64))),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| this.show_result(ix, cx))),
+            );
+        }
+        Some(strip.into_any_element())
     }
 
     // ---- value viewer -----------------------------------------------------------------
@@ -2069,6 +2224,8 @@ impl Workspace {
             t.delegate_mut().reset(Vec::new());
             t.refresh(cx);
         });
+        self.result_tabs.clear();
+        self.shown_result = 0;
         self.run_index = 0;
         self.error_at = None;
         self.clear_error_marks(cx);
@@ -2140,10 +2297,32 @@ impl Workspace {
 
     fn on_run_event(&mut self, ev: RunEvent, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
-            RunEvent::Columns(cols) => self.table.update(cx, |t, cx| {
-                t.delegate_mut().reset(cols);
-                t.refresh(cx);
-            }),
+            RunEvent::Columns(cols) => {
+                // A new result: park the shown one in its tab, show the new one.
+                let sql = self
+                    .run_statements
+                    .get(self.run_index)
+                    .cloned()
+                    .unwrap_or_default();
+                let parked = self.table.update(cx, |t, cx| {
+                    let d = t.delegate_mut();
+                    let old = (!d.result.columns.is_empty()).then(|| d.take());
+                    d.reset(cols);
+                    t.refresh(cx);
+                    old
+                });
+                if let (Some(old), Some(tab)) =
+                    (parked, self.result_tabs.get_mut(self.shown_result))
+                {
+                    tab.set = Some(old);
+                }
+                self.result_tabs.push(ResultTab {
+                    name: source_table(&sql).unwrap_or_else(|| "result".into()),
+                    sql,
+                    set: None,
+                });
+                self.shown_result = self.result_tabs.len() - 1;
+            }
             RunEvent::Rows(rows) => self.table.update(cx, |t, cx| {
                 t.delegate_mut().push_rows(rows);
                 t.refresh(cx);
@@ -4196,6 +4375,7 @@ impl Workspace {
 
     fn render_output(&self, cx: &mut Context<Self>) -> impl IntoElement {
         // Built first: the tab closures below hold `cx`.
+        let result_tabs = self.render_result_tabs(cx);
         let value_panel = self
             .value_panel
             .as_ref()
@@ -4374,17 +4554,23 @@ impl Workspace {
                         mod_key()
                     )))
                     .into_any_element(),
-                _ => h_flex()
+                _ => v_flex()
                     .size_full()
+                    .children(result_tabs)
                     .child(
-                        div().flex_1().min_w_0().h_full().child(
-                            DataTable::new(&self.table)
-                                .small()
-                                .stripe(true)
-                                .bordered(false),
-                        ),
+                        h_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .child(
+                                div().flex_1().min_w_0().h_full().child(
+                                    DataTable::new(&self.table)
+                                        .small()
+                                        .stripe(true)
+                                        .bordered(false),
+                                ),
+                            )
+                            .children(value_panel),
                     )
-                    .children(value_panel)
                     .into_any_element(),
             },
             OutputTab::Messages => v_flex()
@@ -4670,6 +4856,18 @@ impl Workspace {
             })
             .child(div().flex_1())
             .child(div().text_color(colors::text_muted()).child(conn_text))
+            .when_some(self.memory, |d, bytes| {
+                d.child(
+                    div()
+                        .id("status-memory")
+                        .text_color(colors::text_muted())
+                        .child(crate::memory::human(bytes))
+                        .tooltip(|window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new("Memory used by Olvanthe")
+                                .build(window, cx)
+                        }),
+                )
+            })
     }
 
     /// The status bar's connection: open the tree, outline the row for a
@@ -4757,10 +4955,21 @@ impl Render for Workspace {
                     .child(
                         // Drag the edge to resize; Ctrl+B hides the side panel.
                         h_resizable("main-split")
+                            .on_resize({
+                                let ws = cx.entity().downgrade();
+                                move |state, _, cx| {
+                                    let first = state.read(cx).sizes().first().copied();
+                                    if let Some(w) = first.map(f32::from).filter(|w| *w > 0.) {
+                                        let _ = ws.update(cx, |this, cx| {
+                                            this.panel_resized(Some(w), None, cx)
+                                        });
+                                    }
+                                }
+                            })
                             .child(
                                 resizable_panel()
                                     .visible(self.show_side)
-                                    .size(px(280.))
+                                    .size(px(self.side_width))
                                     .size_range(px(200.)..px(520.))
                                     .fixed()
                                     .child(match self.side_view {
@@ -4782,6 +4991,24 @@ impl Render for Workspace {
                                         .child(
                                             // Drag the divider; Ctrl+J hides the output panel.
                                             v_resizable("editor-split")
+                                                .on_resize({
+                                                    let ws = cx.entity().downgrade();
+                                                    move |state, _, cx| {
+                                                        let last =
+                                                            state.read(cx).sizes().last().copied();
+                                                        if let Some(h) =
+                                                            last.map(f32::from).filter(|h| *h > 0.)
+                                                        {
+                                                            let _ = ws.update(cx, |this, cx| {
+                                                                this.panel_resized(
+                                                                    None,
+                                                                    Some(h),
+                                                                    cx,
+                                                                )
+                                                            });
+                                                        }
+                                                    }
+                                                })
                                                 .child(
                                                     resizable_panel().child(
                                                         match &active_terminal {
@@ -4805,7 +5032,7 @@ impl Render for Workspace {
                                                 .child(
                                                     resizable_panel()
                                                         .visible(self.show_output)
-                                                        .size(px(360.))
+                                                        .size(px(self.output_height))
                                                         .size_range(px(120.)..px(900.))
                                                         .fixed()
                                                         .child(self.render_output(cx)),

@@ -29,3 +29,6 @@ gpui = { package = "gpui-pre", version = "=0.3.12", features = ["test-support"] 
 tempfile = "3"
 # gpui test-support needs proptest; 1.12 wants an unreleased rand_xorshift 0.5.
 proptest = "=1.9.0"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }

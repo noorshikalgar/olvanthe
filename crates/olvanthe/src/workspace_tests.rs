@@ -1309,3 +1309,58 @@ fn export_streams_rows_to_a_file(cx: &mut TestAppContext) {
     assert!(!big.exists());
     assert!(!dir.path().join("big.json.part").exists());
 }
+
+// ---- result tabs ----------------------------------------------------------------------
+
+/// Run all keeps one result per statement that returns rows; switching
+/// shows each again, and Export follows the shown one.
+#[gpui::test]
+fn run_all_keeps_a_result_per_statement(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    wait(&mut f, "connected", |w| {
+        matches!(w.conn, ConnState::Connected { .. })
+    });
+    set_sql(
+        &mut f,
+        "select id from items;\nupdate items set name = name where id = 1;\nselect name from items where id < 3;\nselect 1 as x;",
+    );
+    f.cx.simulate_keystrokes("ctrl-shift-enter");
+    wait(&mut f, "all ran", |w| {
+        matches!(w.run, RunState::Done(_)) && w.result_tabs.len() == 3
+    });
+    f.ws.read_with(&f.cx, |w, _| {
+        let names: Vec<_> = w.result_tabs.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["items", "items", "result"]);
+        assert_eq!(w.shown_result, 2, "the last result shows first");
+    });
+    assert_eq!(rows(&f), 1);
+
+    f.ws.update(&mut f.cx, |w, cx| w.show_result(0, cx));
+    assert_eq!(rows(&f), 3);
+    f.ws.update(&mut f.cx, |w, cx| w.show_result(1, cx));
+    assert_eq!(rows(&f), 2);
+    f.ws.read_with(&f.cx, |w, cx| {
+        assert_eq!(w.result_tab_rows(0, cx), 3);
+        assert_eq!(w.result_tab_rows(2, cx), 1);
+        assert_eq!(
+            w.result_sql.as_deref(),
+            Some("select name from items where id < 3")
+        );
+    });
+}
+
+/// Dragged panel sizes are saved and come back after a restart.
+#[gpui::test]
+fn panel_sizes_survive_a_restart(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    f.ws.update(&mut f.cx, |w, cx| {
+        w.panel_resized(Some(333.), Some(5000.), cx)
+    });
+    let path = f.ws.read_with(&f.cx, |w, _| {
+        assert_eq!(w.output_height, 900., "kept inside its range");
+        w.session_path.clone()
+    });
+    let saved = olv_core::SessionState::load(&path);
+    assert_eq!(saved.side_width, Some(333.));
+    assert_eq!(saved.output_height, Some(900.));
+}

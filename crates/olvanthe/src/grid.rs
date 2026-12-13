@@ -21,6 +21,20 @@ impl ResultDelegate {
         self.widths.clear();
     }
 
+    /// Takes the result out (for another result tab), leaving it empty.
+    pub fn take(&mut self) -> ResultSet {
+        self.widths.clear();
+        std::mem::take(&mut self.result)
+    }
+
+    /// Shows a finished result again, sized from its first rows.
+    pub fn load(&mut self, result: ResultSet) {
+        self.result = result;
+        self.widths = (0..self.result.columns.len())
+            .map(|c| self.result.column_width(c, 7.4))
+            .collect();
+    }
+
     pub fn push_rows(&mut self, rows: Vec<Vec<Value>>) {
         let first_batch = self.result.rows.is_empty();
         self.result.push_rows(rows);
