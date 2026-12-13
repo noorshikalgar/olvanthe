@@ -57,10 +57,15 @@ pub fn apply(theme: ThemeChoice, cx: &mut App) {
 
 /// Font sizes (design rules: nothing below 12.5 px).
 pub mod type_scale {
-    /// Captions, footers, badges, hints: the smallest text allowed.
-    pub const SMALL: f32 = 12.5;
-    /// Body text, lists, buttons.
-    pub const BODY: f32 = 13.0;
+    /// Captions, footers, badges, hints, shortcut labels.
+    pub const SMALL: f32 = 13.0;
+    /// Body text, lists, buttons: the same size the kit draws its
+    /// buttons, menus and inputs at, so nothing looks heavier than the rest.
+    pub const BODY: f32 = 14.0;
+    /// SQL, grid cells, values: monospace reads large, so one step down.
+    pub const MONO: f32 = 13.0;
+    /// Dialog and panel titles.
+    pub const TITLE: f32 = 16.0;
 }
 
 macro_rules! tokens {
@@ -124,6 +129,9 @@ pub fn prod_tint() -> Rgba {
 /// Points the component theme at our tokens, so primary buttons, focus
 /// rings, selections and panel backgrounds match.
 pub fn apply_to_theme(theme: &mut Theme) {
+    theme.font_family = crate::fonts::UI.into();
+    theme.mono_font_family = crate::fonts::mono();
+    theme.mono_font_size = gpui_kit::px(type_scale::MONO);
     let accent_now: gpui_kit::Hsla = accent().into();
     let c = &mut theme.colors;
     c.primary = accent_now;

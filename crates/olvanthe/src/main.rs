@@ -8,6 +8,7 @@ mod colors;
 mod completion;
 mod conn_url;
 mod demo;
+mod fonts;
 mod grid;
 mod icons;
 mod io;
@@ -30,6 +31,7 @@ fn main() {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            fonts::load(cx);
             colors::apply(settings.theme, cx);
             actions::bind_keys(cx);
             workspace::install_tooltip_timing(cx);

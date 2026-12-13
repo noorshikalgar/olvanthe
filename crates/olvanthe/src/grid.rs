@@ -31,7 +31,7 @@ impl ResultDelegate {
     pub fn load(&mut self, result: ResultSet) {
         self.result = result;
         self.widths = (0..self.result.columns.len())
-            .map(|c| self.result.column_width(c, 7.4))
+            .map(|c| self.result.column_width(c, MONO_ADVANCE))
             .collect();
     }
 
@@ -41,11 +41,15 @@ impl ResultDelegate {
         if first_batch {
             // Size columns from the first rows; later batches keep the widths.
             self.widths = (0..self.result.columns.len())
-                .map(|c| self.result.column_width(c, 7.4))
+                .map(|c| self.result.column_width(c, MONO_ADVANCE))
                 .collect();
         }
     }
 }
+
+/// Width of one monospace character at the grid size (0.6 em at 13 px),
+/// for sizing columns from their text.
+pub const MONO_ADVANCE: f32 = 7.8;
 
 impl TableDelegate for ResultDelegate {
     fn columns_count(&self, _: &App) -> usize {
@@ -85,11 +89,32 @@ impl TableDelegate for ResultDelegate {
             .overflow_hidden()
             .text_ellipsis()
             .whitespace_nowrap()
-            .font_family("JetBrains Mono")
-            .text_size(px(ts::SMALL))
-            .when(numeric, |d| d.text_right())
+            .font_family(crate::fonts::mono())
+            .text_size(px(ts::MONO))
+            // Right-aligned numbers keep clear of the next column's text.
+            .when(numeric, |d| d.text_right().pr_1())
             .when(is_null, |d| d.italic().text_color(colors::text_muted()))
             .child(text)
+    }
+
+    /// Column names in the UI font, one step quieter than the data.
+    fn render_th(
+        &mut self,
+        col_ix: usize,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let c = &self.result.columns[col_ix];
+        div()
+            .w_full()
+            .overflow_hidden()
+            .text_ellipsis()
+            .whitespace_nowrap()
+            .text_size(px(ts::SMALL))
+            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+            .text_color(colors::text_soft())
+            .when(c.numeric, |d| d.text_right().pr_1())
+            .child(c.name.clone())
     }
 
     fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<SharedString> {

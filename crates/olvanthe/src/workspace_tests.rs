@@ -1452,6 +1452,64 @@ fn pasting_a_url_fills_the_dialog(cx: &mut TestAppContext) {
     assert!(editor_has_focus(&mut f), "the caret is back in the editor");
 }
 
+/// While the dialog is open, nothing behind it takes the mouse: a stray
+/// click on the editor must not pull the caret out of the dialog (the
+/// next keys would land in the SQL), and must not lose what was typed.
+#[gpui::test]
+fn clicks_behind_the_dialog_do_nothing(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    f.cx.simulate_keystrokes("ctrl-n");
+    f.cx.simulate_input("db.lan");
+    f.cx.run_until_parked();
+    let editor = f.cx.debug_bounds("editor").expect("editor");
+    let dialog = f.cx.debug_bounds("conn-dialog").expect("dialog");
+    // A point on the editor that the dialog does not cover.
+    let spot = gpui::point(
+        editor.origin.x + gpui::px(8.),
+        editor.origin.y + gpui::px(8.),
+    );
+    assert!(
+        !dialog.contains(&spot),
+        "test needs a spot outside the dialog"
+    );
+    f.cx.simulate_mouse_down(spot, gpui::MouseButton::Left, gpui::Modifiers::none());
+    f.cx.simulate_mouse_up(spot, gpui::MouseButton::Left, gpui::Modifiers::none());
+    f.cx.run_until_parked();
+    assert!(on_screen(&mut f, "form-save"), "the dialog stays");
+    assert!(
+        !editor_has_focus(&mut f),
+        "the editor did not take the caret"
+    );
+    f.cx.simulate_input("x");
+    f.cx.run_until_parked();
+    assert_eq!(
+        input_text(&f, |f| &f.url),
+        "db.lanx",
+        "typing still goes to the dialog"
+    );
+}
+
+/// The empty Name field shows the name the connection will get, and
+/// keeps up as the user types the host and database.
+#[gpui::test]
+fn the_name_hint_follows_the_fields(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    f.cx.simulate_keystrokes("ctrl-n");
+    f.cx.run_until_parked();
+    let hint = |f: &Fixture| {
+        f.ws.read_with(&f.cx, |w, cx| {
+            let form = w.form.as_ref().expect("dialog open");
+            form.name.read(cx).presentation().placeholder().to_string()
+        })
+    };
+    assert_eq!(hint(&f), "postgres on localhost");
+    f.cx.simulate_input("mysql://root@10.0.0.9/shop");
+    f.cx.run_until_parked();
+    assert_eq!(hint(&f), "shop on 10.0.0.9");
+    click(&mut f, "eng-sqlite");
+    assert_eq!(hint(&f), "Named after the file if left empty");
+}
+
 fn editor_has_focus(f: &mut Fixture) -> bool {
     let editor = f.ws.read_with(&f.cx, |w, _| w.doc.editor.clone());
     f.cx.update(|window, cx| gpui::Focusable::focus_handle(editor.read(cx), cx).is_focused(window))
