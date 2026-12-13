@@ -174,6 +174,10 @@ pub struct Workspace {
     form: Option<ConnectionForm>,
     show_side: bool,
     side_view: SideView,
+    /// Per terminal tab: origin and pin, keyed by the view's entity.
+    term_info: HashMap<EntityId, TermInfo>,
+    /// Most recently closed last.
+    closed_tabs: Vec<(TermOrigin, String)>,
     /// Every statement that ran, kept across restarts (history.jsonl).
     history: olv_core::History,
     history_search: Entity<InputState>,
@@ -318,6 +322,25 @@ enum MainTab {
     Terminal(Entity<TerminalView>),
 }
 
+/// How a terminal tab was opened, so a closed one can be opened again.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum TermOrigin {
+    /// The default local shell.
+    Shell,
+    /// A connection's own CLI (psql, mysql, sqlite3).
+    Cli(Uuid),
+    /// A shell on a saved SSH host.
+    Ssh(Uuid),
+}
+
+pub(crate) struct TermInfo {
+    pub(crate) origin: TermOrigin,
+    pub(crate) pinned: bool,
+}
+
+/// Closed tabs remembered for Reopen.
+const CLOSED_TABS: usize = 20;
+
 /// Where new terminals start: the user's home folder.
 fn dirs_home() -> Option<std::path::PathBuf> {
     std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(Into::into)
@@ -426,6 +449,8 @@ impl Workspace {
             save_task: None,
             _subscriptions: Vec::new(),
             side_view: SideView::Connections,
+            term_info: HashMap::new(),
+            closed_tabs: Vec::new(),
             history: olv_core::History::memory(),
             history_search: cx.new(|cx| {
                 InputState::new(window, cx).placeholder("Search history: words in any order")
@@ -1673,6 +1698,79 @@ fn connection_menu(
     }
 }
 
+/// Right-click on a tab. The SQL tab (`tab` None) only offers Reopen and
+/// Close others.
+fn tab_menu(
+    ws: WeakEntity<Workspace>,
+    tab: Option<EntityId>,
+    pinned: bool,
+    last_closed: Option<String>,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _, _| {
+        let on = |f: fn(&mut Workspace, Option<EntityId>, &mut Window, &mut Context<Workspace>)| {
+            let ws = ws.clone();
+            move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                let _ = ws.update(cx, |this, cx| f(this, tab, window, cx));
+            }
+        };
+        let mut menu = menu;
+        if tab.is_some() {
+            menu = menu
+                .item(
+                    PopupMenuItem::new(if pinned { "Unpin tab" } else { "Pin tab" })
+                        .icon(if pinned {
+                            icons::pin_off()
+                        } else {
+                            icons::pin()
+                        })
+                        .on_click(on(|this, tab, _, cx| {
+                            if let Some(id) = tab {
+                                this.toggle_pin(id, cx);
+                            }
+                        })),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new("Close")
+                        .icon(icons::close())
+                        .action(Box::new(CloseTab))
+                        .on_click(on(|this, tab, window, cx| {
+                            if let Some(ix) = tab.and_then(|id| this.tab_index(id)) {
+                                this.close_tab(ix, window, cx);
+                            }
+                        })),
+                );
+        }
+        menu.item(
+            PopupMenuItem::new("Close others")
+                .icon(icons::close_others())
+                .on_click(on(|this, tab, window, cx| {
+                    this.close_other_tabs(tab, window, cx)
+                })),
+        )
+        .item(
+            PopupMenuItem::new("Close to the right")
+                .icon(icons::close_right())
+                .on_click(on(|this, tab, window, cx| {
+                    this.close_tabs_to_right(tab, window, cx)
+                })),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new(match &last_closed {
+                Some(t) => format!("Reopen \"{t}\""),
+                None => "Reopen closed tab".into(),
+            })
+            .icon(icons::reopen())
+            .action(Box::new(ReopenClosedTab))
+            .disabled(last_closed.is_none())
+            .on_click(on(|this, _, window, cx| {
+                this.reopen_closed_tab(&ReopenClosedTab, window, cx)
+            })),
+        )
+    }
+}
+
 /// Linear-style tooltips: the first one waits, but once a tooltip is up the
 /// next button's shows at once, because the user is clearly exploring. The
 /// kit implements the switch; we give it a grace long enough to cross a gap.
@@ -2667,6 +2765,14 @@ impl Workspace {
                 MainTab::Query => icons::sql_file(),
                 MainTab::Terminal(_) => icons::terminal(),
             };
+            let pinned = self.is_pinned(ix);
+            let tab_id = self.tab_id(ix);
+            let menu = tab_menu(
+                cx.entity().downgrade(),
+                tab_id,
+                pinned,
+                self.closed_tabs.last().map(|(_, t)| t.clone()),
+            );
             bar = bar.child(
                 h_flex()
                     .id(("tab", ix))
@@ -2695,7 +2801,22 @@ impl Workspace {
                     }))
                     .child(icon.size(px(13.)))
                     .child(div().max_w(px(220.)).truncate().child(label))
-                    .when(closable, |d| {
+                    .when(pinned, |d| {
+                        d.child(
+                            Button::new(("unpin-tab", ix))
+                                .ghost()
+                                .xsmall()
+                                .icon(icons::pin())
+                                .tooltip("Pinned: click to unpin")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if let Some(id) = tab_id {
+                                        this.toggle_pin(id, cx);
+                                    }
+                                })),
+                        )
+                    })
+                    .when(closable && !pinned, |d| {
                         d.child(
                             Button::new(("close-tab", ix))
                                 .ghost()
@@ -2707,9 +2828,45 @@ impl Workspace {
                                 ),
                         )
                     })
-                    .on_click(cx.listener(move |this, _, w, cx| this.activate_tab(ix, w, cx))),
+                    .on_click(cx.listener(move |this, _, w, cx| this.activate_tab(ix, w, cx)))
+                    .context_menu(menu),
             );
         }
+        // Every tab in one list, for when they no longer fit.
+        let ws = cx.entity().downgrade();
+        let all: Vec<(usize, String, bool)> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(ix, t)| {
+                let label = match t {
+                    MainTab::Query => "query.sql".to_owned(),
+                    MainTab::Terminal(t) => t.read(cx).title.clone(),
+                };
+                (ix, label, ix == self.active_tab)
+            })
+            .collect();
+        let bar = bar.when(self.tabs.len() > 1, |bar| {
+            bar.child(
+                Button::new("all-tabs")
+                    .ghost()
+                    .small()
+                    .icon(icons::chevron_down())
+                    .tooltip("All tabs")
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for (ix, label, active) in all.clone() {
+                            let ws = ws.clone();
+                            menu = menu.item(PopupMenuItem::new(label).checked(active).on_click(
+                                move |_, window, cx| {
+                                    let _ =
+                                        ws.update(cx, |this, cx| this.activate_tab(ix, window, cx));
+                                },
+                            ));
+                        }
+                        menu
+                    }),
+            )
+        });
         bar.child(
             Button::new("new-terminal")
                 .ghost()
@@ -2743,6 +2900,13 @@ impl Workspace {
     ) {
         let view = cx.new(|cx| TerminalView::new(title, opts, window, cx));
         cx.observe(&view, |_, _, cx| cx.notify()).detach();
+        self.term_info.insert(
+            view.entity_id(),
+            TermInfo {
+                origin: TermOrigin::Shell,
+                pinned: false,
+            },
+        );
         self.tabs.push(MainTab::Terminal(view));
         self.activate_tab(self.tabs.len() - 1, window, cx);
     }
@@ -2763,8 +2927,15 @@ impl Workspace {
     }
 
     fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.tabs.get(ix), Some(MainTab::Terminal(_))) {
+        let Some(MainTab::Terminal(t)) = self.tabs.get(ix) else {
             return; // the SQL tab stays
+        };
+        let title = t.read(cx).title.clone();
+        if let Some(info) = self.term_info.remove(&t.entity_id()) {
+            self.closed_tabs.push((info.origin, title));
+            if self.closed_tabs.len() > CLOSED_TABS {
+                self.closed_tabs.remove(0);
+            }
         }
         self.tabs.remove(ix);
         let next = if self.active_tab >= ix {
@@ -2773,6 +2944,112 @@ impl Workspace {
             self.active_tab
         };
         self.activate_tab(next.min(self.tabs.len() - 1), window, cx);
+    }
+
+    fn tab_id(&self, ix: usize) -> Option<EntityId> {
+        match self.tabs.get(ix)? {
+            MainTab::Terminal(t) => Some(t.entity_id()),
+            MainTab::Query => None,
+        }
+    }
+
+    fn tab_index(&self, id: EntityId) -> Option<usize> {
+        (0..self.tabs.len()).find(|&ix| self.tab_id(ix) == Some(id))
+    }
+
+    pub(crate) fn is_pinned(&self, ix: usize) -> bool {
+        self.tab_id(ix)
+            .and_then(|id| self.term_info.get(&id))
+            .is_some_and(|i| i.pinned)
+    }
+
+    /// Pinned tabs sit together right after the SQL tab, in pin order.
+    pub(crate) fn toggle_pin(&mut self, id: EntityId, cx: &mut Context<Self>) {
+        let Some(ix) = self.tab_index(id) else { return };
+        let active = self.tab_id(self.active_tab);
+        let Some(info) = self.term_info.get_mut(&id) else {
+            return;
+        };
+        info.pinned = !info.pinned;
+        // Pinning joins the end of the pinned group; unpinning makes it the
+        // first unpinned tab.
+        let tab = self.tabs.remove(ix);
+        let others_pinned = (0..self.tabs.len())
+            .filter(|&i| self.is_pinned(i))
+            .count();
+        self.tabs.insert(1 + others_pinned, tab);
+        self.active_tab = match active {
+            Some(a) => self.tab_index(a).unwrap_or(0),
+            None => 0,
+        };
+        cx.notify();
+    }
+
+    fn close_by_ids(&mut self, ids: Vec<EntityId>, window: &mut Window, cx: &mut Context<Self>) {
+        for id in ids {
+            if let Some(ix) = self.tab_index(id) {
+                self.close_tab(ix, window, cx);
+            }
+        }
+    }
+
+    /// Closes every unpinned terminal but this one.
+    pub(crate) fn close_other_tabs(
+        &mut self,
+        keep: Option<EntityId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ids = (0..self.tabs.len())
+            .filter(|&i| !self.is_pinned(i))
+            .filter_map(|i| self.tab_id(i))
+            .filter(|id| Some(*id) != keep)
+            .collect();
+        self.close_by_ids(ids, window, cx);
+        if let Some(ix) = keep.and_then(|k| self.tab_index(k)) {
+            self.activate_tab(ix, window, cx);
+        }
+    }
+
+    /// Closes the unpinned terminals right of this tab.
+    pub(crate) fn close_tabs_to_right(
+        &mut self,
+        of: Option<EntityId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let from = of.and_then(|id| self.tab_index(id)).unwrap_or(0);
+        let ids = (from + 1..self.tabs.len())
+            .filter(|&i| !self.is_pinned(i))
+            .filter_map(|i| self.tab_id(i))
+            .collect();
+        self.close_by_ids(ids, window, cx);
+    }
+
+    /// Opens the last closed terminal again, the same way it was opened.
+    pub(crate) fn reopen_closed_tab(
+        &mut self,
+        _: &ReopenClosedTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((origin, title)) = self.closed_tabs.pop() else {
+            self.info(Level::Info, "No closed tabs to reopen.");
+            cx.notify();
+            return;
+        };
+        match origin {
+            TermOrigin::Shell => self.new_terminal(&NewTerminal, window, cx),
+            TermOrigin::Cli(id) | TermOrigin::Ssh(id) if self.store.get(id).is_none() => {
+                self.info(
+                    Level::Warning,
+                    format!("Cannot reopen \"{title}\": its connection was deleted."),
+                );
+                cx.notify();
+            }
+            TermOrigin::Cli(id) => self.open_cli_for(id, window, cx),
+            TermOrigin::Ssh(id) => self.open_ssh_terminal(id, window, cx),
+        }
     }
 
     // ---- connection actions (menu and shortcuts) --------------------------
@@ -2797,6 +3074,13 @@ impl Workspace {
         let title = format!("{} · ssh", config.name);
         let view = cx.new(|cx| TerminalView::from_terminal(title, Ok(terminal), window, cx));
         cx.observe(&view, |_, _, cx| cx.notify()).detach();
+        self.term_info.insert(
+            view.entity_id(),
+            TermInfo {
+                origin: TermOrigin::Ssh(id),
+                pinned: false,
+            },
+        );
         self.tabs.push(MainTab::Terminal(view));
         let n = self.tabs.len() - 1;
         self.activate_tab(n, window, cx);
@@ -2823,7 +3107,14 @@ impl Workspace {
         }
         let password = self.secrets.get(id).ok().flatten();
         match cli::command_for(&config, password.as_deref(), cli::find_on_path) {
-            Ok((title, opts)) => self.open_terminal(title, opts, window, cx),
+            Ok((title, opts)) => {
+                self.open_terminal(title, opts, window, cx);
+                if let Some(MainTab::Terminal(t)) = self.tabs.last() {
+                    if let Some(info) = self.term_info.get_mut(&t.entity_id()) {
+                        info.origin = TermOrigin::Cli(id);
+                    }
+                }
+            }
             Err(e) => {
                 self.info(Level::Warning, e.to_string());
                 self.output_tab = OutputTab::Messages;
@@ -3503,6 +3794,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_theme))
             .on_action(cx.listener(Self::new_terminal))
             .on_action(cx.listener(Self::close_active_tab))
+            .on_action(cx.listener(Self::reopen_closed_tab))
             .on_action(cx.listener(Self::next_tab))
             .on_action(cx.listener(Self::open_in_terminal))
             .on_action(cx.listener(Self::reconnect))

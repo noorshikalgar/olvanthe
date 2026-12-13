@@ -1014,3 +1014,54 @@ fn history_keeps_what_ran(cx: &mut TestAppContext) {
     f.cx.update(|window, cx| f.ws.update(cx, |w, cx| w.show_history(window, cx)));
     f.ws.read_with(&f.cx, |w, _| assert!(!w.show_side));
 }
+
+// ---- tabs ---------------------------------------------------------------------------
+
+fn tab_ids(f: &Fixture) -> Vec<Option<gpui::EntityId>> {
+    f.ws.read_with(&f.cx, |w, _| (0..w.tabs.len()).map(|i| w.tab_id(i)).collect())
+}
+
+/// Pinned tabs move next to the SQL tab and survive "close others / to the
+/// right"; closed terminals come back with Reopen (also Ctrl+Alt+T).
+#[gpui::test]
+fn tabs_pin_close_others_and_reopen(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let t1 = open_cmd(&mut f).entity_id();
+    let t2 = open_cmd(&mut f).entity_id();
+    let t3 = open_cmd(&mut f).entity_id();
+    assert_eq!(tab_ids(&f), [None, Some(t1), Some(t2), Some(t3)]);
+
+    f.cx.update(|_, cx| f.ws.update(cx, |w, cx| w.toggle_pin(t3, cx)));
+    assert_eq!(tab_ids(&f), [None, Some(t3), Some(t1), Some(t2)]);
+    f.ws.read_with(&f.cx, |w, _| {
+        assert!(w.is_pinned(1));
+        assert_eq!(w.tab_id(w.active_tab), Some(t3), "the active tab moves with its pin");
+    });
+
+    f.cx.update(|window, cx| {
+        f.ws.update(cx, |w, cx| w.close_other_tabs(Some(t1), window, cx))
+    });
+    assert_eq!(tab_ids(&f), [None, Some(t3), Some(t1)], "pinned tabs stay");
+    f.ws.read_with(&f.cx, |w, _| {
+        assert_eq!(w.closed_tabs.len(), 1);
+        assert_eq!(w.tab_id(w.active_tab), Some(t1));
+    });
+
+    // Reopen from the SQL tab with the shortcut.
+    f.cx.update(|window, cx| f.ws.update(cx, |w, cx| w.activate_tab(0, window, cx)));
+    f.cx.simulate_keystrokes("ctrl-alt-t");
+    f.ws.read_with(&f.cx, |w, _| {
+        assert_eq!(w.tabs.len(), 4);
+        assert!(w.closed_tabs.is_empty());
+        assert_eq!(w.active_tab, 3, "the reopened tab is focused");
+    });
+
+    // From the SQL tab, "close to the right" leaves only pinned tabs.
+    f.cx.update(|window, cx| {
+        f.ws.update(cx, |w, cx| w.close_tabs_to_right(None, window, cx))
+    });
+    assert_eq!(tab_ids(&f), [None, Some(t3)]);
+
+    f.cx.update(|_, cx| f.ws.update(cx, |w, cx| w.toggle_pin(t3, cx)));
+    f.ws.read_with(&f.cx, |w, _| assert!(!w.is_pinned(1)));
+}
