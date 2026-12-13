@@ -48,6 +48,8 @@ icons! {
     error => "circle-x",
     ok_mark => "circle-check",
     pin => "pin",
+    wrap => "wrap-text",
+    value => "panel-right-open",
     pin_off => "pin-off",
     reopen => "rotate-ccw",
     close_others => "copy-x",

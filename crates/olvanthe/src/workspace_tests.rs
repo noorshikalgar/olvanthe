@@ -1147,3 +1147,52 @@ fn palette_runs_commands(cx: &mut TestAppContext) {
         assert!(w.show_side);
     });
 }
+
+// ---- value viewer ------------------------------------------------------------------
+
+fn emit(f: &mut Fixture, ev: gpui_kit::component::table::TableEvent) {
+    let table = f.ws.read_with(&f.cx, |w, _| w.table.clone());
+    f.cx.update(|_, cx| table.update(cx, |_, cx| cx.emit(ev)));
+    f.cx.run_until_parked();
+}
+
+/// Double-click opens a cell in full; the viewer follows the selection,
+/// picks JSON for JSON, and Copy takes the whole value.
+#[gpui::test]
+fn value_viewer_shows_a_cell_in_full(cx: &mut TestAppContext) {
+    use crate::value_view::Mode;
+    use gpui_kit::component::table::TableEvent;
+    let mut f = setup(cx, Environment::Local);
+    wait(&mut f, "connected", |w| {
+        matches!(w.conn, ConnState::Connected { .. })
+    });
+    set_sql(
+        &mut f,
+        r#"select name, '{"tags":["a","b"],"n":1}' as meta from items order by id;"#,
+    );
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "rows", |w| finished(w));
+
+    emit(&mut f, TableEvent::DoubleClickedCell(1, 0));
+    f.ws.read_with(&f.cx, |w, _| {
+        let p = w.value_panel.as_ref().expect("viewer open");
+        assert_eq!((p.row, p.col, p.mode), (1, 0, Mode::Text));
+    });
+
+    emit(&mut f, TableEvent::SelectCell(2, 1));
+    f.ws.read_with(&f.cx, |w, _| {
+        let p = w.value_panel.as_ref().unwrap();
+        assert_eq!((p.row, p.col, p.mode), (2, 1, Mode::Json));
+    });
+
+    f.cx.update(|_, cx| f.ws.update(cx, |w, cx| w.copy_value(cx)));
+    let copied = f.cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+    assert_eq!(
+        copied.as_deref(),
+        Some("{\n  \"tags\": [\n    \"a\",\n    \"b\"\n  ],\n  \"n\": 1\n}")
+    );
+
+    // The palette command closes it again.
+    f.cx.update(|window, cx| f.ws.update(cx, |w, cx| w.show_value(&crate::actions::ShowValue, window, cx)));
+    assert!(f.ws.read_with(&f.cx, |w, _| w.value_panel.is_none()));
+}

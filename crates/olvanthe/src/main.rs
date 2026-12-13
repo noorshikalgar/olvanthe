@@ -13,6 +13,7 @@ mod io;
 mod runtime;
 mod ssh;
 mod terminal_view;
+mod value_view;
 mod workspace;
 
 use gpui_kit::*;

@@ -27,6 +27,7 @@ actions!(
         ConfirmDanger,
         CancelDanger,
         ShowHistory,
+        ShowValue,
         OpenCommandPalette,
         PaletteUp,
         PaletteDown,

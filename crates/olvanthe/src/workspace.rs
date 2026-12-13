@@ -13,7 +13,7 @@ use gpui_kit::component::input::{
     InputState, RangeDecoration, RangeDecorationCollection, RangeDecorationStyle,
 };
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
-use gpui_kit::component::table::{DataTable, TableState};
+use gpui_kit::component::table::{DataTable, TableEvent, TableState};
 use gpui_kit::component::{
     h_flex, h_resizable, resizable_panel, v_flex, v_resizable, Disableable, Icon, Sizable, TitleBar,
 };
@@ -172,6 +172,7 @@ pub struct Workspace {
     tx_since: Option<Instant>,
     pending: Option<PendingDanger>,
     pub(crate) palette: Option<Palette>,
+    pub(crate) value_panel: Option<ValuePanel>,
     form: Option<ConnectionForm>,
     show_side: bool,
     side_view: SideView,
@@ -355,6 +356,7 @@ pub(crate) fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ),
         ("Focus SQL editor", Box::new(FocusEditor)),
         ("Show query history", Box::new(ShowHistory)),
+        ("Show cell value (JSON, hex)", Box::new(ShowValue)),
         ("Show or hide connections panel", Box::new(ToggleSidePanel)),
         ("Show or hide output panel", Box::new(ToggleOutputPanel)),
         ("New connection", Box::new(NewConnection)),
@@ -390,6 +392,14 @@ pub(crate) fn palette_matches(query: &str) -> Vec<usize> {
         .collect();
     hits.sort();
     hits.into_iter().map(|(_, i)| i).collect()
+}
+
+/// The value viewer beside the grid: one cell in full.
+pub(crate) struct ValuePanel {
+    pub(crate) row: usize,
+    pub(crate) col: usize,
+    pub(crate) mode: crate::value_view::Mode,
+    pub(crate) wrap: bool,
 }
 
 pub(crate) struct Palette {
@@ -453,7 +463,11 @@ impl Workspace {
                      order by o.id;\n",
                 )
         });
-        let table = cx.new(|cx| TableState::new(ResultDelegate::default(), window, cx));
+        let table = cx.new(|cx| {
+            TableState::new(ResultDelegate::default(), window, cx)
+                .cell_selectable(true)
+                .row_header(false)
+        });
         let (target_mark, flash_mark) = editor.update(cx, |e, cx| {
             (
                 e.create_gutter_decorations_collection(Vec::new(), cx),
@@ -512,6 +526,7 @@ impl Workspace {
             _subscriptions: Vec::new(),
             side_view: SideView::Connections,
             palette: None,
+            value_panel: None,
             term_info: HashMap::new(),
             closed_tabs: Vec::new(),
             history: olv_core::History::memory(),
@@ -546,6 +561,19 @@ impl Workspace {
                 e.set_cursor_position(cursor, window, cx);
             });
         }
+        let table = this.table.clone();
+        this._subscriptions.push(cx.subscribe_in(
+            &table,
+            window,
+            |this, _, ev: &TableEvent, _, cx| match ev {
+                TableEvent::DoubleClickedCell(r, c) => this.show_value_at(*r, *c, cx),
+                // The open viewer follows the selection.
+                TableEvent::SelectCell(r, c) if this.value_panel.is_some() => {
+                    this.show_value_at(*r, *c, cx)
+                }
+                _ => {}
+            },
+        ));
         let search = this.history_search.clone();
         this._subscriptions.push(cx.subscribe_in(
             &search,
@@ -801,6 +829,181 @@ impl Workspace {
         if let Err(e) = self.history.record(entry) {
             self.info(Level::Warning, format!("Could not save query history: {e}"));
         }
+    }
+
+    // ---- value viewer -----------------------------------------------------------------
+
+    fn cell_value(&self, row: usize, col: usize, cx: &App) -> Option<Value> {
+        self.table
+            .read(cx)
+            .delegate()
+            .result
+            .value(row, col)
+            .cloned()
+    }
+
+    /// Opens (or moves) the value viewer to a cell, in the mode that suits it.
+    pub(crate) fn show_value_at(&mut self, row: usize, col: usize, cx: &mut Context<Self>) {
+        let Some(v) = self.cell_value(row, col, cx) else {
+            return;
+        };
+        let wrap = self.value_panel.as_ref().is_none_or(|p| p.wrap);
+        self.value_panel = Some(ValuePanel {
+            row,
+            col,
+            mode: crate::value_view::default_mode(&v),
+            wrap,
+        });
+        cx.notify();
+    }
+
+    fn show_value(&mut self, _: &ShowValue, _: &mut Window, cx: &mut Context<Self>) {
+        if self.value_panel.take().is_some() {
+            return cx.notify();
+        }
+        let (r, c) = self.table.read(cx).selected_cell().unwrap_or((0, 0));
+        self.output_tab = OutputTab::Results;
+        self.show_output = true;
+        self.show_value_at(r, c, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn copy_value(&mut self, cx: &mut Context<Self>) {
+        let Some(p) = &self.value_panel else { return };
+        let Some(v) = self.cell_value(p.row, p.col, cx) else {
+            return;
+        };
+        let text = crate::value_view::copy_text(&v, p.mode);
+        let n = text.chars().count();
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.info(Level::Info, format!("Copied the value ({n} characters)."));
+        cx.notify();
+    }
+
+    fn render_value_panel(&self, p: &ValuePanel, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::value_view::{self as vv, Mode};
+        let value = self.cell_value(p.row, p.col, cx);
+        let column = self
+            .table
+            .read(cx)
+            .delegate()
+            .result
+            .columns
+            .get(p.col)
+            .map(|c| c.name.clone())
+            .unwrap_or_default();
+        let mode_btn = |m: Mode| {
+            Button::new(SharedString::from(format!("vv-{}", m.label())))
+                .xsmall()
+                .label(m.label())
+                .when(p.mode == m, |b| b.primary())
+                .when(p.mode != m, |b| b.ghost())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(p) = &mut this.value_panel {
+                        p.mode = m;
+                    }
+                    cx.notify();
+                }))
+        };
+        let modes = value.as_ref().map(vv::modes).unwrap_or_default();
+        let (text, cut) = match &value {
+            Some(v) => vv::render(v, p.mode),
+            None => ("This cell is not in the current result.".into(), false),
+        };
+        let null = matches!(value, Some(Value::Null));
+
+        v_flex()
+            .w(px(400.))
+            .h_full()
+            .flex_shrink_0()
+            .border_l_1()
+            .border_color(colors::border())
+            .bg(colors::bg_panel())
+            .child(
+                h_flex()
+                    .h(px(34.))
+                    .pl_3()
+                    .pr_1()
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(colors::border())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(ts::SMALL))
+                            .child(format!("{column} · row {}", p.row + 1)),
+                    )
+                    .children(modes.into_iter().map(mode_btn))
+                    .child(
+                        Button::new("vv-wrap")
+                            .xsmall()
+                            .icon(icons::wrap())
+                            .when(p.wrap, |b| b.primary())
+                            .when(!p.wrap, |b| b.ghost())
+                            .tooltip(if p.wrap {
+                                "Wrap lines: on"
+                            } else {
+                                "Wrap lines: off"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(p) = &mut this.value_panel {
+                                    p.wrap = !p.wrap;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("vv-copy")
+                            .ghost()
+                            .xsmall()
+                            .icon(icons::copy())
+                            .tooltip("Copy the whole value")
+                            .on_click(cx.listener(|this, _, _, cx| this.copy_value(cx))),
+                    )
+                    .child(
+                        Button::new("vv-close")
+                            .ghost()
+                            .xsmall()
+                            .icon(icons::close())
+                            .tooltip("Close value viewer")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.value_panel = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .id("vv-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .p_3()
+                    .overflow_y_scroll()
+                    .when(!p.wrap, |d| d.overflow_x_scroll())
+                    .font_family("JetBrains Mono")
+                    .text_size(px(ts::SMALL))
+                    .when(null, |d| d.italic().text_color(colors::text_muted()))
+                    .child(
+                        div()
+                            .when(!p.wrap, |d| d.whitespace_nowrap())
+                            .when(p.wrap, |d| d.whitespace_normal())
+                            .child(text),
+                    ),
+            )
+            .when(cut, |d| {
+                d.child(
+                    div()
+                        .px_3()
+                        .py_1p5()
+                        .border_t_1()
+                        .border_color(colors::border())
+                        .child(small_text(
+                            "Showing the start only. Copy takes the whole value.",
+                        )),
+                )
+            })
     }
 
     // ---- command palette ------------------------------------------------------------
@@ -3581,6 +3784,24 @@ impl Workspace {
     }
 
     fn render_output(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        // Built first: the tab closures below hold `cx`.
+        let value_panel = self
+            .value_panel
+            .as_ref()
+            .map(|p| self.render_value_panel(p, cx).into_any_element());
+        let has_rows = !self.table.read(cx).delegate().result.rows.is_empty();
+        let value_btn = (has_rows && self.output_tab == OutputTab::Results).then(|| {
+            Button::new("show-value")
+                .xsmall()
+                .icon(icons::value())
+                .label("Value")
+                .when(self.value_panel.is_some(), |b| b.primary())
+                .when(self.value_panel.is_none(), |b| b.ghost())
+                .tooltip(
+                    "Show the selected cell in full: text, JSON or hex (or double-click a cell)",
+                )
+                .on_click(cx.listener(|this, _, w, cx| this.show_value(&ShowValue, w, cx)))
+        });
         let rows = self.table.read(cx).delegate().result.rows.len();
         let results_label = match &self.run {
             RunState::Done(_) | RunState::Running { .. } if rows > 0 => {
@@ -3718,10 +3939,17 @@ impl Workspace {
                         mod_key()
                     )))
                     .into_any_element(),
-                _ => DataTable::new(&self.table)
-                    .small()
-                    .stripe(true)
-                    .bordered(false)
+                _ => h_flex()
+                    .size_full()
+                    .child(
+                        div().flex_1().min_w_0().h_full().child(
+                            DataTable::new(&self.table)
+                                .small()
+                                .stripe(true)
+                                .bordered(false),
+                        ),
+                    )
+                    .children(value_panel)
                     .into_any_element(),
             },
             OutputTab::Messages => v_flex()
@@ -3835,6 +4063,7 @@ impl Workspace {
                     .child(tab("tab-messages", msg_label, OutputTab::Messages))
                     .child(tab("tab-log", "Execution log".into(), OutputTab::Log))
                     .child(div().flex_1())
+                    .children(value_btn)
                     .child(
                         div()
                             .pr_3()
@@ -4051,6 +4280,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::copy_connection_url))
             .on_action(cx.listener(Self::open_palette))
             .on_action(cx.listener(Self::show_history_action))
+            .on_action(cx.listener(Self::show_value))
             .relative()
             .bg(colors::bg_base())
             .text_color(colors::text())
