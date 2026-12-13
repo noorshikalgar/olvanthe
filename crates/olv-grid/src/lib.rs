@@ -95,7 +95,7 @@ impl ResultSet {
             .join("\t");
         for r in rows.filter_map(|i| self.rows.get(i)) {
             out.push('\n');
-            let line: Vec<String> = r.iter().map(|v| tsv_field(v)).collect();
+            let line: Vec<String> = r.iter().map(tsv_field).collect();
             out.push_str(&line.join("\t"));
         }
         out

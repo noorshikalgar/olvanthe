@@ -16,7 +16,8 @@ pub enum StoreError {
     #[error("{path} is not valid: {source}")]
     Parse {
         path: PathBuf,
-        source: toml::de::Error,
+        // Boxed: the parse error is large and errors travel by value.
+        source: Box<toml::de::Error>,
     },
     #[error("could not save connections: {0}")]
     Serialize(#[from] toml::ser::Error),
@@ -52,7 +53,7 @@ impl ConnectionStore {
                 toml::from_str::<File>(&text)
                     .map_err(|source| StoreError::Parse {
                         path: path.clone(),
-                        source,
+                        source: Box::new(source),
                     })?
                     .connections
             }

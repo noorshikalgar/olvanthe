@@ -225,12 +225,12 @@ mod tests {
     #[test]
     fn text_tokens_meet_contrast_on_every_surface() {
         let mut failures = Vec::new();
-        for theme in 0..3 {
+        for (theme, name) in NAMES.iter().enumerate() {
             for fg in ["text", "text_soft", "text_muted", "ok_text", "error_text"] {
                 for bg in ["bg_base", "bg_panel", "bg_elevated", "bg_selected"] {
                     let r = contrast(token(fg, theme), token(bg, theme));
                     if r < 5.0 {
-                        failures.push(format!("{} {fg} on {bg}: {r:.2}", NAMES[theme]));
+                        failures.push(format!("{} {fg} on {bg}: {r:.2}", name));
                     }
                 }
             }
@@ -243,12 +243,12 @@ mod tests {
             ] {
                 let r = contrast(token(syn, theme), token("bg_base", theme));
                 if r < 5.0 {
-                    failures.push(format!("{} {syn} on bg_base: {r:.2}", NAMES[theme]));
+                    failures.push(format!("{} {syn} on bg_base: {r:.2}", name));
                 }
             }
             let r = contrast(token("warn", theme), token("warn_soft", theme));
             if r < 5.0 {
-                failures.push(format!("{} warn on warn_soft: {r:.2}", NAMES[theme]));
+                failures.push(format!("{} warn on warn_soft: {r:.2}", name));
             }
         }
         assert!(failures.is_empty(), "below 5:1:\n{}", failures.join("\n"));
@@ -257,10 +257,10 @@ mod tests {
     /// Borders and marks that carry meaning: at least 3:1 against the base.
     #[test]
     fn accent_and_status_marks_meet_3_to_1() {
-        for theme in 0..3 {
+        for (theme, name) in NAMES.iter().enumerate() {
             for mark in ["accent", "error", "warn"] {
                 let r = contrast(token(mark, theme), token("bg_base", theme));
-                assert!(r >= 3.0, "{} {mark}: {r:.2}", NAMES[theme]);
+                assert!(r >= 3.0, "{} {mark}: {r:.2}", name);
             }
         }
     }

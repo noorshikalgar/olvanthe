@@ -147,7 +147,7 @@ impl Snapshot {
             && shape != CursorShape::Hidden
             && cursor_row >= 0
             && (cursor_row as usize) < rows)
-            .then(|| Cursor {
+            .then_some(Cursor {
                 col: c.point.column.0,
                 row: cursor_row as usize,
                 shape,

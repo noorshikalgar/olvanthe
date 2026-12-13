@@ -1171,7 +1171,7 @@ fn value_viewer_shows_a_cell_in_full(cx: &mut TestAppContext) {
         r#"select name, '{"tags":["a","b"],"n":1}' as meta from items order by id;"#,
     );
     f.cx.simulate_keystrokes("ctrl-enter");
-    wait(&mut f, "rows", |w| finished(w));
+    wait(&mut f, "rows", finished);
 
     emit(&mut f, TableEvent::DoubleClickedCell(1, 0));
     f.ws.read_with(&f.cx, |w, _| {

@@ -476,7 +476,7 @@ pub(crate) fn thousands(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -2125,7 +2125,7 @@ impl Workspace {
                         for ev in events {
                             this.on_run_event(ev, window, cx);
                         }
-                        if had_events || ticks % 15 == 0 {
+                        if had_events || ticks.is_multiple_of(15) {
                             cx.notify();
                         }
                     })
@@ -2667,7 +2667,7 @@ fn fmt_count(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
@@ -3124,91 +3124,85 @@ impl Workspace {
         }
 
         let mut schema = v_flex().px_1p5().text_size(px(ts::SMALL));
-        if self.active_config().is_some() {
-            if matches!(self.conn, ConnState::Connected { .. }) {
-                let (style, current_db) = match self.active_config() {
-                    Some(c) if c.engine == Engine::Mysql => {
-                        (olv_sql::QuoteStyle::Backtick, c.database.clone())
+        if self.active_config().is_some() && matches!(self.conn, ConnState::Connected { .. }) {
+            let (style, current_db) = match self.active_config() {
+                Some(c) if c.engine == Engine::Mysql => {
+                    (olv_sql::QuoteStyle::Backtick, c.database.clone())
+                }
+                _ => (olv_sql::QuoteStyle::Double, None),
+            };
+            for t in &self.tables {
+                // Catalog names are data: quote them, never paste them raw.
+                let name = olv_sql::quote_ident(&t.name, style);
+                let qualified = match &t.schema {
+                    Some(s) if s != "public" && s != "main" && Some(s) != current_db.as_ref() => {
+                        format!("{}.{name}", olv_sql::quote_ident(s, style))
                     }
-                    _ => (olv_sql::QuoteStyle::Double, None),
+                    _ => name,
                 };
-                for t in &self.tables {
-                    // Catalog names are data: quote them, never paste them raw.
-                    let name = olv_sql::quote_ident(&t.name, style);
-                    let qualified = match &t.schema {
-                        Some(s)
-                            if s != "public" && s != "main" && Some(s) != current_db.as_ref() =>
-                        {
-                            format!("{}.{name}", olv_sql::quote_ident(s, style))
-                        }
-                        _ => name,
-                    };
-                    let sql = format!("select * from {qualified} limit 100;");
-                    let detail = self.expanded.get(&table_key(t));
-                    let toggle = t.clone();
-                    schema = schema.child(
-                        h_flex()
-                            .id(SharedString::from(format!("tbl-{qualified}")))
-                            .h(px(32.))
-                            .pl_0p5()
-                            .pr_2()
-                            .gap_1()
-                            .rounded(px(4.))
-                            .cursor_pointer()
-                            .hover(|d| d.bg(colors::bg_elevated()))
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("tbl-open-{qualified}")))
-                                    .size(px(20.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(4.))
-                                    .text_color(colors::text_muted())
-                                    .hover(|d| {
-                                        d.bg(colors::bg_selected()).text_color(colors::text())
-                                    })
-                                    .child(
-                                        if detail.is_some() {
-                                            icons::chevron_down()
-                                        } else {
-                                            icons::chevron_right()
-                                        }
-                                        .size(px(14.)),
-                                    )
-                                    .tooltip(move |window, cx| {
-                                        gpui_kit::component::tooltip::Tooltip::new(
-                                            "Columns, keys and indexes",
-                                        )
-                                        .build(window, cx)
-                                    })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.toggle_table(toggle.clone(), window, cx)
-                                    })),
-                            )
-                            .child(
-                                div().text_color(colors::text_muted()).child(
-                                    if t.kind == TableKind::View {
-                                        icons::view()
+                let sql = format!("select * from {qualified} limit 100;");
+                let detail = self.expanded.get(&table_key(t));
+                let toggle = t.clone();
+                schema = schema.child(
+                    h_flex()
+                        .id(SharedString::from(format!("tbl-{qualified}")))
+                        .h(px(32.))
+                        .pl_0p5()
+                        .pr_2()
+                        .gap_1()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|d| d.bg(colors::bg_elevated()))
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("tbl-open-{qualified}")))
+                                .size(px(20.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.))
+                                .text_color(colors::text_muted())
+                                .hover(|d| d.bg(colors::bg_selected()).text_color(colors::text()))
+                                .child(
+                                    if detail.is_some() {
+                                        icons::chevron_down()
                                     } else {
-                                        icons::table()
+                                        icons::chevron_right()
                                     }
-                                    .size(px(13.)),
-                                ),
-                            )
-                            .child(div().pl_1().truncate().child(qualified.clone()))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.preview(sql.clone(), window, cx)
-                            })),
-                    );
-                    if let Some(detail) = detail {
-                        schema = schema.child(render_detail(&qualified, detail));
-                    }
+                                    .size(px(14.)),
+                                )
+                                .tooltip(move |window, cx| {
+                                    gpui_kit::component::tooltip::Tooltip::new(
+                                        "Columns, keys and indexes",
+                                    )
+                                    .build(window, cx)
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_table(toggle.clone(), window, cx)
+                                })),
+                        )
+                        .child(
+                            div().text_color(colors::text_muted()).child(
+                                if t.kind == TableKind::View {
+                                    icons::view()
+                                } else {
+                                    icons::table()
+                                }
+                                .size(px(13.)),
+                            ),
+                        )
+                        .child(div().pl_1().truncate().child(qualified.clone()))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.preview(sql.clone(), window, cx)
+                        })),
+                );
+                if let Some(detail) = detail {
+                    schema = schema.child(render_detail(&qualified, detail));
                 }
-                if self.tables.is_empty() {
-                    schema = schema.child(div().px_2().child(small_text("No tables yet.")));
-                }
+            }
+            if self.tables.is_empty() {
+                schema = schema.child(div().px_2().child(small_text("No tables yet.")));
             }
         }
 

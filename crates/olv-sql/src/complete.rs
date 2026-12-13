@@ -260,21 +260,20 @@ fn referenced_tables(
         if TABLE_CONTEXT.contains(&toks[i].0.as_str()) {
             if let Some((name, r)) = toks.get(i + 1) {
                 // The word the caret is in is not a reference yet.
-                if r.end < before || r.start > before {
-                    if !is_keyword(name) && is_ident(name.chars().next().unwrap_or(' ')) {
-                        let table = name.rsplit('.').next().unwrap_or(name).to_string();
-                        let mut j = i + 2;
-                        if toks.get(j).is_some_and(|t| t.0 == "as") {
-                            j += 1;
-                        }
-                        let alias = toks
-                            .get(j)
-                            .filter(|t| {
-                                !is_keyword(&t.0) && t.0.chars().next().is_some_and(is_ident)
-                            })
-                            .map(|t| t.0.clone());
-                        out.push((table, alias));
+                if (r.end < before || r.start > before)
+                    && !is_keyword(name)
+                    && is_ident(name.chars().next().unwrap_or(' '))
+                {
+                    let table = name.rsplit('.').next().unwrap_or(name).to_string();
+                    let mut j = i + 2;
+                    if toks.get(j).is_some_and(|t| t.0 == "as") {
+                        j += 1;
                     }
+                    let alias = toks
+                        .get(j)
+                        .filter(|t| !is_keyword(&t.0) && t.0.chars().next().is_some_and(is_ident))
+                        .map(|t| t.0.clone());
+                    out.push((table, alias));
                 }
             }
         }
@@ -291,6 +290,9 @@ fn find_table<'a>(schema: &'a Schema, name: &str) -> Option<&'a Table> {
 }
 
 /// Suggestions for the caret at byte `offset`.
+/// Adds one suggestion: (items, label, kind, detail).
+type Push<'a> = dyn FnMut(&mut Vec<Suggestion>, String, Kind, String) + 'a;
+
 pub fn suggest(text: &str, offset: usize, schema: &Schema) -> Completion {
     let mut offset = offset.min(text.len());
     while !text.is_char_boundary(offset) {
@@ -327,9 +329,7 @@ pub fn suggest(text: &str, offset: usize, schema: &Schema) -> Completion {
             });
         }
     };
-    let columns_of = |items: &mut Vec<Suggestion>,
-                      push: &mut dyn FnMut(&mut Vec<Suggestion>, String, Kind, String),
-                      t: &Table| {
+    let columns_of = |items: &mut Vec<Suggestion>, push: &mut Push, t: &Table| {
         for c in &t.columns {
             push(
                 items,
@@ -390,19 +390,17 @@ pub fn suggest(text: &str, offset: usize, schema: &Schema) -> Completion {
             k.to_string()
         }
     };
-    let add_tables =
-        |items: &mut Vec<Suggestion>,
-         push: &mut dyn FnMut(&mut Vec<Suggestion>, String, Kind, String)| {
-            for t in &schema.tables {
-                let kind = if t.view { Kind::View } else { Kind::Table };
-                push(
-                    items,
-                    t.name.clone(),
-                    kind,
-                    t.schema.clone().unwrap_or_default(),
-                );
-            }
-        };
+    let add_tables = |items: &mut Vec<Suggestion>, push: &mut Push| {
+        for t in &schema.tables {
+            let kind = if t.view { Kind::View } else { Kind::Table };
+            push(
+                items,
+                t.name.clone(),
+                kind,
+                t.schema.clone().unwrap_or_default(),
+            );
+        }
+    };
 
     if tables_first {
         add_tables(&mut items, &mut push);

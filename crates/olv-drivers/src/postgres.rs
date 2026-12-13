@@ -171,10 +171,8 @@ impl Session for PgSession {
                         break;
                     }
                 }
-                SimpleQueryMessage::CommandComplete(n) => {
-                    if !produced_rows {
-                        summary.rows_affected = Some(n);
-                    }
+                SimpleQueryMessage::CommandComplete(n) if !produced_rows => {
+                    summary.rows_affected = Some(n);
                 }
                 _ => {}
             }

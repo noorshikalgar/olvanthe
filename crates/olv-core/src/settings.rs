@@ -29,7 +29,7 @@ impl Settings {
         match fs::read_to_string(path) {
             Ok(text) => toml::from_str(&text).map_err(|source| StoreError::Parse {
                 path: path.into(),
-                source,
+                source: Box::new(source),
             }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(source) => Err(StoreError::Io {
