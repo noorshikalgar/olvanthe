@@ -5,6 +5,8 @@
 //! rest are still arriving. Each running statement can be cancelled through a
 //! [`CancelHandle`] from any thread.
 
+#[cfg(test)]
+mod describe_check;
 mod types;
 
 #[cfg(feature = "mysql")]

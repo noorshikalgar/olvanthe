@@ -895,3 +895,53 @@ fn the_session_is_restored_after_a_restart(cx: &mut TestAppContext) {
         assert_eq!(w.active, Some(other_id));
     });
 }
+
+// ---- schema browser -------------------------------------------------------------
+
+fn detail_columns(w: &Workspace) -> Option<Vec<(String, bool)>> {
+    match w.expanded.get(&(None, "items".to_string()))? {
+        super::Detail::Ready(d) => Some(
+            d.columns
+                .iter()
+                .map(|c| (c.name.clone(), c.primary_key))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+/// Opening a table in the tree loads its columns; a DDL change reloads the
+/// open table; opening it again closes it.
+#[gpui::test]
+fn tree_opens_a_table_to_its_columns(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    wait(&mut f, "tables", |w| !w.tables.is_empty());
+    let items = f.ws.read_with(&f.cx, |w, _| {
+        w.tables.iter().find(|t| t.name == "items").cloned().unwrap()
+    });
+    f.cx.update(|window, cx| {
+        f.ws.update(cx, |w, cx| w.toggle_table(items.clone(), window, cx))
+    });
+    wait(&mut f, "columns", |w| detail_columns(w).is_some());
+    f.ws.read_with(&f.cx, |w, _| {
+        assert_eq!(
+            detail_columns(w).unwrap(),
+            [("id".to_string(), true), ("name".to_string(), false)]
+        );
+    });
+
+    set_sql(&mut f, "alter table items add column price real;");
+    f.cx.simulate_keystrokes("ctrl-enter");
+    f.cx.run_until_parked();
+    // ALTER passes the danger guard first: Enter confirms.
+    assert!(f.ws.read_with(&f.cx, |w, _| w.pending.is_some()));
+    f.cx.simulate_keystrokes("enter");
+    wait(&mut f, "reloaded", |w| {
+        detail_columns(w).is_some_and(|c| c.len() == 3)
+    });
+
+    f.cx.update(|window, cx| {
+        f.ws.update(cx, |w, cx| w.toggle_table(items.clone(), window, cx))
+    });
+    f.ws.read_with(&f.cx, |w, _| assert!(w.expanded.is_empty()));
+}

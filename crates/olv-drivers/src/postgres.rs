@@ -261,6 +261,87 @@ impl Session for PgSession {
             .collect())
     }
 
+    async fn describe_table(&mut self, table: &TableRef) -> Result<TableDetail, DriverError> {
+        let schema = table.schema.clone().unwrap_or_else(|| "public".into());
+        let params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&schema, &table.name];
+        let q = |sql: &'static str| self.client.query(sql, &params);
+
+        let columns = q(
+            "select a.attname::text, format_type(a.atttypid, a.atttypmod), \
+               not a.attnotnull, pg_get_expr(d.adbin, d.adrelid), \
+               coalesce(a.attnum = any(pk.indkey), false) \
+             from pg_attribute a \
+             join pg_class c on c.oid = a.attrelid \
+             join pg_namespace n on n.oid = c.relnamespace \
+             left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum \
+             left join pg_index pk on pk.indrelid = c.oid and pk.indisprimary \
+             where n.nspname = $1 and c.relname = $2 and a.attnum > 0 and not a.attisdropped \
+             order by a.attnum",
+        )
+        .await
+        .map_err(|e| map_err(&e))?;
+
+        let indexes = q("select ic.relname::text, i.indisunique, i.indisprimary, \
+               array(select pg_get_indexdef(i.indexrelid, k, true) \
+                     from generate_series(1, i.indnkeyatts) k) \
+             from pg_index i \
+             join pg_class c on c.oid = i.indrelid \
+             join pg_namespace n on n.oid = c.relnamespace \
+             join pg_class ic on ic.oid = i.indexrelid \
+             where n.nspname = $1 and c.relname = $2 \
+             order by i.indisprimary desc, ic.relname")
+        .await
+        .map_err(|e| map_err(&e))?;
+
+        let fks = q("select con.conname::text, \
+               array(select a.attname::text from unnest(con.conkey) with ordinality u(n, o) \
+                     join pg_attribute a on a.attrelid = con.conrelid and a.attnum = u.n order by u.o), \
+               fn.nspname::text, fc.relname::text, \
+               array(select a.attname::text from unnest(con.confkey) with ordinality u(n, o) \
+                     join pg_attribute a on a.attrelid = con.confrelid and a.attnum = u.n order by u.o) \
+             from pg_constraint con \
+             join pg_class c on c.oid = con.conrelid \
+             join pg_namespace n on n.oid = c.relnamespace \
+             join pg_class fc on fc.oid = con.confrelid \
+             join pg_namespace fn on fn.oid = fc.relnamespace \
+             where con.contype = 'f' and n.nspname = $1 and c.relname = $2 \
+             order by con.conname")
+        .await
+        .map_err(|e| map_err(&e))?;
+
+        Ok(TableDetail {
+            columns: columns
+                .iter()
+                .map(|r| ColumnInfo {
+                    name: r.get(0),
+                    data_type: r.get(1),
+                    nullable: r.get(2),
+                    default: r.get(3),
+                    primary_key: r.get(4),
+                })
+                .collect(),
+            indexes: indexes
+                .iter()
+                .map(|r| IndexInfo {
+                    name: r.get(0),
+                    unique: r.get(1),
+                    primary: r.get(2),
+                    columns: r.get(3),
+                })
+                .collect(),
+            foreign_keys: fks
+                .iter()
+                .map(|r| ForeignKey {
+                    name: r.get(0),
+                    columns: r.get(1),
+                    ref_schema: Some(r.get(2)),
+                    ref_table: r.get(3),
+                    ref_columns: r.get(4),
+                })
+                .collect(),
+        })
+    }
+
     async fn server_version(&mut self) -> Result<String, DriverError> {
         let row = self
             .client
@@ -345,6 +426,13 @@ mod tests {
         c.user = Some(user.into());
         c.database = Some(db.into());
         Some((c, pass))
+    }
+
+    #[tokio::test]
+    async fn describes_a_table() {
+        let Some((cfg, pass)) = config() else { return };
+        let mut s = PgSession::connect(&cfg, pass.as_deref()).await.unwrap();
+        crate::describe_check::check(&mut s, Some("public")).await;
     }
 
     #[tokio::test]

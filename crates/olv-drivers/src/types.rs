@@ -175,6 +175,42 @@ pub struct ColumnRef {
     pub data_type: String,
 }
 
+/// What the schema tree shows when a table is opened: loaded on demand.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TableDetail {
+    pub columns: Vec<ColumnInfo>,
+    pub indexes: Vec<IndexInfo>,
+    pub foreign_keys: Vec<ForeignKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnInfo {
+    pub name: String,
+    pub data_type: String,
+    pub nullable: bool,
+    /// The default as the server prints it, e.g. `nextval('s'::regclass)`.
+    pub default: Option<String>,
+    pub primary_key: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexInfo {
+    pub name: String,
+    /// Key columns in index order (expressions as the server prints them).
+    pub columns: Vec<String>,
+    pub unique: bool,
+    pub primary: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForeignKey {
+    pub name: String,
+    pub columns: Vec<String>,
+    pub ref_schema: Option<String>,
+    pub ref_table: String,
+    pub ref_columns: Vec<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorKind {
     Connect,
@@ -238,6 +274,9 @@ pub trait Session: Send {
 
     /// Tables and views, for the schema tree and autocomplete.
     async fn list_tables(&mut self) -> Result<Vec<TableRef>, DriverError>;
+
+    /// Columns, keys and indexes of one table, when the tree opens it.
+    async fn describe_table(&mut self, table: &TableRef) -> Result<TableDetail, DriverError>;
 
     /// Every column of every table and view, in table then column order.
     async fn list_columns(&mut self) -> Result<Vec<ColumnRef>, DriverError>;

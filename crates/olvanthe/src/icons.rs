@@ -24,6 +24,10 @@ icons! {
     // Tree
     plus => "plus",
     chevron_down => "chevron-down",
+    chevron_right => "chevron-right",
+    key => "key-round",
+    index => "list-tree",
+    link => "link",
     table => "table-2",
     view => "eye",
     // Toolbar

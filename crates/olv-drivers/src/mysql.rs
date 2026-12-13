@@ -69,6 +69,40 @@ impl MySqlSession {
             .map_err(|e| map_err_at(&e, sql))
     }
 
+    /// A catalog query with bound parameters (names are never pasted in).
+    async fn bound(
+        &mut self,
+        sql: &str,
+        params: (String, String),
+    ) -> Result<Vec<Vec<Option<String>>>, DriverError> {
+        let rows: Vec<mysql_async::Row> = self
+            .conn
+            .exec(sql, params)
+            .await
+            .map_err(|e| map_err_at(&e, sql))?;
+        Ok(rows
+            .into_iter()
+            .map(|r| r.unwrap().into_iter().map(text_of).collect())
+            .collect())
+    }
+
+    async fn cell(&mut self, sql: &str) -> Result<Option<String>, DriverError> {
+        Ok(self.bound_none(sql).await?.into_iter().next().flatten())
+    }
+
+    async fn bound_none(&mut self, sql: &str) -> Result<Vec<Option<String>>, DriverError> {
+        let rows: Vec<mysql_async::Row> = self
+            .conn
+            .query(sql)
+            .await
+            .map_err(|e| map_err_at(&e, sql))?;
+        Ok(rows
+            .into_iter()
+            .next()
+            .map(|r| r.unwrap().into_iter().map(text_of).collect())
+            .unwrap_or_default())
+    }
+
     /// Runs a small catalog query and returns its rows as strings.
     async fn rows(&mut self, sql: &str) -> Result<Vec<Vec<String>>, DriverError> {
         let rows: Vec<mysql_async::Row> = self
@@ -248,6 +282,88 @@ impl Session for MySqlSession {
             .collect())
     }
 
+    async fn describe_table(&mut self, table: &TableRef) -> Result<TableDetail, DriverError> {
+        let schema = match &table.schema {
+            Some(s) => s.clone(),
+            None => self.cell("select database()").await?.unwrap_or_default(),
+        };
+        let key = (schema.clone(), table.name.clone());
+        let mut detail = TableDetail::default();
+
+        for r in self
+            .bound(
+                "select column_name, column_type, is_nullable, column_default, column_key \
+                 from information_schema.columns where table_schema = ? and table_name = ? \
+                 order by ordinal_position",
+                key.clone(),
+            )
+            .await?
+        {
+            detail.columns.push(ColumnInfo {
+                name: r[0].clone().unwrap_or_default(),
+                data_type: r[1].clone().unwrap_or_default(),
+                nullable: r[2].as_deref() == Some("YES"),
+                // MariaDB prints a NULL default as the word NULL.
+                default: r[3].clone().filter(|d| d != "NULL"),
+                primary_key: r[4].as_deref() == Some("PRI"),
+            });
+        }
+
+        for r in self
+            .bound(
+                "select index_name, non_unique, column_name from information_schema.statistics \
+                 where table_schema = ? and table_name = ? \
+                 order by index_name <> 'PRIMARY', index_name, seq_in_index",
+                key.clone(),
+            )
+            .await?
+        {
+            let name = r[0].clone().unwrap_or_default();
+            let column = r[2].clone().unwrap_or_else(|| "(expression)".into());
+            match detail.indexes.last_mut() {
+                Some(last) if last.name == name => last.columns.push(column),
+                _ => detail.indexes.push(IndexInfo {
+                    primary: name == "PRIMARY",
+                    unique: r[1].as_deref() == Some("0"),
+                    name,
+                    columns: vec![column],
+                }),
+            }
+        }
+
+        for r in self
+            .bound(
+                "select constraint_name, column_name, referenced_table_schema, \
+                        referenced_table_name, referenced_column_name \
+                 from information_schema.key_column_usage \
+                 where table_schema = ? and table_name = ? and referenced_table_name is not null \
+                 order by constraint_name, ordinal_position",
+                key,
+            )
+            .await?
+        {
+            let name = r[0].clone().unwrap_or_default();
+            let (from, to) = (
+                r[1].clone().unwrap_or_default(),
+                r[4].clone().unwrap_or_default(),
+            );
+            match detail.foreign_keys.last_mut() {
+                Some(last) if last.name == name => {
+                    last.columns.push(from);
+                    last.ref_columns.push(to);
+                }
+                _ => detail.foreign_keys.push(ForeignKey {
+                    name,
+                    columns: vec![from],
+                    ref_schema: r[2].clone(),
+                    ref_table: r[3].clone().unwrap_or_default(),
+                    ref_columns: vec![to],
+                }),
+            }
+        }
+        Ok(detail)
+    }
+
     async fn server_version(&mut self) -> Result<String, DriverError> {
         let v = self.rows("select version()").await?;
         let v = v
@@ -271,6 +387,18 @@ async fn kill_query(opts: Opts, id: u32) {
     if let Ok(mut side) = Conn::new(opts).await {
         let _ = side.query_drop(format!("KILL QUERY {id}")).await;
         let _ = side.disconnect().await;
+    }
+}
+
+/// A catalog cell as text (`None` for SQL NULL).
+fn text_of(v: mysql_async::Value) -> Option<String> {
+    use mysql_async::Value as M;
+    match v {
+        M::NULL => None,
+        M::Bytes(b) => Some(String::from_utf8_lossy(&b).into_owned()),
+        M::Int(i) => Some(i.to_string()),
+        M::UInt(u) => Some(u.to_string()),
+        other => Some(format!("{other:?}")),
     }
 }
 
@@ -674,6 +802,22 @@ mod tests {
         rw.execute(&format!("drop table {table}"), &mut CollectSink::default())
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mysql_describes_a_table() {
+        if let Some((cfg, pass)) = config("OLV_TEST_MYSQL") {
+            let mut s = MySqlSession::connect(&cfg, pass.as_deref()).await.unwrap();
+            crate::describe_check::check(&mut s, None).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn mariadb_describes_a_table() {
+        if let Some((cfg, pass)) = config("OLV_TEST_MARIADB") {
+            let mut s = MySqlSession::connect(&cfg, pass.as_deref()).await.unwrap();
+            crate::describe_check::check(&mut s, None).await;
+        }
     }
 
     #[tokio::test]

@@ -213,9 +213,123 @@ impl Session for SqliteSession {
             .collect())
     }
 
+    async fn describe_table(&mut self, table: &TableRef) -> Result<TableDetail, DriverError> {
+        // Pragma functions take the name as a string literal: quoted, never pasted.
+        let name = literal(&table.name);
+        let schema = literal(table.schema.as_deref().unwrap_or("main"));
+        let mut detail = TableDetail::default();
+
+        let mut sink = CollectSink::default();
+        self.execute(
+            &format!(
+                "select name, type, \"notnull\", dflt_value, pk \
+                 from pragma_table_info({name}, {schema}) order by cid"
+            ),
+            &mut sink,
+        )
+        .await?;
+        let mut pk: Vec<(i64, String)> = Vec::new();
+        for r in sink.rows {
+            let key = matches!(r[4], Value::Int(n) if n > 0);
+            if let (true, Value::Int(n)) = (key, &r[4]) {
+                pk.push((*n, r[0].to_string()));
+            }
+            detail.columns.push(ColumnInfo {
+                name: r[0].to_string(),
+                data_type: r[1].to_string(),
+                nullable: r[2] == Value::Int(0) && !key,
+                default: (!r[3].is_null()).then(|| r[3].to_string()),
+                primary_key: key,
+            });
+        }
+
+        let mut sink = CollectSink::default();
+        self.execute(
+            &format!(
+                "select l.name, l.\"unique\", l.origin, i.name \
+                 from pragma_index_list({name}, {schema}) l \
+                 join pragma_index_info(l.name, {schema}) i \
+                 order by l.origin = 'pk' desc, l.name, i.seqno"
+            ),
+            &mut sink,
+        )
+        .await?;
+        for r in sink.rows {
+            let index = r[0].to_string();
+            let column = if r[3].is_null() {
+                "(expression)".to_owned()
+            } else {
+                r[3].to_string()
+            };
+            match detail.indexes.last_mut() {
+                Some(last) if last.name == index => last.columns.push(column),
+                _ => detail.indexes.push(IndexInfo {
+                    name: index,
+                    columns: vec![column],
+                    unique: r[1] == Value::Int(1),
+                    primary: r[2] == Value::Text("pk".into()),
+                }),
+            }
+        }
+        // An INTEGER PRIMARY KEY is the rowid and has no index of its own.
+        if !pk.is_empty() && !detail.indexes.iter().any(|i| i.primary) {
+            pk.sort();
+            detail.indexes.insert(
+                0,
+                IndexInfo {
+                    name: "PRIMARY KEY".into(),
+                    columns: pk.into_iter().map(|(_, c)| c).collect(),
+                    unique: true,
+                    primary: true,
+                },
+            );
+        }
+
+        let mut sink = CollectSink::default();
+        self.execute(
+            &format!(
+                "select id, \"table\", \"from\", \"to\" \
+                 from pragma_foreign_key_list({name}, {schema}) order by id, seq"
+            ),
+            &mut sink,
+        )
+        .await?;
+        for r in sink.rows {
+            let id = format!("fk_{}", r[0]);
+            // "to" is NULL when the key points at the other table's primary key.
+            let to = if r[3].is_null() {
+                String::new()
+            } else {
+                r[3].to_string()
+            };
+            match detail.foreign_keys.last_mut() {
+                Some(last) if last.name == id => {
+                    last.columns.push(r[2].to_string());
+                    last.ref_columns.push(to);
+                }
+                _ => detail.foreign_keys.push(ForeignKey {
+                    name: id,
+                    columns: vec![r[2].to_string()],
+                    ref_schema: None,
+                    ref_table: r[1].to_string(),
+                    ref_columns: vec![to],
+                }),
+            }
+        }
+        for fk in &mut detail.foreign_keys {
+            fk.ref_columns.retain(|c| !c.is_empty());
+        }
+        Ok(detail)
+    }
+
     async fn server_version(&mut self) -> Result<String, DriverError> {
         Ok(format!("SQLite {}", rusqlite::version()))
     }
+}
+
+/// A SQL string literal: `it's` becomes `'it''s'`.
+fn literal(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
 }
 
 fn to_value(v: ValueRef<'_>) -> Value {
@@ -265,6 +379,12 @@ fn map_err(e: rusqlite::Error) -> DriverError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn describes_a_table() {
+        let mut s = SqliteSession::memory().await.unwrap();
+        crate::describe_check::check(&mut s, None).await;
+    }
 
     async fn seeded() -> SqliteSession {
         let mut s = SqliteSession::memory().await.unwrap();

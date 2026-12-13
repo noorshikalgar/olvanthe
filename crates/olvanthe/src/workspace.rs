@@ -2,6 +2,7 @@
 //! SQL editor with its toolbar, the output panel (Results, Messages,
 //! Execution log) and the status bar.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -148,6 +149,8 @@ pub struct Workspace {
     active: Option<Uuid>,
     conn: ConnState,
     tables: Vec<TableRef>,
+    /// Tables opened in the tree, keyed by (schema, name); loaded on demand.
+    expanded: HashMap<TableKey, Detail>,
     /// Tables and columns for autocomplete; shared with the editor's provider.
     schema: crate::completion::SharedSchema,
     editor: Entity<EditorState>,
@@ -378,6 +381,7 @@ impl Workspace {
             active: None,
             conn: ConnState::Disconnected,
             tables: Vec::new(),
+            expanded: HashMap::new(),
             schema,
             editor,
             table,
@@ -528,6 +532,7 @@ impl Workspace {
         self.active = Some(id);
         self.conn = ConnState::Connecting;
         self.tables.clear();
+        self.expanded.clear();
         *self.schema.borrow_mut() = Default::default();
         self.commit_mode = config.commit_mode();
         let secrets = self.secrets.clone();
@@ -639,12 +644,62 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let executor = cx.background_executor().clone();
             if let Ok(Ok((tables, columns))) = pending.wait(&executor).await {
-                let _ = this.update(cx, |this, cx| {
+                let _ = this.update_in(cx, |this, window, cx| {
                     *this.schema.borrow_mut() = build_schema(&tables, columns);
                     this.tables = tables;
+                    // Open tables stay open and show their new shape.
+                    let open: Vec<TableKey> = this.expanded.keys().cloned().collect();
+                    for key in open {
+                        match this.tables.iter().find(|t| table_key(t) == key).cloned() {
+                            Some(t) => this.load_detail(t, window, cx),
+                            None => {
+                                this.expanded.remove(&key);
+                            }
+                        }
+                    }
                     cx.notify();
                 });
             }
+        })
+        .detach();
+    }
+
+    /// Opens or closes a table in the tree; opening loads its detail once.
+    pub(crate) fn toggle_table(
+        &mut self,
+        table: TableRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = table_key(&table);
+        if self.expanded.remove(&key).is_none() {
+            self.expanded.insert(key, Detail::Loading);
+            self.load_detail(table, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn load_detail(&mut self, table: TableRef, window: &mut Window, cx: &mut Context<Self>) {
+        let ConnState::Connected { session, .. } = &self.conn else {
+            return;
+        };
+        let session = session.clone();
+        let key = table_key(&table);
+        let pending = io::spawn(async move { session.lock().await.describe_table(&table).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            let detail = match pending.wait(&executor).await {
+                Ok(Ok(d)) => Detail::Ready(d),
+                Ok(Err(e)) => Detail::Failed(e.message),
+                Err(e) => Detail::Failed(e.to_string()),
+            };
+            let _ = this.update(cx, |this, cx| {
+                // Only if the user has not closed it meanwhile.
+                if let Some(slot) = this.expanded.get_mut(&key) {
+                    *slot = detail;
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }
@@ -1399,6 +1454,155 @@ impl ResultSink for MailboxSink {
 
 // ---- rendering --------------------------------------------------------------
 
+/// A table's identity in the tree: (schema, name).
+type TableKey = (Option<String>, String);
+
+fn table_key(t: &TableRef) -> TableKey {
+    (t.schema.clone(), t.name.clone())
+}
+
+/// What an opened table in the tree shows.
+#[derive(Debug, Clone)]
+pub(crate) enum Detail {
+    Loading,
+    Ready(olv_drivers::TableDetail),
+    Failed(String),
+}
+
+/// Columns, then indexes, then foreign keys, indented under the table.
+fn render_detail(qualified: &str, detail: &Detail) -> Div {
+    let body = v_flex().pl(px(30.)).pr_2().pb_1();
+    let d = match detail {
+        Detail::Loading => return body.child(div().h(px(26.)).child(small_text("Loading…"))),
+        Detail::Failed(msg) => {
+            return body.child(
+                h_flex()
+                    .gap_1p5()
+                    .py_1()
+                    .text_color(colors::warn())
+                    .child(icons::warning().size(px(13.)))
+                    .child(
+                        div()
+                            .text_size(px(ts::SMALL))
+                            .child(format!("Could not load: {msg}")),
+                    ),
+            );
+        }
+        Detail::Ready(d) => d,
+    };
+    // One line per item: icon, name, then the quieter facts. The full text
+    // is in the tooltip when the panel is narrow.
+    let line = |id: String, icon: Option<Icon>, accent: bool, name: String, facts: String| {
+        let tip = if facts.is_empty() {
+            name.clone()
+        } else {
+            format!("{name} · {facts}")
+        };
+        h_flex()
+            .id(SharedString::from(id))
+            .h(px(26.))
+            .gap_1p5()
+            .child(
+                div()
+                    .w(px(13.))
+                    .flex_shrink_0()
+                    .text_color(if accent {
+                        colors::accent()
+                    } else {
+                        colors::text_muted()
+                    })
+                    .when_some(icon, |d, i| d.child(i.size(px(13.)))),
+            )
+            .child(div().flex_shrink_0().max_w(px(170.)).truncate().child(name))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(colors::text_muted())
+                    .child(facts),
+            )
+            .tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+            })
+    };
+    let heading = |text: &'static str| {
+        div()
+            .pt_1p5()
+            .pb_0p5()
+            .text_size(px(ts::SMALL))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(colors::text_muted())
+            .child(text)
+    };
+
+    let mut body = body;
+    if d.columns.is_empty() {
+        body = body.child(div().h(px(26.)).child(small_text("No columns.")));
+    }
+    for c in &d.columns {
+        let mut facts = vec![c.data_type.clone()];
+        if !c.nullable && !c.primary_key {
+            facts.push("not null".into());
+        }
+        if let Some(def) = &c.default {
+            facts.push(format!("= {def}"));
+        }
+        body = body.child(line(
+            format!("col-{qualified}-{}", c.name),
+            c.primary_key.then(icons::key),
+            true,
+            c.name.clone(),
+            facts.join(" · "),
+        ));
+    }
+    if !d.indexes.is_empty() {
+        body = body.child(heading("Indexes"));
+        for i in &d.indexes {
+            let kind = if i.primary {
+                "primary key"
+            } else if i.unique {
+                "unique"
+            } else {
+                ""
+            };
+            let cols = format!("({})", i.columns.join(", "));
+            body = body.child(line(
+                format!("idx-{qualified}-{}", i.name),
+                Some(icons::index()),
+                false,
+                i.name.clone(),
+                if kind.is_empty() {
+                    cols
+                } else {
+                    format!("{cols} · {kind}")
+                },
+            ));
+        }
+    }
+    if !d.foreign_keys.is_empty() {
+        body = body.child(heading("Foreign keys"));
+        for f in &d.foreign_keys {
+            let target = match &f.ref_schema {
+                Some(s) if s != "public" => format!("{s}.{}", f.ref_table),
+                _ => f.ref_table.clone(),
+            };
+            let cols = if f.ref_columns.is_empty() {
+                String::new()
+            } else {
+                format!("({})", f.ref_columns.join(", "))
+            };
+            body = body.child(line(
+                format!("fk-{qualified}-{}", f.name),
+                Some(icons::link()),
+                false,
+                f.columns.join(", "),
+                format!("→ {target}{cols}"),
+            ));
+        }
+    }
+    body
+}
+
 fn small_text(s: impl Into<SharedString>) -> Div {
     div()
         .text_size(px(ts::SMALL))
@@ -1684,15 +1888,49 @@ impl Workspace {
                         _ => name,
                     };
                     let sql = format!("select * from {qualified} limit 100;");
+                    let detail = self.expanded.get(&table_key(t));
+                    let toggle = t.clone();
                     schema = schema.child(
                         h_flex()
                             .id(SharedString::from(format!("tbl-{qualified}")))
                             .h(px(32.))
-                            .px_2()
-                            .gap_2()
+                            .pl_0p5()
+                            .pr_2()
+                            .gap_1()
                             .rounded(px(4.))
                             .cursor_pointer()
                             .hover(|d| d.bg(colors::bg_elevated()))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("tbl-open-{qualified}")))
+                                    .size(px(20.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(4.))
+                                    .text_color(colors::text_muted())
+                                    .hover(|d| {
+                                        d.bg(colors::bg_selected()).text_color(colors::text())
+                                    })
+                                    .child(
+                                        if detail.is_some() {
+                                            icons::chevron_down()
+                                        } else {
+                                            icons::chevron_right()
+                                        }
+                                        .size(px(14.)),
+                                    )
+                                    .tooltip(move |window, cx| {
+                                        gpui_kit::component::tooltip::Tooltip::new(
+                                            "Columns, keys and indexes",
+                                        )
+                                        .build(window, cx)
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_table(toggle.clone(), window, cx)
+                                    })),
+                            )
                             .child(
                                 div().text_color(colors::text_muted()).child(
                                     if t.kind == TableKind::View {
@@ -1703,11 +1941,14 @@ impl Workspace {
                                     .size(px(13.)),
                                 ),
                             )
-                            .child(div().truncate().child(qualified.clone()))
+                            .child(div().pl_1().truncate().child(qualified.clone()))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.preview(sql.clone(), window, cx)
                             })),
                     );
+                    if let Some(detail) = detail {
+                        schema = schema.child(render_detail(&qualified, detail));
+                    }
                 }
                 if self.tables.is_empty() {
                     schema = schema.child(div().px_2().child(small_text("No tables yet.")));
@@ -2332,6 +2573,7 @@ impl Workspace {
         }
         self.conn = ConnState::Disconnected;
         self.tables.clear();
+        self.expanded.clear();
         *self.schema.borrow_mut() = Default::default();
         cx.notify();
         true
