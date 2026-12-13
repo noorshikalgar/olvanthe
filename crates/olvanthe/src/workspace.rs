@@ -171,6 +171,7 @@ pub struct Workspace {
     tx_statements: usize,
     tx_since: Option<Instant>,
     pending: Option<PendingDanger>,
+    pub(crate) palette: Option<Palette>,
     form: Option<ConnectionForm>,
     show_side: bool,
     side_view: SideView,
@@ -338,6 +339,67 @@ pub(crate) struct TermInfo {
     pub(crate) pinned: bool,
 }
 
+/// Every command the palette offers, in the order shown when nothing is
+/// typed (most used first). Shortcuts are looked up from the key map, so
+/// they are always the real ones.
+pub(crate) fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
+    vec![
+        ("Run statement under the cursor", Box::new(RunStatement)),
+        ("Run all statements", Box::new(RunScript)),
+        ("Cancel running query", Box::new(CancelQuery)),
+        ("Commit transaction", Box::new(Commit)),
+        ("Roll back transaction", Box::new(Rollback)),
+        (
+            "Switch auto-commit / manual commit",
+            Box::new(ToggleCommitMode),
+        ),
+        ("Focus SQL editor", Box::new(FocusEditor)),
+        ("Show query history", Box::new(ShowHistory)),
+        ("Show or hide connections panel", Box::new(ToggleSidePanel)),
+        ("Show or hide output panel", Box::new(ToggleOutputPanel)),
+        ("New connection", Box::new(NewConnection)),
+        ("Connect / reconnect", Box::new(Reconnect)),
+        ("Disconnect", Box::new(Disconnect)),
+        ("Copy connection URL", Box::new(CopyConnectionUrl)),
+        (
+            "Open connection in terminal (CLI)",
+            Box::new(OpenInTerminal),
+        ),
+        ("New terminal", Box::new(NewTerminal)),
+        ("Close tab", Box::new(CloseTab)),
+        ("Reopen closed tab", Box::new(ReopenClosedTab)),
+        ("Next tab", Box::new(NextTab)),
+        ("Next theme", Box::new(ToggleTheme)),
+    ]
+}
+
+/// Indexes into `commands()` whose name has every typed word in it (any
+/// order, any case); names starting with the query come first.
+pub(crate) fn palette_matches(query: &str) -> Vec<usize> {
+    let q = query.trim().to_lowercase();
+    let words: Vec<&str> = q.split_whitespace().collect();
+    let all = commands();
+    let mut hits: Vec<(bool, usize)> = all
+        .iter()
+        .enumerate()
+        .filter(|(_, (name, _))| {
+            let n = name.to_lowercase();
+            words.iter().all(|w| n.contains(w))
+        })
+        .map(|(i, (name, _))| (!name.to_lowercase().starts_with(&q), i))
+        .collect();
+    hits.sort();
+    hits.into_iter().map(|(_, i)| i).collect()
+}
+
+pub(crate) struct Palette {
+    pub(crate) input: Entity<InputState>,
+    pub(crate) selected: usize,
+    focus: FocusHandle,
+    /// Where focus was, so the command acts there (editor, terminal…).
+    before: Option<FocusHandle>,
+}
+
 /// Closed tabs remembered for Reopen.
 const CLOSED_TABS: usize = 20;
 
@@ -449,6 +511,7 @@ impl Workspace {
             save_task: None,
             _subscriptions: Vec::new(),
             side_view: SideView::Connections,
+            palette: None,
             term_info: HashMap::new(),
             closed_tabs: Vec::new(),
             history: olv_core::History::memory(),
@@ -738,6 +801,194 @@ impl Workspace {
         if let Err(e) = self.history.record(entry) {
             self.info(Level::Warning, format!("Could not save query history: {e}"));
         }
+    }
+
+    // ---- command palette ------------------------------------------------------------
+
+    fn open_palette(
+        &mut self,
+        _: &OpenCommandPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.palette.is_some() {
+            return self.close_palette(&PaletteClose, window, cx);
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Type a command"));
+        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                if let Some(p) = &mut this.palette {
+                    p.selected = 0;
+                }
+                cx.notify();
+            }
+        });
+        self._subscriptions.push(sub);
+        // Remember where focus is *before* the search field takes it.
+        let before = window.focused(cx);
+        input.update(cx, |s, cx| s.focus(window, cx));
+        self.palette = Some(Palette {
+            input,
+            selected: 0,
+            focus: cx.focus_handle(),
+            before,
+        });
+        cx.notify();
+    }
+
+    fn close_palette(&mut self, _: &PaletteClose, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = self.palette.take() {
+            match p.before {
+                Some(f) => f.focus(window, cx),
+                None => self.editor.update(cx, |e, cx| e.focus(window, cx)),
+            }
+        }
+        cx.notify();
+    }
+
+    fn palette_move(&mut self, down: bool, cx: &mut Context<Self>) {
+        let Some(p) = &mut self.palette else { return };
+        let n = palette_matches(&p.input.read(cx).value()).len();
+        if n == 0 {
+            return;
+        }
+        p.selected = if down {
+            (p.selected + 1) % n
+        } else {
+            (p.selected + n - 1) % n
+        };
+        cx.notify();
+    }
+
+    fn palette_up(&mut self, _: &PaletteUp, _: &mut Window, cx: &mut Context<Self>) {
+        self.palette_move(false, cx);
+    }
+
+    fn palette_down(&mut self, _: &PaletteDown, _: &mut Window, cx: &mut Context<Self>) {
+        self.palette_move(true, cx);
+    }
+
+    fn palette_run(&mut self, _: &PaletteRun, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &self.palette else { return };
+        let hits = palette_matches(&p.input.read(cx).value());
+        if let Some(&ix) = hits.get(p.selected) {
+            self.run_command(ix, window, cx);
+        }
+    }
+
+    /// Closes the palette, puts focus back, then runs the command there, as
+    /// if its shortcut had been pressed.
+    pub(crate) fn run_command(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, action)) = commands().into_iter().nth(ix) else {
+            return;
+        };
+        self.close_palette(&PaletteClose, window, cx);
+        window.dispatch_action(action, cx);
+    }
+
+    fn show_history_action(
+        &mut self,
+        _: &ShowHistory,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_history(window, cx);
+    }
+
+    fn render_palette(
+        &self,
+        p: &Palette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let query = p.input.read(cx).value().to_string();
+        let hits = palette_matches(&query);
+        let all = commands();
+        let mut list = v_flex().p_1().gap(px(1.));
+        for (row, &ix) in hits.iter().enumerate() {
+            let (name, action) = &all[ix];
+            let keys = window
+                .highest_precedence_binding_for_action(action.as_ref())
+                .map(|b| {
+                    b.keystrokes()
+                        .iter()
+                        .map(|k| gpui_kit::component::kbd::Kbd::format(k.as_keystroke()))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default();
+            let selected = row == p.selected;
+            list = list.child(
+                h_flex()
+                    .id(("cmd", ix))
+                    .h(px(32.))
+                    .px_2()
+                    .gap_2()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .when(selected, |d| d.bg(colors::bg_selected()))
+                    .when(!selected, |d| d.hover(|d| d.bg(colors::bg_elevated())))
+                    .child(div().flex_1().truncate().child(*name))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(ts::SMALL))
+                            .text_color(colors::text_muted())
+                            .child(keys),
+                    )
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.run_command(ix, window, cx)),
+                    ),
+            );
+        }
+        if hits.is_empty() {
+            list = list.child(div().px_2().py_2().child(small_text(format!(
+                "No command matches \"{}\".",
+                query.trim()
+            ))));
+        }
+        // A scrim over the window; clicking it closes the palette.
+        div()
+            .id("palette-scrim")
+            .absolute()
+            .inset_0()
+            .flex()
+            .justify_center()
+            .pt(px(72.))
+            .bg(gpui::hsla(0., 0., 0., 0.35))
+            .on_click(
+                cx.listener(|this, _, window, cx| this.close_palette(&PaletteClose, window, cx)),
+            )
+            .child(
+                v_flex()
+                    .id("palette")
+                    .key_context("CommandPalette")
+                    .track_focus(&p.focus)
+                    .on_action(cx.listener(Self::palette_up))
+                    .on_action(cx.listener(Self::palette_down))
+                    .on_action(cx.listener(Self::palette_run))
+                    .on_action(cx.listener(Self::close_palette))
+                    // Clicks inside must not reach the scrim.
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .w(px(560.))
+                    .max_h(px(460.))
+                    .bg(colors::bg_elevated())
+                    .border_1()
+                    .border_color(colors::border())
+                    .rounded(px(8.))
+                    .shadow_lg()
+                    .child(div().p_2().child(Input::new(&p.input)))
+                    .child(
+                        div()
+                            .id("palette-list")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .border_t_1()
+                            .border_color(colors::border())
+                            .child(list),
+                    ),
+            )
     }
 
     /// History in the side panel: opens it, or closes the panel when it is
@@ -2974,9 +3225,7 @@ impl Workspace {
         // Pinning joins the end of the pinned group; unpinning makes it the
         // first unpinned tab.
         let tab = self.tabs.remove(ix);
-        let others_pinned = (0..self.tabs.len())
-            .filter(|&i| self.is_pinned(i))
-            .count();
+        let others_pinned = (0..self.tabs.len()).filter(|&i| self.is_pinned(i)).count();
         self.tabs.insert(1 + others_pinned, tab);
         self.active_tab = match active {
             Some(a) => self.tab_index(a).unwrap_or(0),
@@ -3800,6 +4049,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::reconnect))
             .on_action(cx.listener(Self::disconnect))
             .on_action(cx.listener(Self::copy_connection_url))
+            .on_action(cx.listener(Self::open_palette))
+            .on_action(cx.listener(Self::show_history_action))
+            .relative()
             .bg(colors::bg_base())
             .text_color(colors::text())
             .font_family("Inter")
@@ -3871,6 +4123,9 @@ impl Render for Workspace {
                     ),
             )
             .child(self.render_status_bar(cx))
+            .when_some(self.palette.as_ref(), |d, p| {
+                d.child(self.render_palette(p, window, cx))
+            })
     }
 }
 

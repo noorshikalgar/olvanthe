@@ -1018,7 +1018,9 @@ fn history_keeps_what_ran(cx: &mut TestAppContext) {
 // ---- tabs ---------------------------------------------------------------------------
 
 fn tab_ids(f: &Fixture) -> Vec<Option<gpui::EntityId>> {
-    f.ws.read_with(&f.cx, |w, _| (0..w.tabs.len()).map(|i| w.tab_id(i)).collect())
+    f.ws.read_with(&f.cx, |w, _| {
+        (0..w.tabs.len()).map(|i| w.tab_id(i)).collect()
+    })
 }
 
 /// Pinned tabs move next to the SQL tab and survive "close others / to the
@@ -1035,7 +1037,11 @@ fn tabs_pin_close_others_and_reopen(cx: &mut TestAppContext) {
     assert_eq!(tab_ids(&f), [None, Some(t3), Some(t1), Some(t2)]);
     f.ws.read_with(&f.cx, |w, _| {
         assert!(w.is_pinned(1));
-        assert_eq!(w.tab_id(w.active_tab), Some(t3), "the active tab moves with its pin");
+        assert_eq!(
+            w.tab_id(w.active_tab),
+            Some(t3),
+            "the active tab moves with its pin"
+        );
     });
 
     f.cx.update(|window, cx| {
@@ -1064,4 +1070,80 @@ fn tabs_pin_close_others_and_reopen(cx: &mut TestAppContext) {
 
     f.cx.update(|_, cx| f.ws.update(cx, |w, cx| w.toggle_pin(t3, cx)));
     f.ws.read_with(&f.cx, |w, _| assert!(!w.is_pinned(1)));
+}
+
+// ---- command palette ---------------------------------------------------------------
+
+fn names(hits: Vec<usize>) -> Vec<&'static str> {
+    let all = super::commands();
+    hits.into_iter().map(|i| all[i].0).collect()
+}
+
+#[test]
+fn palette_matches_every_word_in_any_order() {
+    assert_eq!(super::palette_matches("").len(), super::commands().len());
+    assert_eq!(names(super::palette_matches("theme")), ["Next theme"]);
+    assert_eq!(
+        names(super::palette_matches("TAB close")),
+        ["Close tab", "Reopen closed tab"]
+    );
+    // A name that starts with the query beats one that only contains it.
+    assert_eq!(names(super::palette_matches("new"))[0], "New connection");
+    assert!(super::palette_matches("zzz").is_empty());
+}
+
+fn palette_type(f: &mut Fixture, text: &str) {
+    let input =
+        f.ws.read_with(&f.cx, |w, _| w.palette.as_ref().unwrap().input.clone());
+    f.cx.update(|window, cx| input.update(cx, |s, cx| s.set_value(text.to_owned(), window, cx)));
+    f.cx.run_until_parked();
+}
+
+/// Ctrl+Shift+P opens it; Enter runs the picked command where focus was;
+/// Esc closes it.
+#[gpui::test]
+fn palette_runs_commands(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    wait(&mut f, "connected", |w| {
+        matches!(w.conn, ConnState::Connected { .. })
+    });
+    set_sql(&mut f, "select name from items;");
+
+    f.cx.simulate_keystrokes("ctrl-shift-p");
+    assert!(f.ws.read_with(&f.cx, |w, _| w.palette.is_some()));
+    palette_type(&mut f, "run statement");
+    f.cx.simulate_keystrokes("enter");
+    f.cx.run_until_parked();
+    assert!(f.ws.read_with(&f.cx, |w, _| w.palette.is_none()));
+    wait(&mut f, "ran from the palette", finished);
+    assert_eq!(rows(&f), 3);
+
+    // Arrows move the pick; Esc closes without running anything.
+    f.cx.simulate_keystrokes("ctrl-shift-p");
+    f.cx.run_until_parked();
+    assert!(f.ws.read_with(&f.cx, |w, _| w.palette.is_some()));
+    palette_type(&mut f, "tab");
+    f.cx.simulate_keystrokes("down");
+    f.ws.read_with(&f.cx, |w, _| {
+        assert_eq!(w.palette.as_ref().unwrap().selected, 1)
+    });
+    f.cx.simulate_keystrokes("escape");
+    f.ws.read_with(&f.cx, |w, _| {
+        assert!(w.palette.is_none());
+        assert_eq!(w.tabs.len(), 1);
+    });
+    // Focus goes back where it was, so shortcuts keep working.
+    let editor = f.ws.read_with(&f.cx, |w, _| w.editor.clone());
+    f.cx.update(|window, cx| {
+        assert!(gpui::Focusable::focus_handle(editor.read(cx), cx).is_focused(window))
+    });
+
+    f.cx.simulate_keystrokes("f1");
+    palette_type(&mut f, "history");
+    f.cx.simulate_keystrokes("enter");
+    f.cx.run_until_parked();
+    f.ws.read_with(&f.cx, |w, _| {
+        assert_eq!(w.side_view, super::SideView::History);
+        assert!(w.show_side);
+    });
 }

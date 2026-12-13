@@ -26,6 +26,12 @@ actions!(
         CopyConnectionUrl,
         ConfirmDanger,
         CancelDanger,
+        ShowHistory,
+        OpenCommandPalette,
+        PaletteUp,
+        PaletteDown,
+        PaletteRun,
+        PaletteClose,
     ]
 );
 
@@ -73,6 +79,9 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new(m!("r"), Reconnect, ctx),
             KeyBinding::new(m!("shift-d"), Disconnect, ctx),
             KeyBinding::new(m!("alt-c"), CopyConnectionUrl, ctx),
+            KeyBinding::new(m!("shift-p"), OpenCommandPalette, ctx),
+            KeyBinding::new("f1", OpenCommandPalette, ctx),
+            KeyBinding::new(m!("shift-h"), ShowHistory, ctx),
         ]);
     }
 
@@ -84,6 +93,17 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", ConfirmDanger, Some("DangerGuard > Input")),
         KeyBinding::new("escape", CancelDanger, Some("DangerGuard > Input")),
     ]);
+
+    // The command palette: arrows pick, Enter runs, Esc closes; also while
+    // typing in its search field (whose own bindings are deeper).
+    for ctx in ["CommandPalette", "CommandPalette > Input"] {
+        cx.bind_keys([
+            KeyBinding::new("up", PaletteUp, Some(ctx)),
+            KeyBinding::new("down", PaletteDown, Some(ctx)),
+            KeyBinding::new("enter", PaletteRun, Some(ctx)),
+            KeyBinding::new("escape", PaletteClose, Some(ctx)),
+        ]);
+    }
 
     // Inside a terminal these Ctrl keys belong to the shell (bash and zsh use
     // Ctrl+W, Ctrl+B, Ctrl+N, Ctrl+K…), so the app's bindings step aside.
