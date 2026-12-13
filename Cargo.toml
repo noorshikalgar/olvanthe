@@ -20,6 +20,7 @@ olv-ssh = { path = "crates/olv-ssh" }
 gpui-kit = "=0.10.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
 tokio-postgres = "0.7"
+mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust"] }
 rusqlite = { version = "0.32", features = ["bundled", "column_decltype"] }
 async-trait = "0.1"
 thiserror = "2"

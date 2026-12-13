@@ -1666,10 +1666,22 @@ impl Workspace {
         let mut schema = v_flex().px_1p5().text_size(px(ts::SMALL));
         if self.active_config().is_some() {
             if matches!(self.conn, ConnState::Connected { .. }) {
+                let (style, current_db) = match self.active_config() {
+                    Some(c) if c.engine == Engine::Mysql => {
+                        (olv_sql::QuoteStyle::Backtick, c.database.clone())
+                    }
+                    _ => (olv_sql::QuoteStyle::Double, None),
+                };
                 for t in &self.tables {
+                    // Catalog names are data: quote them, never paste them raw.
+                    let name = olv_sql::quote_ident(&t.name, style);
                     let qualified = match &t.schema {
-                        Some(s) if s != "public" && s != "main" => format!("{s}.{}", t.name),
-                        _ => t.name.clone(),
+                        Some(s)
+                            if s != "public" && s != "main" && Some(s) != current_db.as_ref() =>
+                        {
+                            format!("{}.{name}", olv_sql::quote_ident(s, style))
+                        }
+                        _ => name,
                     };
                     let sql = format!("select * from {qualified} limit 100;");
                     schema = schema.child(
@@ -1784,6 +1796,7 @@ impl Workspace {
                             // Sensible defaults for the engine just picked.
                             let (port, user) = match e {
                                 Engine::Ssh => ("22", "root"),
+                                Engine::Mysql => ("3306", "root"),
                                 _ => ("5432", "postgres"),
                             };
                             form.port.update(cx, |s, cx| s.set_value(port, window, cx));
@@ -1839,6 +1852,7 @@ impl Workspace {
                 h_flex()
                     .gap_1()
                     .child(engine_btn("eng-pg", Engine::Postgres, "PostgreSQL"))
+                    .child(engine_btn("eng-mysql", Engine::Mysql, "MySQL / MariaDB"))
                     .child(engine_btn("eng-sqlite", Engine::Sqlite, "SQLite"))
                     .child(engine_btn("eng-ssh", Engine::Ssh, "SSH host")),
             )

@@ -7,6 +7,8 @@
 
 mod types;
 
+#[cfg(feature = "mysql")]
+pub mod mysql;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 #[cfg(feature = "sqlite")]
@@ -30,6 +32,13 @@ pub async fn connect(
                 .get(config.id)
                 .map_err(|e| DriverError::connect(e.to_string()))?;
             Box::new(postgres::PgSession::connect(config, password.as_deref()).await?)
+        }
+        #[cfg(feature = "mysql")]
+        Engine::Mysql => {
+            let password = secrets
+                .get(config.id)
+                .map_err(|e| DriverError::connect(e.to_string()))?;
+            Box::new(mysql::MySqlSession::connect(config, password.as_deref()).await?)
         }
         other => {
             let _ = secrets;

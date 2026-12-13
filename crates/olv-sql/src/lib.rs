@@ -6,7 +6,9 @@
 
 pub mod complete;
 mod danger;
+mod ident;
 mod split;
 
 pub use danger::{classify, is_read_only, Danger, DangerKind};
+pub use ident::{quote_ident, QuoteStyle};
 pub use split::{in_code, split, statement_at, Statement};

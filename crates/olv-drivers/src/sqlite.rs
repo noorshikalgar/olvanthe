@@ -347,10 +347,18 @@ mod tests {
     async fn lists_columns_in_order() {
         let mut s = seeded().await;
         let cols = s.list_columns().await.unwrap();
-        let names: Vec<_> = cols.iter().map(|c| (c.table.as_str(), c.name.as_str())).collect();
+        let names: Vec<_> = cols
+            .iter()
+            .map(|c| (c.table.as_str(), c.name.as_str()))
+            .collect();
         assert_eq!(
             names,
-            [("orders", "id"), ("orders", "status"), ("orders", "amount"), ("orders", "note")]
+            [
+                ("orders", "id"),
+                ("orders", "status"),
+                ("orders", "amount"),
+                ("orders", "note")
+            ]
         );
         assert_eq!(cols[2].data_type, "REAL");
     }

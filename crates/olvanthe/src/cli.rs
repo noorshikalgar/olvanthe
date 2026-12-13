@@ -85,6 +85,34 @@ pub fn command_for(
                 SpawnOptions::new(sqlite.to_string_lossy(), args),
             ))
         }
+        Engine::Mysql => {
+            // MariaDB ships the same client as `mariadb`.
+            let mysql = find("mysql").or_else(|| find("mariadb")).ok_or(CliError::Missing {
+                tool: "mysql",
+                hint: "Install the MySQL or MariaDB client, e.g. `winget install Oracle.MySQL`, then restart Olvanthe.",
+            })?;
+            let mut args = vec![
+                format!("--host={}", config.host.as_deref().unwrap_or("localhost")),
+                format!("--port={}", config.port.unwrap_or(3306)),
+                "--protocol=TCP".to_owned(),
+            ];
+            if let Some(u) = &config.user {
+                args.push(format!("--user={u}"));
+            }
+            if config.is_read_only() {
+                args.push("--init-command=SET SESSION TRANSACTION READ ONLY".to_owned());
+            }
+            if let Some(db) = &config.database {
+                args.push(format!("--database={db}"));
+            }
+            let mut opts = SpawnOptions::new(mysql.to_string_lossy(), args);
+            // The password never goes on the command line, where other
+            // users could read it in the process list.
+            if let Some(p) = password {
+                opts.env.insert("MYSQL_PWD".into(), p.to_owned());
+            }
+            Ok((format!("{} · mysql", config.name), opts))
+        }
         other => Err(CliError::NotSupported(other)),
     }
 }
@@ -195,6 +223,26 @@ mod tests {
         c.read_only = Some(true);
         let (_, opts) = command_for(&c, None, found).unwrap();
         assert_eq!(opts.args[0], "-readonly");
+    }
+
+    #[test]
+    fn mysql_gets_the_password_through_the_environment() {
+        let mut c = ConnectionConfig::new("shop", Engine::Mysql);
+        c.host = Some("10.0.0.5".into());
+        c.user = Some("dev".into());
+        c.database = Some("shop".into());
+        let (title, opts) = command_for(&c, Some("s3cret"), found).unwrap();
+        assert_eq!(title, "shop · mysql");
+        assert_eq!(opts.env["MYSQL_PWD"], "s3cret");
+        assert!(opts.args.iter().all(|a| !a.contains("s3cret")));
+        assert!(opts.args.contains(&"--port=3306".to_string()));
+        assert!(opts.args.contains(&"--database=shop".to_string()));
+        assert!(!opts.args.iter().any(|a| a.contains("READ ONLY")));
+        c.environment = Environment::Prod;
+        let (_, opts) = command_for(&c, None, found).unwrap();
+        assert!(opts
+            .args
+            .contains(&"--init-command=SET SESSION TRANSACTION READ ONLY".to_string()));
     }
 
     #[test]

@@ -7,9 +7,10 @@ license.workspace = true
 authors.workspace = true
 
 [features]
-default = ["sqlite", "postgres"]
+default = ["sqlite", "postgres", "mysql"]
 sqlite = ["dep:rusqlite"]
 postgres = ["dep:tokio-postgres"]
+mysql = ["dep:mysql_async"]
 
 [dependencies]
 olv-core.workspace = true
@@ -19,6 +20,7 @@ tokio.workspace = true
 futures.workspace = true
 rusqlite = { workspace = true, optional = true }
 tokio-postgres = { workspace = true, optional = true }
+mysql_async = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
