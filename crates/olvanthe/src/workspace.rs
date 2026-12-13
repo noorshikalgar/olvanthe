@@ -3474,7 +3474,12 @@ fn render_detail(qualified: &str, detail: &Detail) -> Div {
     if !d.indexes.is_empty() {
         body = body.child(heading("Indexes"));
         for i in &d.indexes {
-            let kind = if i.primary {
+            // Engines name the primary key's index after it; say it once.
+            let named_kind = i.name.eq_ignore_ascii_case("primary key")
+                || i.name.eq_ignore_ascii_case("primary");
+            let kind = if i.primary && named_kind {
+                ""
+            } else if i.primary {
                 "primary key"
             } else if i.unique {
                 "unique"
