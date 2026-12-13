@@ -917,7 +917,11 @@ fn tree_opens_a_table_to_its_columns(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
     wait(&mut f, "tables", |w| !w.tables.is_empty());
     let items = f.ws.read_with(&f.cx, |w, _| {
-        w.tables.iter().find(|t| t.name == "items").cloned().unwrap()
+        w.tables
+            .iter()
+            .find(|t| t.name == "items")
+            .cloned()
+            .unwrap()
     });
     f.cx.update(|window, cx| {
         f.ws.update(cx, |w, cx| w.toggle_table(items.clone(), window, cx))
@@ -944,4 +948,69 @@ fn tree_opens_a_table_to_its_columns(cx: &mut TestAppContext) {
         f.ws.update(cx, |w, cx| w.toggle_table(items.clone(), window, cx))
     });
     f.ws.read_with(&f.cx, |w, _| assert!(w.expanded.is_empty()));
+}
+
+// ---- query history ---------------------------------------------------------------
+
+/// What ran is kept (also on disk), searchable; a past statement opens at the
+/// end of the editor without losing what is there, and runs again in place.
+#[gpui::test]
+fn history_keeps_what_ran(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    wait(&mut f, "connected", |w| {
+        matches!(w.conn, ConnState::Connected { .. })
+    });
+    set_sql(&mut f, "select name from items;");
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "select finished", finished);
+    set_sql(&mut f, "select nope from items;");
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "error finished", finished);
+
+    let path = f.ws.read_with(&f.cx, |w, _| {
+        let e = w.history.entries();
+        assert_eq!(e.len(), 2);
+        assert_eq!(e[0].sql, "select name from items");
+        assert!(e[0].ok);
+        assert_eq!(e[0].rows, Some(3));
+        assert_eq!(e[0].connection_name, "test-db");
+        assert!(!e[1].ok, "failures are kept too");
+        w.history.path().to_owned()
+    });
+    assert_eq!(olv_core::History::load(&path).entries().len(), 2);
+
+    f.cx.update(|window, cx| f.ws.update(cx, |w, cx| w.show_history(window, cx)));
+    f.ws.read_with(&f.cx, |w, _| {
+        assert!(w.show_side);
+        assert_eq!(w.side_view, super::SideView::History);
+    });
+
+    set_sql(&mut f, "select 1;");
+    f.cx.update(|window, cx| {
+        f.ws.update(cx, |w, cx| {
+            w.open_from_history("select name from items".into(), window, cx)
+        })
+    });
+    f.ws.read_with(&f.cx, |w, cx| {
+        let text = w.editor.read(cx).value().to_string();
+        assert_eq!(text, "select 1;\n\nselect name from items;\n");
+        let (_, range) = w.target.clone().expect("a run target");
+        assert_eq!(&text[range], "select name from items");
+    });
+
+    f.cx.update(|window, cx| {
+        f.ws.update(cx, |w, cx| {
+            w.rerun_from_history("select name from items".into(), window, cx)
+        })
+    });
+    wait(&mut f, "rerun finished", finished);
+    f.ws.read_with(&f.cx, |w, _| {
+        let e = w.history.entries();
+        assert_eq!(e.len(), 3, "a rerun after another statement is a new entry");
+        assert_eq!(e[2].sql, "select name from items");
+    });
+
+    // A second History click closes the panel.
+    f.cx.update(|window, cx| f.ws.update(cx, |w, cx| w.show_history(window, cx)));
+    f.ws.read_with(&f.cx, |w, _| assert!(!w.show_side));
 }

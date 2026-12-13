@@ -1,12 +1,14 @@
 //! Data models, settings, the connection store and secrets.
 
 mod connection;
+pub mod history;
 mod secrets;
 mod session;
 mod settings;
 mod store;
 
 pub use connection::{CommitMode, ConnectionConfig, Engine, Environment, SshAuth};
+pub use history::{History, HistoryEntry};
 pub use secrets::{KeyringSecrets, MemorySecrets, SecretError, SecretStore};
 pub use session::SessionState;
 pub use settings::{Settings, ThemeChoice};

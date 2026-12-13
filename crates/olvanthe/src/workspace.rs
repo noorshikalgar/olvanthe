@@ -71,6 +71,13 @@ enum RunState {
     Failed(DriverError),
 }
 
+/// What the side panel shows.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) enum SideView {
+    Connections,
+    History,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum OutputTab {
     Results,
@@ -166,6 +173,12 @@ pub struct Workspace {
     pending: Option<PendingDanger>,
     form: Option<ConnectionForm>,
     show_side: bool,
+    side_view: SideView,
+    /// Every statement that ran, kept across restarts (history.jsonl).
+    history: olv_core::History,
+    history_search: Entity<InputState>,
+    /// Show every connection's history, not only the active one's.
+    history_all: bool,
     show_output: bool,
     _ticker: Option<Task<()>>,
     /// `settings.toml`, next to `connections.toml`.
@@ -412,6 +425,12 @@ impl Workspace {
             session_path: std::path::PathBuf::new(),
             save_task: None,
             _subscriptions: Vec::new(),
+            side_view: SideView::Connections,
+            history: olv_core::History::memory(),
+            history_search: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("Search history: words in any order")
+            }),
+            history_all: false,
             ssh_pool: crate::ssh::SshPool::default(),
             known_hosts: crate::ssh::default_known_hosts(),
             active_tab: 0,
@@ -426,6 +445,7 @@ impl Workspace {
             .map(|d| d.join("settings.toml"))
             .unwrap_or_else(|| "settings.toml".into());
         this.session_path = this.settings_path.with_file_name("session.toml");
+        this.history = olv_core::History::load(this.settings_path.with_file_name("history.jsonl"));
 
         // Pick up where the user left off.
         let saved = olv_core::SessionState::load(&this.session_path);
@@ -438,6 +458,16 @@ impl Workspace {
                 e.set_cursor_position(cursor, window, cx);
             });
         }
+        let search = this.history_search.clone();
+        this._subscriptions.push(cx.subscribe_in(
+            &search,
+            window,
+            |_, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        ));
         // Typing schedules an autosave; quitting saves right away.
         let editor = this.editor.clone();
         this._subscriptions.push(cx.subscribe_in(
@@ -662,6 +692,246 @@ impl Workspace {
             }
         })
         .detach();
+    }
+
+    // ---- query history ---------------------------------------------------------
+
+    /// Adds a finished statement to the history file.
+    fn remember(&mut self, sql: &str, result: Result<&Summary, ()>) {
+        let (Some(id), Some(name)) = (self.active, self.active_config().map(|c| c.name.clone()))
+        else {
+            return;
+        };
+        let mut entry = olv_core::HistoryEntry::now(id, &name, sql);
+        match result {
+            Ok(s) => {
+                entry.rows = Some(s.rows_affected.unwrap_or(s.rows));
+                entry.ms = s.elapsed.as_millis() as u64;
+            }
+            Err(()) => entry.ok = false,
+        }
+        if let Err(e) = self.history.record(entry) {
+            self.info(Level::Warning, format!("Could not save query history: {e}"));
+        }
+    }
+
+    /// History in the side panel: opens it, or closes the panel when it is
+    /// already showing.
+    pub(crate) fn show_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.show_side && self.side_view == SideView::History {
+            self.show_side = false;
+        } else {
+            self.show_side = true;
+            self.side_view = SideView::History;
+            self.history_search.update(cx, |s, cx| s.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn show_connections(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.side_view == SideView::Connections {
+            self.toggle_side(&ToggleSidePanel, window, cx);
+        } else {
+            self.side_view = SideView::Connections;
+            self.show_side = true;
+            cx.notify();
+        }
+    }
+
+    /// Puts a past statement at the end of the editor, cursor on it, so
+    /// Ctrl+Enter runs it and nothing the user wrote is lost.
+    pub(crate) fn open_from_history(
+        &mut self,
+        sql: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let text = self.editor.read(cx).value().to_string();
+        let body = text.trim_end();
+        let sep = if body.is_empty() { "" } else { "\n\n" };
+        let stmt = if sql.trim_end().ends_with(';') {
+            sql
+        } else {
+            format!("{sql};")
+        };
+        let start = body.len() + sep.len();
+        let new = format!("{body}{sep}{stmt}\n");
+        let at = position_of(&new, start);
+        self.editor.update(cx, |e, cx| {
+            e.set_value(new, window, cx);
+            e.set_cursor_position(at, window, cx);
+            e.focus(window, cx);
+        });
+        self.refresh_target(cx);
+        self.save_session_soon(window, cx);
+    }
+
+    /// Runs a past statement again on the active connection (guards apply).
+    pub(crate) fn rerun_from_history(
+        &mut self,
+        sql: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_origins = vec![None];
+        self.start(
+            vec![sql.trim_end_matches(';').to_owned()],
+            false,
+            window,
+            cx,
+        );
+    }
+
+    fn render_history(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let query = self.history_search.read(cx).value().to_string();
+        let scope = if self.history_all { None } else { self.active };
+        let found = self.history.search(&query, scope);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let active_name = self.active_config().map(|c| c.name.clone());
+
+        let scope_btn = |id: &'static str, label: &'static str, all: bool| {
+            Button::new(id)
+                .xsmall()
+                .label(label)
+                .when(self.history_all == all, |b| b.primary())
+                .when(self.history_all != all, |b| b.ghost())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.history_all = all;
+                    cx.notify();
+                }))
+        };
+
+        let mut list = v_flex().px_1p5().gap(px(1.));
+        for (i, e) in found.iter().take(300).enumerate() {
+            let first = e.sql.lines().next().unwrap_or_default().to_owned();
+            let more = e.sql.lines().count() > 1;
+            let mut facts = Vec::new();
+            if e.ok {
+                if let Some(r) = e.rows {
+                    facts.push(format!("{r} {}", if r == 1 { "row" } else { "rows" }));
+                }
+                facts.push(format!("{} ms", e.ms));
+            } else {
+                facts.push("Failed".into());
+            }
+            if scope.is_none() {
+                facts.push(e.connection_name.clone());
+            }
+            facts.push(ago(now.saturating_sub(e.at)));
+            let (open_sql, run_sql) = (e.sql.clone(), e.sql.clone());
+            let tip = match &active_name {
+                Some(n) => format!("Run again on {n}"),
+                None => "Connect to run it again".into(),
+            };
+            list = list.child(
+                v_flex()
+                    .id(SharedString::from(format!("hist-{i}")))
+                    .px_2()
+                    .py_1p5()
+                    .gap_0p5()
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(colors::bg_elevated()))
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(if e.ok {
+                                        colors::ok_text()
+                                    } else {
+                                        colors::error_text()
+                                    })
+                                    .child(
+                                        if e.ok {
+                                            icons::ok_mark()
+                                        } else {
+                                            icons::error()
+                                        }
+                                        .size(px(13.)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family("JetBrains Mono")
+                                    .text_size(px(ts::SMALL))
+                                    .child(if more { format!("{first} …") } else { first }),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("hist-run-{i}")))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(icons::play())
+                                    .tooltip(tip)
+                                    .disabled(active_name.is_none())
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.rerun_from_history(run_sql.clone(), window, cx)
+                                    })),
+                            ),
+                    )
+                    .child(div().pl(px(19.)).child(small_text(facts.join(" · "))))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_from_history(open_sql.clone(), window, cx)
+                    })),
+            );
+        }
+        if found.is_empty() {
+            let msg = if !query.trim().is_empty() {
+                format!("Nothing in history matches \"{}\".", query.trim())
+            } else if scope.is_some() {
+                "No queries on this connection yet. Statements you run appear here.".into()
+            } else {
+                "No queries yet. Statements you run appear here.".into()
+            };
+            list = list.child(div().px_2().py_2().child(small_text(msg)));
+        }
+
+        v_flex()
+            .size_full()
+            .bg(colors::bg_panel())
+            .border_r_1()
+            .border_color(colors::border())
+            .child(
+                h_flex()
+                    .h(px(36.))
+                    .pl(px(14.))
+                    .pr_2()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(ts::SMALL))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors::text_muted())
+                            .child("HISTORY"),
+                    )
+                    .when(self.active.is_some(), |d| {
+                        d.child(scope_btn("hist-this", "This connection", false))
+                    })
+                    .child(scope_btn("hist-all", "All", true)),
+            )
+            .child(
+                div().px_2().pb_2().child(
+                    Input::new(&self.history_search)
+                        .small()
+                        .prefix(icons::search().size(px(13.))),
+                ),
+            )
+            .child(
+                div()
+                    .id("history-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(list),
+            )
     }
 
     /// Opens or closes a table in the tree; opening loads its detail once.
@@ -1007,6 +1277,7 @@ impl Workspace {
                         if is_ddl(&sql) {
                             self.refresh_tables(window, cx);
                         }
+                        self.remember(&sql, Ok(&summary));
                         self.log.push(LogEntry {
                             sql,
                             connection,
@@ -1053,6 +1324,9 @@ impl Workspace {
                             Level::Error
                         };
                         self.info(level, text);
+                        if e.kind != ErrorKind::Cancelled {
+                            self.remember(&sql, Err(()));
+                        }
                         self.log.push(LogEntry {
                             sql,
                             connection,
@@ -1454,6 +1728,16 @@ impl ResultSink for MailboxSink {
 
 // ---- rendering --------------------------------------------------------------
 
+/// "just now", "5 min ago", "3 h ago", "2 d ago".
+fn ago(secs: u64) -> String {
+    match secs {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{} min ago", secs / 60),
+        3600..=86_399 => format!("{} h ago", secs / 3600),
+        _ => format!("{} d ago", secs / 86_400),
+    }
+}
+
 /// A table's identity in the tree: (schema, name).
 type TableKey = (Option<String>, String);
 
@@ -1745,10 +2029,10 @@ impl Workspace {
                     icons::database(),
                     "Databases",
                     format!("Show or hide connections ({m}+B)"),
-                    self.show_side,
+                    self.show_side && self.side_view == SideView::Connections,
                     true,
                 )
-                .on_click(cx.listener(|this, _, w, cx| this.toggle_side(&ToggleSidePanel, w, cx))),
+                .on_click(cx.listener(|this, _, w, cx| this.show_connections(w, cx))),
             )
             .child(
                 item(
@@ -1778,14 +2062,17 @@ impl Workspace {
                 false,
                 false,
             ))
-            .child(item(
-                "act-history",
-                icons::history(),
-                "History",
-                "Query history arrives in v0.3".into(),
-                false,
-                false,
-            ))
+            .child(
+                item(
+                    "act-history",
+                    icons::history(),
+                    "History",
+                    "Query history: search, open or run again".into(),
+                    self.show_side && self.side_view == SideView::History,
+                    true,
+                )
+                .on_click(cx.listener(|this, _, w, cx| this.show_history(w, cx))),
+            )
             .child(div().flex_1())
             .child(item(
                 "act-settings",
@@ -3239,7 +3526,14 @@ impl Render for Workspace {
                                     .size(px(280.))
                                     .size_range(px(200.)..px(520.))
                                     .fixed()
-                                    .child(self.render_side_panel(window, cx)),
+                                    .child(match self.side_view {
+                                        SideView::History => {
+                                            self.render_history(cx).into_any_element()
+                                        }
+                                        SideView::Connections => {
+                                            self.render_side_panel(window, cx).into_any_element()
+                                        }
+                                    }),
                             )
                             .child(
                                 resizable_panel().child(

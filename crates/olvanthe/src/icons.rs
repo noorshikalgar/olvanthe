@@ -46,6 +46,8 @@ icons! {
     plug => "plug",
     warning => "triangle-alert",
     error => "circle-x",
+    ok_mark => "circle-check",
+    search => "search",
     spinner => "loader-circle",
     locate => "locate",
     sun => "sun",
