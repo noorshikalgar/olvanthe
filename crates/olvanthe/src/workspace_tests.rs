@@ -1186,13 +1186,126 @@ fn value_viewer_shows_a_cell_in_full(cx: &mut TestAppContext) {
     });
 
     f.cx.update(|_, cx| f.ws.update(cx, |w, cx| w.copy_value(cx)));
-    let copied = f.cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+    let copied =
+        f.cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
     assert_eq!(
         copied.as_deref(),
         Some("{\n  \"tags\": [\n    \"a\",\n    \"b\"\n  ],\n  \"n\": 1\n}")
     );
 
     // The palette command closes it again.
-    f.cx.update(|window, cx| f.ws.update(cx, |w, cx| w.show_value(&crate::actions::ShowValue, window, cx)));
+    f.cx.update(|window, cx| {
+        f.ws.update(cx, |w, cx| {
+            w.show_value(&crate::actions::ShowValue, window, cx)
+        })
+    });
     assert!(f.ws.read_with(&f.cx, |w, _| w.value_panel.is_none()));
+}
+
+// ---- export --------------------------------------------------------------------------
+
+#[test]
+fn export_names_come_from_the_query() {
+    assert_eq!(
+        super::source_table("select * from orders where x = 1").as_deref(),
+        Some("orders")
+    );
+    assert_eq!(
+        super::source_table("SELECT a FROM \"Sales\".\"Order Items\";").as_deref(),
+        Some("Sales.Order Items")
+    );
+    assert_eq!(super::source_table("select * from (select 1) t"), None);
+    assert_eq!(super::source_table("select 1"), None);
+    assert_eq!(super::thousands(1234567), "1,234,567");
+    assert_eq!(super::thousands(999), "999");
+}
+
+fn export_done(w: &Workspace) -> bool {
+    !matches!(
+        w.export_job,
+        Some(super::ExportJob {
+            state: super::ExportState::Running,
+            ..
+        })
+    )
+}
+
+/// Export runs the grid's query again on its own connection and streams
+/// it to the file; writes are refused; cancel leaves no file behind.
+#[gpui::test]
+fn export_streams_rows_to_a_file(cx: &mut TestAppContext) {
+    use super::ExportKind;
+    let mut f = setup(cx, Environment::Local);
+    wait(&mut f, "connected", |w| {
+        matches!(w.conn, ConnState::Connected { .. })
+    });
+    set_sql(&mut f, "select id, name from items order by id;");
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "rows", finished);
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("items.csv");
+    let path = out.clone();
+    f.cx.update(|window, cx| {
+        f.ws.update(cx, |w, cx| {
+            w.start_export(ExportKind::Csv, path, window, cx)
+        })
+    });
+    wait(&mut f, "export", export_done);
+    f.ws.read_with(&f.cx, |w, _| {
+        assert!(matches!(
+            w.export_job.as_ref().unwrap().state,
+            super::ExportState::Done { rows: 3, .. }
+        ));
+    });
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        "id,name\r\n1,a\r\n2,b\r\n3,c\r\n"
+    );
+    assert!(!dir.path().join("items.csv.part").exists());
+
+    // SQL INSERTs name the source table.
+    let sql_out = dir.path().join("items.sql");
+    let path = sql_out.clone();
+    f.cx.update(|window, cx| {
+        f.ws.update(cx, |w, cx| {
+            w.start_export(ExportKind::Sql, path, window, cx)
+        })
+    });
+    wait(&mut f, "sql export", export_done);
+    assert!(std::fs::read_to_string(&sql_out)
+        .unwrap()
+        .starts_with("INSERT INTO items (id, name) VALUES (1, 'a');\n"));
+
+    // A write is never re-run by Export.
+    f.ws.update(&mut f.cx, |w, _| {
+        w.result_sql = Some("delete from items".into())
+    });
+    f.cx.update(|window, cx| {
+        f.ws.update(cx, |w, cx| {
+            w.export_job = None;
+            w.start_export(ExportKind::Csv, dir.path().join("no.csv"), window, cx)
+        })
+    });
+    f.ws.read_with(&f.cx, |w, _| assert!(w.export_job.is_none()));
+    assert_eq!(count_items(&f), 3);
+
+    // Cancel: no file, no leftover part.
+    f.ws.update(&mut f.cx, |w, _| {
+        w.result_sql = Some(
+            "with recursive n(x) as (select 1 union all select x + 1 from n where x < 2000000) select x from n"
+                .into(),
+        )
+    });
+    let big = dir.path().join("big.json");
+    let path = big.clone();
+    f.cx.update(|window, cx| {
+        f.ws.update(cx, |w, cx| {
+            w.start_export(ExportKind::Json, path, window, cx);
+            w.cancel_export(cx);
+        })
+    });
+    wait(&mut f, "cancelled", |w| w.export_job.is_none());
+    assert!(!big.exists());
+    assert!(!dir.path().join("big.json.part").exists());
 }

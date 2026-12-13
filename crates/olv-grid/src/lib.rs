@@ -1,6 +1,8 @@
 //! The result set behind the grid: columns, rows as they stream in, cell
 //! text for display, column widths and the copy formats.
 
+pub mod export;
+
 use olv_drivers::{Column, Value};
 
 /// Longest text drawn in one cell before it is cut with `…`. The full value

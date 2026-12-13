@@ -5318,6 +5318,8 @@ name = "olv-grid"
 version = "0.1.0"
 dependencies = [
  "olv-drivers",
+ "olv-sql",
+ "serde_json",
 ]
 
 [[package]]

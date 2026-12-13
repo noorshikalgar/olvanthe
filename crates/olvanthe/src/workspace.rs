@@ -173,6 +173,9 @@ pub struct Workspace {
     pending: Option<PendingDanger>,
     pub(crate) palette: Option<Palette>,
     pub(crate) value_panel: Option<ValuePanel>,
+    pub(crate) export_job: Option<ExportJob>,
+    /// The read statement behind the grid, which Export runs again.
+    pub(crate) result_sql: Option<String>,
     form: Option<ConnectionForm>,
     show_side: bool,
     side_view: SideView,
@@ -357,6 +360,9 @@ pub(crate) fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("Focus SQL editor", Box::new(FocusEditor)),
         ("Show query history", Box::new(ShowHistory)),
         ("Show cell value (JSON, hex)", Box::new(ShowValue)),
+        ("Export results as CSV", Box::new(ExportCsv)),
+        ("Export results as JSON", Box::new(ExportJson)),
+        ("Export results as SQL INSERTs", Box::new(ExportSql)),
         ("Show or hide connections panel", Box::new(ToggleSidePanel)),
         ("Show or hide output panel", Box::new(ToggleOutputPanel)),
         ("New connection", Box::new(NewConnection)),
@@ -392,6 +398,88 @@ pub(crate) fn palette_matches(query: &str) -> Vec<usize> {
         .collect();
     hits.sort();
     hits.into_iter().map(|(_, i)| i).collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExportKind {
+    Csv,
+    Json,
+    Sql,
+}
+
+pub(crate) enum ExportState {
+    Running,
+    Done { rows: u64, secs: f64 },
+    Failed(String),
+}
+
+/// One export at a time, on its own connection.
+pub(crate) struct ExportJob {
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) progress: olv_grid::export::Progress,
+    pub(crate) state: ExportState,
+}
+
+/// The table a query reads from, for the INSERT name and the file name:
+/// the first name after FROM, unless that is a subquery.
+pub(crate) fn source_table(sql: &str) -> Option<String> {
+    let lower = sql.to_ascii_lowercase();
+    // "from" as a whole word (not "from_date").
+    let at = lower.match_indices("from").find(|(i, _)| {
+        let before = lower[..*i].chars().last();
+        let after = lower[i + 4..].chars().next();
+        !before.is_some_and(|c| c.is_alphanumeric() || c == '_')
+            && after.is_some_and(char::is_whitespace)
+    })?;
+    let mut rest = sql[at.0 + 4..].trim_start().chars().peekable();
+    let mut parts: Vec<String> = Vec::new();
+    loop {
+        let mut part = String::new();
+        match rest.peek().copied() {
+            Some(open @ ('"' | '`' | '[')) => {
+                let close = if open == '[' { ']' } else { open };
+                rest.next();
+                for c in rest.by_ref() {
+                    if c == close {
+                        break;
+                    }
+                    part.push(c);
+                }
+            }
+            _ => {
+                while let Some(&c) = rest.peek() {
+                    if c.is_alphanumeric() || c == '_' || c == '$' {
+                        part.push(c);
+                        rest.next();
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        if part.is_empty() {
+            return None; // a subquery or nothing
+        }
+        parts.push(part);
+        if rest.peek() == Some(&'.') {
+            rest.next();
+        } else {
+            return Some(parts.join("."));
+        }
+    }
+}
+
+/// 1234567 → "1,234,567".
+pub(crate) fn thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// The value viewer beside the grid: one cell in full.
@@ -527,6 +615,8 @@ impl Workspace {
             side_view: SideView::Connections,
             palette: None,
             value_panel: None,
+            export_job: None,
+            result_sql: None,
             term_info: HashMap::new(),
             closed_tabs: Vec::new(),
             history: olv_core::History::memory(),
@@ -707,7 +797,7 @@ impl Workspace {
                         .await
                         .map_err(DriverError::connect)?;
                     let remote_host = config.host.clone().unwrap_or_else(|| "localhost".into());
-                    let remote_port = config.port.unwrap_or(5432);
+                    let remote_port = config.port.or(config.engine.default_port()).unwrap_or(5432);
                     let fwd = ssh
                         .forward(&remote_host, remote_port)
                         .await
@@ -829,6 +919,326 @@ impl Workspace {
         if let Err(e) = self.history.record(entry) {
             self.info(Level::Warning, format!("Could not save query history: {e}"));
         }
+    }
+
+    // ---- export -----------------------------------------------------------------------
+
+    /// What Export would run: the query behind the grid, else the
+    /// statement under the cursor. Only reads: it runs again.
+    fn export_sql(&self, cx: &App) -> Result<String, String> {
+        let sql = match &self.result_sql {
+            Some(s) => s.clone(),
+            None => {
+                let e = self.editor.read(cx);
+                let text = e.value().to_string();
+                match run_target(&text, e.cursor(), e.selected_range()) {
+                    Some((_, r)) => text[r].to_owned(),
+                    None => return Err("Run a query first: Export saves its rows.".into()),
+                }
+            }
+        };
+        if !olv_sql::is_read_only(&sql) {
+            return Err(
+                "Only queries that read (SELECT, WITH, SHOW…) can be exported: export runs the query again."
+                    .into(),
+            );
+        }
+        Ok(sql.trim().trim_end_matches(';').to_owned())
+    }
+
+    fn export_format(&self, kind: ExportKind, sql: &str) -> olv_grid::export::Format {
+        use olv_grid::export::{Dialect, Format};
+        match kind {
+            ExportKind::Csv => Format::Csv,
+            ExportKind::Json => Format::Json,
+            ExportKind::Sql => Format::Sql {
+                table: source_table(sql).unwrap_or_else(|| "exported_rows".into()),
+                dialect: match self.active_config().map(|c| c.engine) {
+                    Some(Engine::Mysql) => Dialect::MySql,
+                    Some(Engine::Sqlite) => Dialect::Sqlite,
+                    _ => Dialect::Postgres,
+                },
+            },
+        }
+    }
+
+    /// Asks where to save, then starts the export.
+    pub(crate) fn export_results(
+        &mut self,
+        kind: ExportKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sql = match self.export_sql(cx) {
+            Ok(s) => s,
+            Err(why) => {
+                self.info(Level::Warning, why);
+                self.output_tab = OutputTab::Messages;
+                self.show_output = true;
+                return cx.notify();
+            }
+        };
+        let ext = self.export_format(kind, &sql).extension();
+        let name = format!(
+            "{}.{ext}",
+            source_table(&sql)
+                .map(|t| t.replace('.', "_"))
+                .unwrap_or_else(|| "result".into())
+        );
+        let dir = dirs_home()
+            .map(|h| h.join("Downloads"))
+            .filter(|d| d.is_dir())
+            .or_else(dirs_home)
+            .unwrap_or_else(|| ".".into());
+        let chosen = cx.prompt_for_new_path(&dir, Some(&name));
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(path))) = chosen.await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.start_export(kind, path, window, cx)
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Runs the export query on a second connection and streams its rows
+    /// into `path` (written as `path.part`, renamed when complete).
+    pub(crate) fn start_export(
+        &mut self,
+        kind: ExportKind,
+        path: std::path::PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(
+            self.export_job,
+            Some(ExportJob {
+                state: ExportState::Running,
+                ..
+            })
+        ) {
+            self.info(
+                Level::Warning,
+                "An export is already running. Cancel it first.",
+            );
+            return cx.notify();
+        }
+        let ConnState::Connected { tunnel, .. } = &self.conn else {
+            self.info(
+                Level::Warning,
+                "Connect to a database first: pick one on the left.",
+            );
+            return cx.notify();
+        };
+        let Some(mut target) = self.active_config().cloned() else {
+            return;
+        };
+        // Through the same SSH tunnel when there is one.
+        if let Some(t) = tunnel {
+            target.host = Some("127.0.0.1".into());
+            target.port = Some(t.forward.local.port());
+        }
+        let sql = match self.export_sql(cx) {
+            Ok(s) => s,
+            Err(why) => {
+                self.info(Level::Warning, why);
+                return cx.notify();
+            }
+        };
+        let format = self.export_format(kind, &sql);
+        let progress = olv_grid::export::Progress::default();
+        let secrets = self.secrets.clone();
+        let (p, dest) = (progress.clone(), path.clone());
+        let pending = io::spawn(async move {
+            let mut part = dest.clone().into_os_string();
+            part.push(".part");
+            let part = std::path::PathBuf::from(part);
+            let mut session = olv_drivers::connect(&target, &*secrets).await?;
+            let file = std::fs::File::create(&part)
+                .map_err(|e| DriverError::query(format!("Cannot write {}: {e}", part.display())))?;
+            let mut sink = olv_grid::export::ExportSink::new(
+                std::io::BufWriter::with_capacity(1 << 20, file),
+                format,
+                p.clone(),
+            );
+            let ran = session.execute(&sql, &mut sink).await;
+            let written = sink.finish();
+            let outcome = match (ran, written) {
+                (Err(e), _) => Err(e),
+                (Ok(_), Err(e)) => Err(DriverError::query(format!("Writing the file failed: {e}"))),
+                (Ok(_), Ok(_)) if p.cancelled() => Err(DriverError::cancelled()),
+                (Ok(_), Ok(rows)) => std::fs::rename(&part, &dest).map(|_| rows).map_err(|e| {
+                    DriverError::query(format!("Cannot save {}: {e}", dest.display()))
+                }),
+            };
+            if outcome.is_err() {
+                let _ = std::fs::remove_file(&part);
+            }
+            outcome
+        });
+        let started = Instant::now();
+        self.export_job = Some(ExportJob {
+            path,
+            progress,
+            state: ExportState::Running,
+        });
+        cx.notify();
+
+        // Redraw the row count while it runs.
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(250))
+                .await;
+            let running = this.update(cx, |this, cx| {
+                cx.notify();
+                matches!(
+                    this.export_job,
+                    Some(ExportJob {
+                        state: ExportState::Running,
+                        ..
+                    })
+                )
+            });
+            if !matches!(running, Ok(true)) {
+                break;
+            }
+        })
+        .detach();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            let result = pending.wait(&executor).await;
+            let _ = this.update(cx, |this, cx| {
+                let Some(job) = &mut this.export_job else {
+                    return;
+                };
+                let file = job.path.display().to_string();
+                match result {
+                    Ok(Ok(rows)) => {
+                        let secs = started.elapsed().as_secs_f64();
+                        job.state = ExportState::Done { rows, secs };
+                        this.info(
+                            Level::Info,
+                            format!(
+                                "Exported {} rows to {file} in {secs:.1} s.",
+                                thousands(rows)
+                            ),
+                        );
+                    }
+                    Ok(Err(e)) if e.kind == ErrorKind::Cancelled => {
+                        this.export_job = None;
+                        this.info(Level::Warning, "Export cancelled; no file was saved.");
+                    }
+                    Ok(Err(e)) => {
+                        job.state = ExportState::Failed(e.message.clone());
+                        this.info(Level::Error, format!("Export failed: {}", e.message));
+                    }
+                    Err(e) => {
+                        job.state = ExportState::Failed(e.clone());
+                        this.info(Level::Error, format!("Export failed: {e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn cancel_export(&mut self, cx: &mut Context<Self>) {
+        if let Some(job) = &self.export_job {
+            job.progress.cancel();
+        }
+        cx.notify();
+    }
+
+    fn export_csv(&mut self, _: &ExportCsv, w: &mut Window, cx: &mut Context<Self>) {
+        self.export_results(ExportKind::Csv, w, cx);
+    }
+    fn export_json(&mut self, _: &ExportJson, w: &mut Window, cx: &mut Context<Self>) {
+        self.export_results(ExportKind::Json, w, cx);
+    }
+    fn export_sql_action(&mut self, _: &ExportSql, w: &mut Window, cx: &mut Context<Self>) {
+        self.export_results(ExportKind::Sql, w, cx);
+    }
+
+    /// The status-bar item for the current export.
+    fn render_export_status(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let job = self.export_job.as_ref()?;
+        let file = job
+            .path
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let base = h_flex().gap_1p5().items_center();
+        Some(match &job.state {
+            ExportState::Running => base
+                .child(icons::export().size(px(12.)))
+                .child(format!(
+                    "Exporting {file} · {} rows",
+                    thousands(job.progress.rows())
+                ))
+                .child(
+                    Button::new("export-cancel")
+                        .ghost()
+                        .xsmall()
+                        .label("Cancel")
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_export(cx))),
+                )
+                .into_any_element(),
+            ExportState::Done { rows, secs } => {
+                let path = job.path.clone();
+                base.child(
+                    div()
+                        .text_color(colors::ok_text())
+                        .child(icons::ok_mark().size(px(12.))),
+                )
+                .child(format!(
+                    "Exported {file} · {} rows · {secs:.1} s",
+                    thousands(*rows)
+                ))
+                .child(
+                    Button::new("export-reveal")
+                        .ghost()
+                        .xsmall()
+                        .icon(icons::folder())
+                        .tooltip("Show in folder")
+                        .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                )
+                .child(
+                    Button::new("export-dismiss")
+                        .ghost()
+                        .xsmall()
+                        .icon(icons::close())
+                        .tooltip("Dismiss")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.export_job = None;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element()
+            }
+            ExportState::Failed(why) => base
+                .text_color(colors::error_text())
+                .child(icons::error().size(px(12.)))
+                .child(
+                    div()
+                        .max_w(px(420.))
+                        .truncate()
+                        .child(format!("Export of {file} failed: {why}")),
+                )
+                .child(
+                    Button::new("export-dismiss")
+                        .ghost()
+                        .xsmall()
+                        .icon(icons::close())
+                        .tooltip("Dismiss")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.export_job = None;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        })
     }
 
     // ---- value viewer -----------------------------------------------------------------
@@ -1757,6 +2167,9 @@ impl Workspace {
                             self.refresh_tables(window, cx);
                         }
                         self.remember(&sql, Ok(&summary));
+                        if !wrote {
+                            self.result_sql = Some(sql.clone());
+                        }
                         self.log.push(LogEntry {
                             sql,
                             connection,
@@ -3790,6 +4203,30 @@ impl Workspace {
             .as_ref()
             .map(|p| self.render_value_panel(p, cx).into_any_element());
         let has_rows = !self.table.read(cx).delegate().result.rows.is_empty();
+        let ws = cx.entity().downgrade();
+        let export_btn = (has_rows && self.output_tab == OutputTab::Results).then(|| {
+            Button::new("export-menu")
+                .ghost()
+                .xsmall()
+                .icon(icons::export())
+                .label("Export")
+                .tooltip("Save every row to a file: runs the query again on a second connection")
+                .dropdown_menu(move |mut menu, _, _| {
+                    for (label, kind) in [
+                        ("CSV", ExportKind::Csv),
+                        ("JSON", ExportKind::Json),
+                        ("SQL INSERT statements", ExportKind::Sql),
+                    ] {
+                        let ws = ws.clone();
+                        menu =
+                            menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
+                                let _ =
+                                    ws.update(cx, |this, cx| this.export_results(kind, window, cx));
+                            }));
+                    }
+                    menu
+                })
+        });
         let value_btn = (has_rows && self.output_tab == OutputTab::Results).then(|| {
             Button::new("show-value")
                 .xsmall()
@@ -4063,6 +4500,7 @@ impl Workspace {
                     .child(tab("tab-messages", msg_label, OutputTab::Messages))
                     .child(tab("tab-log", "Execution log".into(), OutputTab::Log))
                     .child(div().flex_1())
+                    .children(export_btn)
                     .children(value_btn)
                     .child(
                         div()
@@ -4171,6 +4609,7 @@ impl Workspace {
                             }),
                     )
             }))
+            .children(self.render_export_status(cx))
             // Looks like status, acts like a control: click to switch.
             .child(
                 h_flex()
@@ -4281,6 +4720,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_palette))
             .on_action(cx.listener(Self::show_history_action))
             .on_action(cx.listener(Self::show_value))
+            .on_action(cx.listener(Self::export_csv))
+            .on_action(cx.listener(Self::export_json))
+            .on_action(cx.listener(Self::export_sql_action))
             .relative()
             .bg(colors::bg_base())
             .text_color(colors::text())
