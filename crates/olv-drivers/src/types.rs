@@ -175,6 +175,14 @@ pub struct ColumnRef {
     pub data_type: String,
 }
 
+/// Who the server thinks we are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Role {
+    pub name: String,
+    /// Can bypass permissions (PostgreSQL superuser, MySQL SUPER).
+    pub superuser: bool,
+}
+
 /// What the schema tree shows when a table is opened: loaded on demand.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TableDetail {
@@ -283,6 +291,11 @@ pub trait Session: Send {
 
     /// Server name and version, e.g. `PostgreSQL 16.4`.
     async fn server_version(&mut self) -> Result<String, DriverError>;
+
+    /// The role this session runs as; `None` where the engine has no users.
+    async fn whoami(&mut self) -> Result<Option<Role>, DriverError> {
+        Ok(None)
+    }
 }
 
 #[cfg(test)]

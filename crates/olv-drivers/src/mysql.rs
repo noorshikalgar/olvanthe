@@ -364,6 +364,27 @@ impl Session for MySqlSession {
         Ok(detail)
     }
 
+    async fn whoami(&mut self) -> Result<Option<Role>, DriverError> {
+        // "dev@%": the account as the server matched it.
+        let name = self
+            .cell("select current_user()")
+            .await?
+            .unwrap_or_default();
+        let (user, host) = name.rsplit_once('@').unwrap_or((&name, "%"));
+        let grantee = format!("'{user}'@'{host}'");
+        let superuser = self
+            .bound(
+                "select count(*) from information_schema.user_privileges \
+                 where grantee = ? and privilege_type = ?",
+                (grantee, "SUPER".to_owned()),
+            )
+            .await?
+            .first()
+            .and_then(|r| r[0].clone())
+            .is_some_and(|n| n != "0");
+        Ok(Some(Role { name, superuser }))
+    }
+
     async fn server_version(&mut self) -> Result<String, DriverError> {
         let v = self.rows("select version()").await?;
         let v = v
@@ -809,6 +830,11 @@ mod tests {
         if let Some((cfg, pass)) = config("OLV_TEST_MYSQL") {
             let mut s = MySqlSession::connect(&cfg, pass.as_deref()).await.unwrap();
             crate::describe_check::check(&mut s, None).await;
+            let role = s.whoami().await.unwrap().unwrap();
+            assert!(
+                role.name.starts_with(&format!("{}@", cfg.user.unwrap())),
+                "{role:?}"
+            );
         }
     }
 

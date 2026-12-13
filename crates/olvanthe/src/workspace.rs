@@ -57,6 +57,8 @@ enum ConnState {
         session: SharedSession,
         cancel: CancelHandle,
         version: String,
+        /// Who we are on the server (shown in the status bar).
+        role: Option<olv_drivers::Role>,
         /// Set when the connection goes through an SSH host. Dropping it
         /// closes the local port.
         tunnel: Option<Tunnel>,
@@ -825,10 +827,11 @@ impl Workspace {
                 }
             };
             let version = session.server_version().await.unwrap_or_default();
+            let role = session.whoami().await.ok().flatten();
             let tables = session.list_tables().await.unwrap_or_default();
             let columns = session.list_columns().await.unwrap_or_default();
             let cancel = session.cancel_handle();
-            Ok::<_, DriverError>((session, version, tables, columns, cancel, tunnel))
+            Ok::<_, DriverError>((session, version, role, tables, columns, cancel, tunnel))
         });
         cx.spawn_in(window, async move |this, cx| {
             let executor = cx.background_executor().clone();
@@ -842,13 +845,14 @@ impl Workspace {
                     return; // the user picked another connection meanwhile
                 }
                 match result {
-                    Ok((session, version, tables, columns, cancel, tunnel)) => {
+                    Ok((session, version, role, tables, columns, cancel, tunnel)) => {
                         *this.schema.borrow_mut() = build_schema(&tables, columns);
                         this.tables = tables;
                         this.conn = ConnState::Connected {
                             session: Arc::new(AsyncMutex::new(session)),
                             cancel,
                             version,
+                            role,
                             tunnel,
                         };
                     }
@@ -4607,6 +4611,29 @@ impl Workspace {
                                 ConnState::Failed(_) => "Not connected",
                                 ConnState::Disconnected => "Disconnected",
                             }),
+                    )
+                    // Which role: a superuser can do anything, so say so.
+                    .when_some(
+                        match &self.conn {
+                            ConnState::Connected { role, .. } => role.clone(),
+                            _ => None,
+                        },
+                        |d, role| {
+                            d.child(
+                                div()
+                                    .text_color(colors::text_muted())
+                                    .child(format!("as {}", role.name)),
+                            )
+                            .when(role.superuser, |d| {
+                                d.child(
+                                    h_flex()
+                                        .gap_1()
+                                        .text_color(colors::warn())
+                                        .child(icons::superuser().size(px(12.)))
+                                        .child("superuser"),
+                                )
+                            })
+                        },
                     )
             }))
             .children(self.render_export_status(cx))

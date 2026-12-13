@@ -48,6 +48,7 @@ icons! {
     error => "circle-x",
     ok_mark => "circle-check",
     pin => "pin",
+    superuser => "shield-alert",
     export => "download",
     folder => "folder-open",
     wrap => "wrap-text",

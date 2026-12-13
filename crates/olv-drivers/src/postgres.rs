@@ -342,6 +342,22 @@ impl Session for PgSession {
         })
     }
 
+    async fn whoami(&mut self) -> Result<Option<Role>, DriverError> {
+        let row = self
+            .client
+            .query_one(
+                "select current_user::text, \
+                 coalesce((select rolsuper from pg_roles where rolname = current_user), false)",
+                &[],
+            )
+            .await
+            .map_err(|e| map_err(&e))?;
+        Ok(Some(Role {
+            name: row.get(0),
+            superuser: row.get(1),
+        }))
+    }
+
     async fn server_version(&mut self) -> Result<String, DriverError> {
         let row = self
             .client
@@ -433,6 +449,8 @@ mod tests {
         let Some((cfg, pass)) = config() else { return };
         let mut s = PgSession::connect(&cfg, pass.as_deref()).await.unwrap();
         crate::describe_check::check(&mut s, Some("public")).await;
+        let role = s.whoami().await.unwrap().unwrap();
+        assert_eq!(Some(&role.name), cfg.user.as_ref());
     }
 
     #[tokio::test]
