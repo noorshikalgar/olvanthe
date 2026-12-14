@@ -1541,6 +1541,7 @@ impl Workspace {
             strip = strip.child(
                 h_flex()
                     .id(("result-tab", ix))
+                    .debug_selector(move || format!("result-{ix}"))
                     .h(px(24.))
                     .px_2()
                     .gap_2()
@@ -2075,6 +2076,7 @@ impl Workspace {
             list = list.child(
                 v_flex()
                     .id(SharedString::from(format!("hist-{i}")))
+                    .debug_selector(move || format!("hist-{i}"))
                     .px_2()
                     .py_2()
                     .gap_1()
@@ -2119,6 +2121,7 @@ impl Workspace {
                                     .group_hover("hist-row", |s| s.visible())
                                     .child(
                                         Button::new(SharedString::from(format!("hist-run-{i}")))
+                                            .debug_selector(move || format!("hist-run-{i}"))
                                             .ghost()
                                             .xsmall()
                                             .icon(icons::play())
@@ -3936,6 +3939,7 @@ impl Workspace {
                     )
                     .child(
                         Button::new("new-conn")
+                            .debug_selector(|| "new-conn".into())
                             .ghost()
                             .small()
                             .icon(icons::plus())
@@ -4483,6 +4487,7 @@ impl Workspace {
             .when(!running, |d| {
                 d.child(
                     Button::new("run")
+                        .debug_selector(|| "run".into())
                         .primary()
                         .small()
                         .icon(icons::play())
@@ -4502,6 +4507,7 @@ impl Workspace {
                 )
                 .child(
                     Button::new("run-script")
+                        .debug_selector(|| "run-script".into())
                         .small()
                         .icon(icons::run_script())
                         .label("Run all")
@@ -4514,6 +4520,7 @@ impl Workspace {
             .when(running, |d| {
                 d.child(
                     Button::new("cancel")
+                        .debug_selector(|| "cancel".into())
                         .danger()
                         .small()
                         .icon(icons::stop())
@@ -4527,6 +4534,7 @@ impl Workspace {
             .child(div().w(px(1.)).h(px(16.)).bg(colors::border()))
             .child(
                 Button::new("commit-mode")
+                    .debug_selector(|| "commit-mode".into())
                     .small()
                     .icon(icons::commit_mode())
                     .label(if manual {
@@ -4542,6 +4550,7 @@ impl Workspace {
             .when(self.doc.tx_open, |d| {
                 d.child(
                     Button::new("commit")
+                        .debug_selector(|| "commit".into())
                         .success()
                         .small()
                         .icon(icons::commit())
@@ -4551,6 +4560,7 @@ impl Workspace {
                 )
                 .child(
                     Button::new("rollback")
+                        .debug_selector(|| "rollback".into())
                         .small()
                         .icon(icons::rollback())
                         .label("Rollback")
@@ -4698,6 +4708,7 @@ impl Workspace {
                                 })
                                 .child(
                                     Button::new(("close-tab", ix))
+                                        .debug_selector(move || format!("close-tab-{ix}"))
                                         .ghost()
                                         .xsmall()
                                         .icon(icons::close())
@@ -4738,6 +4749,7 @@ impl Workspace {
         tools = tools.when(self.tabs.len() > 1, |bar| {
             bar.child(
                 Button::new("all-tabs")
+                    .debug_selector(|| "all-tabs".into())
                     .ghost()
                     .small()
                     .icon(icons::chevron_down())
@@ -5494,6 +5506,7 @@ impl Workspace {
         let ws = cx.entity().downgrade();
         let export_btn = (has_rows && self.doc.output_tab == OutputTab::Results).then(|| {
             Button::new("export-menu")
+                .debug_selector(|| "export-menu".into())
                 .ghost()
                 .small()
                 .icon(icons::export())
@@ -5517,6 +5530,7 @@ impl Workspace {
         });
         let value_btn = (has_rows && self.doc.output_tab == OutputTab::Results).then(|| {
             Button::new("show-value")
+                .debug_selector(|| "show-value".into())
                 .small()
                 .icon(icons::value())
                 .label("Value")
@@ -5827,6 +5841,7 @@ impl Workspace {
                             .children(value_btn)
                             .child(
                                 Button::new("hide-output")
+                                    .debug_selector(|| "hide-output".into())
                                     .ghost()
                                     .small()
                                     .icon(icons::chevron_down())
@@ -5991,6 +6006,7 @@ impl Workspace {
                     d.child(
                         h_flex()
                             .id("status-commit-mode")
+                            .debug_selector(|| "status-commit-mode".into())
                             .gap_1()
                             .px_1()
                             .rounded(px(4.))

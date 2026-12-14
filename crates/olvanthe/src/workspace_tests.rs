@@ -1837,3 +1837,256 @@ fn sql_tabs_come_back_after_a_restart(cx: &mut TestAppContext) {
         assert_eq!(w.parked[0].want, Some(wh), "connects when first shown");
     });
 }
+
+// ---- journeys: what a user does with the mouse, and the same by keys --------------
+
+fn show_output(f: &Fixture) -> bool {
+    f.ws.read_with(&f.cx, |w, _| w.show_output)
+}
+
+fn result_tab_count(f: &Fixture) -> usize {
+    f.ws.read_with(&f.cx, |w, _| w.doc.result_tabs.len())
+}
+
+/// The toolbar picker points this tab at another connection; no new tab.
+#[gpui::test]
+fn the_picker_points_this_tab_at_another_connection(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    add_sqlite(&mut f, "warehouse");
+    click(&mut f, "conn-picker");
+    // Items: test-db, warehouse, then New connection.
+    f.cx.simulate_keystrokes("down down enter");
+    wait(&mut f, "warehouse connected", |w| {
+        w.active_config().is_some_and(|c| c.name == "warehouse")
+            && matches!(w.doc.conn, ConnState::Connected { .. })
+    });
+    assert_eq!(query_tab_count(&f), 1, "the same tab, not a new one");
+}
+
+/// Run and Run all by mouse; each result chip shows its own rows.
+#[gpui::test]
+fn run_and_run_all_with_the_mouse(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    set_sql(&mut f, "select * from items;\nselect 1 as one;");
+    click(&mut f, "run");
+    wait(&mut f, "first statement ran", finished);
+    assert_eq!(rows(&f), 3, "Run runs the statement under the caret");
+
+    click(&mut f, "run-script");
+    wait(&mut f, "both ran", |w| {
+        finished(w) && w.doc.result_tabs.len() == 2
+    });
+    assert_eq!(rows(&f), 1, "the last result shows first");
+    click(&mut f, "result-0");
+    assert_eq!(rows(&f), 3, "the first chip brings back the first result");
+    click(&mut f, "result-1");
+    assert_eq!(rows(&f), 1);
+    assert_eq!(result_tab_count(&f), 2);
+}
+
+/// A runaway query stops with the Cancel button and with the key, and the
+/// tab still runs the next query.
+#[gpui::test]
+fn cancel_stops_a_long_query_by_button_and_by_key(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let long = "with recursive c(x) as (select 1 union all select x + 1 from c \
+                where x < 2000000000) select count(*) from c;";
+    for by_key in [false, true] {
+        set_sql(&mut f, long);
+        click(&mut f, "run");
+        wait(&mut f, "running", |w| {
+            matches!(w.doc.run, RunState::Running { .. })
+        });
+        if by_key {
+            f.cx.simulate_keystrokes("ctrl-.");
+        } else {
+            click(&mut f, "cancel");
+        }
+        wait(&mut f, "stopped", finished);
+        f.ws.read_with(&f.cx, |w, _| {
+            assert!(
+                matches!(w.doc.run, RunState::Failed(_)),
+                "cancelled, not finished"
+            );
+        });
+    }
+    set_sql(&mut f, "select * from items;");
+    click(&mut f, "run");
+    wait(&mut f, "ran after cancel", finished);
+    assert_eq!(rows(&f), 3, "the session still works");
+}
+
+/// The panel hides with its button and comes back with the key.
+#[gpui::test]
+fn hide_output_by_button_and_bring_it_back_by_key(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    assert!(show_output(&f));
+    click(&mut f, "hide-output");
+    assert!(!show_output(&f));
+    f.cx.simulate_keystrokes("ctrl-j");
+    f.cx.run_until_parked();
+    assert!(show_output(&f));
+}
+
+/// The ✕ on the active tab closes it; the other tab comes to the front.
+#[gpui::test]
+fn close_the_active_tab_with_its_x(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    f.cx.simulate_keystrokes("ctrl-t");
+    f.cx.run_until_parked();
+    assert_eq!(query_tab_count(&f), 2);
+    let active = f.ws.read_with(&f.cx, |w, _| w.active_tab);
+    let sel: &'static str = if active == 1 {
+        "close-tab-1"
+    } else {
+        "close-tab-0"
+    };
+    click(&mut f, sel);
+    assert_eq!(query_tab_count(&f), 1);
+    assert_eq!(front_connection(&f).as_deref(), Some("test-db"));
+}
+
+/// Commit mode from the toolbar; the status bar flags manual mode and
+/// switches it back.
+#[gpui::test]
+fn commit_mode_from_toolbar_and_status_bar(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    assert!(
+        !on_screen(&mut f, "status-commit-mode"),
+        "auto-commit is not flagged"
+    );
+    click(&mut f, "commit-mode");
+    f.ws.read_with(&f.cx, |w, _| {
+        assert_eq!(w.doc.commit_mode, CommitMode::Manual)
+    });
+    assert!(
+        on_screen(&mut f, "status-commit-mode"),
+        "manual mode is flagged"
+    );
+    click(&mut f, "status-commit-mode");
+    f.ws.read_with(&f.cx, |w, _| {
+        assert_eq!(w.doc.commit_mode, CommitMode::Auto)
+    });
+    assert!(!on_screen(&mut f, "status-commit-mode"));
+}
+
+/// History: a row click puts the SQL in the editor; run-again runs it.
+#[gpui::test]
+fn history_row_opens_and_run_again_runs(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    set_sql(&mut f, "select name from items where id = 2;");
+    click(&mut f, "run");
+    wait(&mut f, "ran", finished);
+    set_sql(&mut f, "");
+    click(&mut f, "act-history");
+    click(&mut f, "hist-0");
+    assert!(
+        editor_text(&f).contains("select name from items where id = 2;"),
+        "the SQL is back in the editor"
+    );
+    set_sql(&mut f, "select 1;");
+    click(&mut f, "run");
+    wait(&mut f, "ran", finished);
+    // The panel is still open.
+    // Newest first: hist-1 is the items query. Its run button shows on hover.
+    assert!(
+        !on_screen(&mut f, "hist-run-1"),
+        "hidden until the row is hovered"
+    );
+    let row = f.cx.debug_bounds("hist-1").expect("row").center();
+    f.cx.simulate_mouse_move(row, None, gpui::Modifiers::none());
+    f.cx.run_until_parked();
+    click(&mut f, "hist-run-1");
+    wait(&mut f, "ran again", finished);
+    assert_eq!(rows(&f), 1);
+    f.ws.read_with(&f.cx, |w, cx| {
+        let r = &w.doc.table.read(cx).delegate().result;
+        assert_eq!(r.columns[0].name, "name", "it ran the history query");
+    });
+}
+
+/// The "+" in the Connections header opens the dialog, like Ctrl+N.
+#[gpui::test]
+fn plus_in_the_tree_opens_the_dialog(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    click(&mut f, "new-conn");
+    assert!(on_screen(&mut f, "form-save"));
+    click(&mut f, "form-cancel");
+    assert!(!on_screen(&mut f, "form-save"));
+}
+
+/// In manual mode the Commit and Rollback buttons show with an open
+/// transaction and do what they say.
+#[gpui::test]
+fn commit_and_rollback_with_the_mouse(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    assert!(
+        !on_screen(&mut f, "commit"),
+        "no transaction, no Commit button"
+    );
+    click(&mut f, "commit-mode");
+    set_sql(&mut f, "insert into items (name) values ('x')");
+    click(&mut f, "run");
+    wait(&mut f, "insert in a transaction", |w| {
+        finished(w) && w.doc.tx_open
+    });
+    click(&mut f, "rollback");
+    wait(&mut f, "rolled back", |w| !w.doc.tx_open);
+    assert_eq!(count_items(&f), 3);
+    assert!(
+        !on_screen(&mut f, "commit"),
+        "buttons go with the transaction"
+    );
+
+    click(&mut f, "run");
+    wait(&mut f, "insert in a transaction", |w| {
+        finished(w) && w.doc.tx_open
+    });
+    click(&mut f, "commit");
+    wait(&mut f, "committed", |w| !w.doc.tx_open);
+    assert_eq!(count_items(&f), 4);
+}
+
+/// Ctrl+Tab goes round the tabs; the all-tabs menu jumps to one.
+#[gpui::test]
+fn switch_tabs_by_key_and_by_the_all_tabs_menu(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    f.cx.simulate_keystrokes("ctrl-t ctrl-t");
+    f.cx.run_until_parked();
+    let active = |f: &Fixture| f.ws.read_with(&f.cx, |w, _| w.active_tab);
+    let start = active(&f);
+    f.cx.simulate_keystrokes("ctrl-tab");
+    f.cx.run_until_parked();
+    assert_eq!(active(&f), (start + 1) % 3);
+    f.cx.simulate_keystrokes("ctrl-tab ctrl-tab");
+    f.cx.run_until_parked();
+    assert_eq!(active(&f), start, "round and back");
+
+    click(&mut f, "all-tabs");
+    f.cx.simulate_keystrokes("down enter");
+    f.cx.run_until_parked();
+    assert_eq!(active(&f), 0, "the first entry is the first tab");
+}
+
+/// History search: words in any order narrow the list.
+#[gpui::test]
+fn history_search_narrows_the_list(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    for sql in [
+        "select name from items;",
+        "select count(*) from items;",
+        "select 1;",
+    ] {
+        set_sql(&mut f, sql);
+        click(&mut f, "run");
+        wait(&mut f, "ran", finished);
+    }
+    click(&mut f, "act-history");
+    assert!(on_screen(&mut f, "hist-2"), "all three listed");
+    let search = f.ws.read_with(&f.cx, |w, _| w.history_search.clone());
+    f.cx.update(|window, cx| search.update(cx, |s, cx| s.focus(window, cx)));
+    f.cx.simulate_input("items count");
+    f.cx.run_until_parked();
+    assert!(on_screen(&mut f, "hist-0"));
+    assert!(!on_screen(&mut f, "hist-1"), "only the count query matches");
+}
