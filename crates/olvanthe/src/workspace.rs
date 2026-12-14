@@ -15,7 +15,8 @@ use gpui_kit::component::input::{
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_kit::component::table::{DataTable, TableEvent, TableState};
 use gpui_kit::component::{
-    h_flex, h_resizable, resizable_panel, v_flex, v_resizable, Disableable, Icon, Sizable, TitleBar,
+    h_flex, h_resizable, resizable_panel, v_flex, v_resizable, Disableable, Icon, Selectable,
+    Sizable, TitleBar,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -1398,7 +1399,7 @@ impl Workspace {
             .file_name()
             .map(|f| f.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let base = h_flex().gap_1p5().items_center();
+        let base = h_flex().gap_2().items_center();
         Some(match &job.state {
             ExportState::Running => base
                 .child(icons::export().size(px(12.)))
@@ -1542,7 +1543,7 @@ impl Workspace {
                     .id(("result-tab", ix))
                     .h(px(24.))
                     .px_2()
-                    .gap_1p5()
+                    .gap_2()
                     .flex_shrink_0()
                     .rounded(px(4.))
                     .text_size(px(ts::SMALL))
@@ -1644,8 +1645,9 @@ impl Workspace {
             Button::new(SharedString::from(format!("vv-{}", m.label())))
                 .small()
                 .label(m.label())
-                .when(p.mode == m, |b| b.primary())
-                .when(p.mode != m, |b| b.ghost())
+                // A view switch, not an action: quiet, selected state only.
+                .ghost()
+                .selected(p.mode == m)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(p) = &mut this.doc.value_panel {
                         p.mode = m;
@@ -1744,7 +1746,7 @@ impl Workspace {
                 d.child(
                     div()
                         .px_3()
-                        .py_1p5()
+                        .py_2()
                         .border_t_1()
                         .border_color(colors::border())
                         .child(small_text(
@@ -1855,7 +1857,7 @@ impl Workspace {
         let query = p.input.read(cx).value().to_string();
         let hits = palette_matches(&query);
         let all = commands();
-        let mut list = v_flex().p_1().gap(px(1.));
+        let mut list = v_flex().p_1();
         for (row, &ix) in hits.iter().enumerate() {
             let (name, action) = &all[ix];
             let keys = window
@@ -2027,22 +2029,35 @@ impl Workspace {
             Button::new(id)
                 .small()
                 .label(label)
-                .when(self.history_all == all, |b| b.primary())
-                .when(self.history_all != all, |b| b.ghost())
+                .ghost()
+                .selected(self.history_all == all)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.history_all = all;
                     cx.notify();
                 }))
         };
 
-        let mut list = v_flex().px_1p5().gap(px(1.));
+        let mut list = v_flex().px_2();
         for (i, e) in found.iter().take(300).enumerate() {
-            let first = e.sql.lines().next().unwrap_or_default().to_owned();
-            let more = e.sql.lines().count() > 1;
+            // Preview the SQL itself, not a leading comment or blank line.
+            let mut lines = e
+                .sql
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with("--"));
+            let first = lines
+                .next()
+                .unwrap_or_else(|| e.sql.lines().next().unwrap_or_default())
+                .to_owned();
+            let more = lines.next().is_some();
             let mut facts = Vec::new();
             if e.ok {
                 if let Some(r) = e.rows {
-                    facts.push(format!("{r} {}", if r == 1 { "row" } else { "rows" }));
+                    facts.push(format!(
+                        "{} {}",
+                        thousands(r),
+                        if r == 1 { "row" } else { "rows" }
+                    ));
                 }
                 facts.push(format!("{} ms", e.ms));
             } else {
@@ -2061,16 +2076,18 @@ impl Workspace {
                 v_flex()
                     .id(SharedString::from(format!("hist-{i}")))
                     .px_2()
-                    .py_1p5()
-                    .gap_0p5()
+                    .py_2()
+                    .gap_1()
                     .rounded(px(4.))
+                    .group("hist-row")
                     .cursor_pointer()
                     .hover(|d| d.bg(colors::bg_elevated()))
                     .child(
                         h_flex()
-                            .gap_1p5()
+                            .gap_2()
                             .child(
                                 div()
+                                    .w(px(16.))
                                     .flex_shrink_0()
                                     .text_color(if e.ok {
                                         colors::ok_text()
@@ -2095,20 +2112,26 @@ impl Workspace {
                                     .text_size(px(ts::MONO))
                                     .child(if more { format!("{first} …") } else { first }),
                             )
+                            // Run again shows on the row under the mouse.
                             .child(
-                                Button::new(SharedString::from(format!("hist-run-{i}")))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(icons::play())
-                                    .tooltip(tip)
-                                    .disabled(active_name.is_none())
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.rerun_from_history(run_sql.clone(), window, cx)
-                                    })),
+                                div()
+                                    .invisible()
+                                    .group_hover("hist-row", |s| s.visible())
+                                    .child(
+                                        Button::new(SharedString::from(format!("hist-run-{i}")))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(icons::play())
+                                            .tooltip(tip)
+                                            .disabled(active_name.is_none())
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.rerun_from_history(run_sql.clone(), window, cx)
+                                            })),
+                                    ),
                             ),
                     )
-                    .child(div().pl(px(19.)).child(small_text(facts.join(" · "))))
+                    .child(div().pl_6().child(small_text(facts.join(" · "))))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_from_history(open_sql.clone(), window, cx)
                     })),
@@ -2133,7 +2156,7 @@ impl Workspace {
             .child(
                 h_flex()
                     .h(px(36.))
-                    .pl(px(14.))
+                    .pl_4()
                     .pr_2()
                     .gap_1()
                     .child(
@@ -2150,7 +2173,7 @@ impl Workspace {
                     .child(scope_btn("hist-all", "All", true)),
             )
             .child(
-                div().px_2().pb_2().child(
+                div().px_2().pt_1().pb_2().child(
                     Input::new(&self.history_search)
                         .small()
                         .prefix(icons::search().size(px(13.))),
@@ -3380,13 +3403,13 @@ pub(crate) enum Detail {
 
 /// Columns, then indexes, then foreign keys, indented under the table.
 fn render_detail(qualified: &str, detail: &Detail) -> Div {
-    let body = v_flex().pl(px(30.)).pr_2().pb_1();
+    let body = v_flex().pl_8().pr_2().pb_1();
     let d = match detail {
         Detail::Loading => return body.child(div().h(px(26.)).child(small_text("Loading…"))),
         Detail::Failed(msg) => {
             return body.child(
                 h_flex()
-                    .gap_1p5()
+                    .gap_2()
                     .py_1()
                     .text_color(colors::warn())
                     .child(icons::warning().size(px(13.)))
@@ -3410,7 +3433,7 @@ fn render_detail(qualified: &str, detail: &Detail) -> Div {
         h_flex()
             .id(SharedString::from(id))
             .h(px(26.))
-            .gap_1p5()
+            .gap_2()
             .child(
                 div()
                     .w(px(13.))
@@ -3443,8 +3466,8 @@ fn render_detail(qualified: &str, detail: &Detail) -> Div {
     };
     let heading = |text: &'static str| {
         div()
-            .pt_1p5()
-            .pb_0p5()
+            .pt_2()
+            .pb_1()
             .text_size(px(ts::SMALL))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(colors::text_muted())
@@ -3723,7 +3746,7 @@ impl Workspace {
     }
 
     fn render_side_panel(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut list = v_flex().gap(px(1.)).px_1p5();
+        let mut list = v_flex().px_2();
         for env in [
             Environment::Prod,
             Environment::Staging,
@@ -3746,7 +3769,7 @@ impl Workspace {
                     .mt_1()
                     .text_size(px(ts::SMALL))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .gap_1p5()
+                    .gap_2()
                     .text_color(colors::text_muted())
                     .child(icons::chevron_down().size(px(12.)))
                     .child(env.label()),
@@ -3765,7 +3788,7 @@ impl Workspace {
                             move || format!("conn-{name}")
                         })
                         .h(px(32.))
-                        .pl(px(20.))
+                        .pl(px(28.))
                         .pr_2()
                         .gap_2()
                         .rounded(px(6.))
@@ -3808,7 +3831,7 @@ impl Workspace {
             }
         }
 
-        let mut schema = v_flex().px_1p5().text_size(px(ts::SMALL));
+        let mut schema = v_flex().px_2().text_size(px(ts::SMALL));
         if self.active_config().is_some() && matches!(self.doc.conn, ConnState::Connected { .. }) {
             let (style, current_db) = match self.active_config() {
                 Some(c) if c.engine == Engine::Mysql => {
@@ -3832,7 +3855,7 @@ impl Workspace {
                     h_flex()
                         .id(SharedString::from(format!("tbl-{qualified}")))
                         .h(px(32.))
-                        .pl_0p5()
+                        .pl_2()
                         .pr_2()
                         .gap_1()
                         .rounded(px(4.))
@@ -3901,7 +3924,7 @@ impl Workspace {
             .child(
                 h_flex()
                     .h(px(36.))
-                    .pl(px(14.))
+                    .pl_4()
                     .pr_2()
                     .child(
                         div()
@@ -3931,16 +3954,25 @@ impl Workspace {
                     .border_t_1()
                     .border_color(colors::border())
                     .child(
-                        h_flex().h(px(36.)).px(px(14.)).child(
-                            div()
-                                .text_size(px(ts::SMALL))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(colors::text_muted())
-                                .child(match self.active_config() {
-                                    Some(c) => format!("SCHEMA · {}", c.name.to_uppercase()),
-                                    None => "SCHEMA".into(),
-                                }),
-                        ),
+                        h_flex()
+                            .h(px(36.))
+                            .px_4()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(ts::SMALL))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(colors::text_muted())
+                                    .child("SCHEMA"),
+                            )
+                            .children(self.active_config().map(|c| {
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(ts::SMALL))
+                                    .text_color(colors::text_soft())
+                                    .child(c.name.clone())
+                            })),
                     )
                     .child(
                         div()
@@ -3981,8 +4013,8 @@ impl Workspace {
             h_flex()
                 .id(id)
                 .debug_selector(move || id.into())
-                .gap_2p5()
-                .px_2p5()
+                .gap_3()
+                .px_3()
                 .py_2()
                 .rounded(px(6.))
                 .cursor_pointer()
@@ -4065,7 +4097,7 @@ impl Workspace {
                 .child(div().w(px(96.)).child(field("Port", input(&f.port))))
         };
         let password_input = || Input::new(&f.password).mask_toggle().into_any_element();
-        let mut body = v_flex().gap_3p5();
+        let mut body = v_flex().gap_4();
         if !ssh {
             body = body
                 .child(
@@ -4258,7 +4290,7 @@ impl Workspace {
                     .id("form-status")
                     .flex_1()
                     .min_w_0()
-                    .gap_1p5()
+                    .gap_2()
                     .text_size(px(ts::SMALL))
                     .when_some(status, |d, (icon, color, text)| {
                         d.text_color(color)
@@ -4700,7 +4732,7 @@ impl Workspace {
         let mut tools = h_flex()
             .h_full()
             .px_1()
-            .gap_0p5()
+            .gap_1()
             .border_b_1()
             .border_color(colors::border());
         tools = tools.when(self.tabs.len() > 1, |bar| {
@@ -5513,7 +5545,7 @@ impl Workspace {
                 .id(id)
                 .h_full()
                 .px_3()
-                .gap_1p5()
+                .gap_2()
                 .cursor_pointer()
                 .border_r_1()
                 .border_color(colors::border())
@@ -5887,8 +5919,8 @@ impl Workspace {
                 );
                 h_flex()
                     .id("status-connection")
-                    .gap_1p5()
-                    .px_1p5()
+                    .gap_2()
+                    .px_2()
                     .h_full()
                     .cursor_pointer()
                     .hover(|d| d.bg(colors::bg_elevated()))
@@ -5987,7 +6019,7 @@ impl Workspace {
                     .unwrap_or(0);
                 d.child(
                     h_flex()
-                        .gap_1p5()
+                        .gap_2()
                         .px_2()
                         .h(px(18.))
                         .rounded_full()
