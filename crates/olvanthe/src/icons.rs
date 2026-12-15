@@ -67,4 +67,7 @@ icons! {
     moon => "moon",
     server => "server",
     sqlite_file => "hard-drive",
+    edit => "pencil",
+    delete => "trash",
+    arrow_right => "arrow-right",
 }

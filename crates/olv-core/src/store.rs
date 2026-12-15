@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::ConnectionConfig;
+use crate::{ConnectionConfig, TunnelConfig};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -41,31 +41,34 @@ pub fn config_dir() -> Result<PathBuf, StoreError> {
 struct File {
     #[serde(default, rename = "connection")]
     connections: Vec<ConnectionConfig>,
+    #[serde(default, rename = "tunnel", skip_serializing_if = "Vec::is_empty")]
+    tunnels: Vec<TunnelConfig>,
 }
 
-/// Saved connections in `connections.toml`. Holds no secrets.
+/// Saved connections and tunnels in `connections.toml`. Holds no secrets.
 pub struct ConnectionStore {
     path: PathBuf,
     connections: Vec<ConnectionConfig>,
+    tunnels: Vec<TunnelConfig>,
 }
 
 impl ConnectionStore {
     /// Loads the file, or starts empty when it does not exist yet.
     pub fn load(path: impl Into<PathBuf>) -> Result<Self, StoreError> {
         let path = path.into();
-        let connections = match fs::read_to_string(&path) {
-            Ok(text) => {
-                toml::from_str::<File>(&text)
-                    .map_err(|source| StoreError::Parse {
-                        path: path.clone(),
-                        source: Box::new(source),
-                    })?
-                    .connections
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        let file = match fs::read_to_string(&path) {
+            Ok(text) => toml::from_str::<File>(&text).map_err(|source| StoreError::Parse {
+                path: path.clone(),
+                source: Box::new(source),
+            })?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => File::default(),
             Err(source) => return Err(StoreError::Io { path, source }),
         };
-        Ok(Self { path, connections })
+        Ok(Self {
+            path,
+            connections: file.connections,
+            tunnels: file.tunnels,
+        })
     }
 
     pub fn load_default() -> Result<Self, StoreError> {
@@ -98,9 +101,32 @@ impl ConnectionStore {
         self.save()
     }
 
+    pub fn tunnels(&self) -> &[TunnelConfig] {
+        &self.tunnels
+    }
+
+    pub fn tunnel(&self, id: Uuid) -> Option<&TunnelConfig> {
+        self.tunnels.iter().find(|t| t.id == id)
+    }
+
+    /// Adds or replaces a tunnel (by id) and saves.
+    pub fn upsert_tunnel(&mut self, tunnel: TunnelConfig) -> Result<(), StoreError> {
+        match self.tunnels.iter_mut().find(|t| t.id == tunnel.id) {
+            Some(slot) => *slot = tunnel,
+            None => self.tunnels.push(tunnel),
+        }
+        self.save()
+    }
+
+    pub fn remove_tunnel(&mut self, id: Uuid) -> Result<(), StoreError> {
+        self.tunnels.retain(|t| t.id != id);
+        self.save()
+    }
+
     fn save(&self) -> Result<(), StoreError> {
         let text = toml::to_string_pretty(&File {
             connections: self.connections.clone(),
+            tunnels: self.tunnels.clone(),
         })?;
         if let Some(dir) = self.path.parent() {
             fs::create_dir_all(dir).map_err(|source| StoreError::Io {
@@ -151,6 +177,28 @@ mod tests {
 
         let mut store = reloaded;
         store.remove(id).unwrap();
+        assert_eq!(ConnectionStore::load(&path).unwrap().all().len(), 1);
+    }
+
+    #[test]
+    fn tunnels_save_next_to_connections_and_old_files_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("connections.toml");
+        let mut store = ConnectionStore::load(&path).unwrap();
+        let host = ConnectionConfig::ssh("bastion", "10.0.0.1", "ops");
+        let t = TunnelConfig::new("prod db", host.id, "db.internal", 5432);
+        store.upsert(host).unwrap();
+        store.upsert_tunnel(t.clone()).unwrap();
+
+        let again = ConnectionStore::load(&path).unwrap();
+        assert_eq!(again.all().len(), 1);
+        assert_eq!(again.tunnels(), std::slice::from_ref(&t));
+        assert!(std::fs::read_to_string(&path).unwrap().contains("[[tunnel]]"));
+
+        let mut again = again;
+        again.remove_tunnel(t.id).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("tunnel"), "no empty tunnel table left: {text}");
         assert_eq!(ConnectionStore::load(&path).unwrap().all().len(), 1);
     }
 }

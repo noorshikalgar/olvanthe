@@ -328,9 +328,26 @@ impl SshSession {
         remote_host: &str,
         remote_port: u16,
     ) -> Result<LocalForward, SshError> {
-        let listener = TcpListener::bind("127.0.0.1:0")
+        self.forward_on(0, remote_host, remote_port).await
+    }
+
+    /// Like [`forward`](Self::forward), on `127.0.0.1:<local_port>`
+    /// (0 picks a free one).
+    pub async fn forward_on(
+        &self,
+        local_port: u16,
+        remote_host: &str,
+        remote_port: u16,
+    ) -> Result<LocalForward, SshError> {
+        let listener = TcpListener::bind(("127.0.0.1", local_port))
             .await
-            .map_err(|e| SshError::Protocol(format!("could not open a local port: {e}")))?;
+            .map_err(|e| {
+                SshError::Protocol(if e.kind() == std::io::ErrorKind::AddrInUse {
+                    format!("port {local_port} on this computer is already in use")
+                } else {
+                    format!("could not open a local port: {e}")
+                })
+            })?;
         let local = listener
             .local_addr()
             .map_err(|e| SshError::Protocol(e.to_string()))?;

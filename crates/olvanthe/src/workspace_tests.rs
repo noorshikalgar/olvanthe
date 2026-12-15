@@ -299,14 +299,20 @@ fn many_tabs_keep_the_sheet_inside_the_window(cx: &mut TestAppContext) {
     assert_eq!(active, 20);
     let tab = f.cx.debug_bounds("tab-20").expect("active tab drawn");
     let all = f.cx.debug_bounds("all-tabs").expect("count button");
-    assert!(tab.right() <= all.left(), "active tab {tab:?} hides under {all:?}");
+    assert!(
+        tab.right() <= all.left(),
+        "active tab {tab:?} hides under {all:?}"
+    );
     // Going back to the first tab scrolls it into view too.
     click(&mut f, "all-tabs");
     f.cx.simulate_keystrokes("down enter");
     f.cx.run_until_parked();
     let first = f.cx.debug_bounds("tab-0").unwrap();
     let side = f.cx.debug_bounds("side-frame").unwrap();
-    assert!(first.left() >= side.right(), "first tab {first:?} under the sidebar");
+    assert!(
+        first.left() >= side.right(),
+        "first tab {first:?} under the sidebar"
+    );
     // A small window: the toolbar wraps, nothing is cut off.
     f.cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(640.)));
     inside(&mut f, gpui::px(900.));
@@ -332,7 +338,10 @@ fn ssh_hosts_never_become_a_sql_tabs_connection(cx: &mut TestAppContext) {
     // A new editor takes the database, never the host.
     f.cx.simulate_keystrokes("ctrl-t");
     f.cx.run_until_parked();
-    assert_eq!(f.ws.read_with(&f.cx, |w, _| w.doc.active.or(w.doc.want)), db);
+    assert_eq!(
+        f.ws.read_with(&f.cx, |w, _| w.doc.active.or(w.doc.want)),
+        db
+    );
 
     // Even when an old session left the host on the front tab.
     f.ws.update(&mut f.cx, |w, _| {
@@ -341,7 +350,146 @@ fn ssh_hosts_never_become_a_sql_tabs_connection(cx: &mut TestAppContext) {
     });
     f.cx.simulate_keystrokes("ctrl-t");
     f.cx.run_until_parked();
-    assert_eq!(f.ws.read_with(&f.cx, |w, _| w.doc.active.or(w.doc.want)), None);
+    assert_eq!(
+        f.ws.read_with(&f.cx, |w, _| w.doc.active.or(w.doc.want)),
+        None
+    );
+}
+
+/// The rail opens each page; clicking the open one hides the sidebar.
+#[gpui::test]
+fn rail_pages_open_and_toggle(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    for (rail, inside) in [
+        ("act-terminal", "term-local"),
+        ("act-tunnels", "tunnel-add"),
+        ("act-settings", "set-layout-islands"),
+    ] {
+        click(&mut f, rail);
+        assert!(on_screen(&mut f, inside), "{rail} shows {inside}");
+        click(&mut f, rail);
+        assert!(!on_screen(&mut f, inside), "{rail} again hides it");
+        assert!(!f.ws.read_with(&f.cx, |w, _| w.show_side));
+    }
+}
+
+/// Settings: picking a layout applies and saves it.
+#[gpui::test]
+fn settings_page_changes_the_layout(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    click(&mut f, "act-settings");
+    click(&mut f, "set-layout-islands");
+    let path = f.ws.read_with(&f.cx, |w, _| w.settings_path.clone());
+    assert_eq!(
+        olv_core::Settings::load(&path).unwrap().layout,
+        olv_core::LayoutStyle::Islands
+    );
+    click(&mut f, "set-layout-sheet");
+    assert_eq!(
+        f.ws.read_with(&f.cx, |w, _| w.layout),
+        olv_core::LayoutStyle::Sheet
+    );
+}
+
+/// Terminal page: a local shell starts from it and is listed as open;
+/// clicking the row goes back to it from another tab.
+#[gpui::test]
+fn terminal_page_starts_and_lists_sessions(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    click(&mut f, "act-terminal");
+    let before = f.ws.read_with(&f.cx, |w, _| w.tabs.len());
+    click(&mut f, "term-local");
+    let (tabs, active) = f.ws.read_with(&f.cx, |w, _| (w.tabs.len(), w.active_tab));
+    assert_eq!(tabs, before + 1);
+    assert!(on_screen(&mut f, "term-open-1"), "the new shell is listed");
+    click(&mut f, "tab-0");
+    click(&mut f, "term-open-1");
+    assert_eq!(f.ws.read_with(&f.cx, |w, _| w.active_tab), active);
+}
+
+fn set_input(
+    f: &mut Fixture,
+    pick: impl Fn(&super::pages::TunnelForm) -> Entity<gpui_kit::component::input::InputState>,
+    text: &str,
+) {
+    let input =
+        f.ws.read_with(&f.cx, |w, _| pick(w.tunnel_form.as_ref().unwrap()));
+    f.cx.update(|window, cx| input.update(cx, |s, cx| s.set_value(text.to_owned(), window, cx)));
+    f.cx.run_until_parked();
+}
+
+/// Tunnels: add one through the form (mistakes are explained, not saved),
+/// see it listed as stopped, edit it, and delete it. Starting one whose SSH
+/// host is gone says so instead of hanging.
+#[gpui::test]
+fn tunnels_page_adds_edits_and_explains_failures(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let host = ConnectionConfig::ssh("bastion", "192.0.2.1", "ops");
+    let host_id = host.id;
+    f.ws.update(&mut f.cx, |w, _| w.store.upsert(host).unwrap());
+
+    click(&mut f, "act-tunnels");
+    click(&mut f, "tunnel-add");
+    assert!(on_screen(&mut f, "tunnel-form"));
+    // The only SSH host is picked already; no port yet: explained, not saved.
+    set_input(&mut f, |t| t.name.clone(), "prod db");
+    set_input(&mut f, |t| t.remote_host.clone(), "db.internal");
+    click(&mut f, "tunnel-save");
+    let err = f.ws.read_with(&f.cx, |w, _| {
+        w.tunnel_form.as_ref().and_then(|t| t.error.clone())
+    });
+    assert!(err.unwrap().contains("port"));
+    assert!(f.ws.read_with(&f.cx, |w, _| w.store.tunnels().is_empty()));
+
+    set_input(&mut f, |t| t.remote_port.clone(), "5432");
+    set_input(&mut f, |t| t.local_port.clone(), "15432");
+    click(&mut f, "tunnel-save");
+    assert!(!on_screen(&mut f, "tunnel-form"));
+    let saved = f.ws.read_with(&f.cx, |w, _| w.store.tunnels().to_vec());
+    assert_eq!(saved.len(), 1);
+    assert_eq!(
+        (saved[0].via, saved[0].local_port, saved[0].remote()),
+        (host_id, 15432, "db.internal:5432".into())
+    );
+    assert!(on_screen(&mut f, "tunnel-prod db"));
+
+    // Edit: the form comes back filled; a new port is saved on the same tunnel.
+    let id = saved[0].id;
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_tunnel_form(Some(id), window, cx)));
+    f.cx.run_until_parked();
+    let port = f.ws.read_with(&f.cx, |w, cx| {
+        w.tunnel_form
+            .as_ref()
+            .unwrap()
+            .remote_port
+            .read(cx)
+            .value()
+            .to_string()
+    });
+    assert_eq!(port, "5432");
+    set_input(&mut f, |t| t.remote_port.clone(), "6432");
+    click(&mut f, "tunnel-save");
+    let saved = f.ws.read_with(&f.cx, |w, _| w.store.tunnels().to_vec());
+    assert_eq!(
+        (saved.len(), saved[0].id, saved[0].remote_port),
+        (1, id, 6432)
+    );
+
+    // The host is deleted: starting explains why it cannot.
+    f.ws.update(&mut f.cx, |w, _| w.store.remove(host_id).unwrap());
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.start_tunnel(id, window, cx)));
+    f.cx.run_until_parked();
+    let failed = f.ws.read_with(&f.cx, |w, _| match w.tunnel_runs.get(&id) {
+        Some(super::pages::TunnelRun::Failed(e)) => e.clone(),
+        _ => String::new(),
+    });
+    assert!(failed.contains("SSH host was deleted"), "{failed}");
+
+    f.ws.update(&mut f.cx, |w, cx| w.delete_tunnel(id, cx));
+    assert!(f.ws.read_with(&f.cx, |w, _| w.store.tunnels().is_empty()));
+    assert!(!on_screen(&mut f, "tunnel-prod db"));
 }
 
 /// The command field in the top bar opens the command palette.

@@ -32,6 +32,16 @@ impl std::fmt::Display for CliError {
     }
 }
 
+/// The command-line client a connection opens in a terminal, if it has one.
+pub fn client_name(engine: Engine) -> Option<&'static str> {
+    match engine {
+        Engine::Postgres => Some("psql"),
+        Engine::Mysql => Some("mysql"),
+        Engine::Sqlite => Some("sqlite3"),
+        _ => None,
+    }
+}
+
 /// The terminal command for a connection. `find` looks a program up on PATH
 /// (tests pass their own).
 pub fn command_for(

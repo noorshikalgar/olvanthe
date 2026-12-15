@@ -5355,6 +5355,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "futures",
+ "gpui-base",
  "gpui-kit",
  "gpui-pre",
  "lsp-types",

@@ -79,6 +79,9 @@ enum RunState {
 pub(crate) enum SideView {
     Connections,
     History,
+    Terminal,
+    Tunnels,
+    Settings,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -279,6 +282,9 @@ pub struct Workspace {
     /// The tab strip's scroll, and which tab it last brought into view.
     tab_scroll: ScrollHandle,
     tab_scrolled_to: std::cell::Cell<Option<usize>>,
+    /// Tunnels started this session, by id (stopped ones are absent).
+    tunnel_runs: HashMap<Uuid, pages::TunnelRun>,
+    tunnel_form: Option<pages::TunnelForm>,
     /// Main-area tabs: the SQL tab first, then terminals.
     tabs: Vec<MainTab>,
     /// Open SSH sessions, shared by terminal tabs and tunnels.
@@ -294,6 +300,9 @@ pub struct Workspace {
     save_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
+
+/// A row in the all-tabs list: index, title, whether it is the active one.
+type TabEntry = (usize, String, bool);
 
 /// Editor text is saved this long after the last keystroke.
 /// What a new install shows in its first tab.
@@ -656,6 +665,8 @@ impl Workspace {
             layout: olv_core::LayoutStyle::default(),
             tab_scroll: ScrollHandle::new(),
             tab_scrolled_to: Default::default(),
+            tunnel_runs: HashMap::new(),
+            tunnel_form: None,
             tabs: vec![MainTab::Query(first)],
             reveal: None,
             reveal_task: None,
@@ -1970,6 +1981,17 @@ impl Workspace {
             self.show_side = true;
             self.side_view = SideView::History;
             self.history_search.update(cx, |s, cx| s.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// A rail page: opens it, or hides the sidebar if it is already showing.
+    pub(crate) fn show_page(&mut self, view: SideView, cx: &mut Context<Self>) {
+        if self.show_side && self.side_view == view {
+            self.show_side = false;
+        } else {
+            self.show_side = true;
+            self.side_view = view;
         }
         cx.notify();
     }
@@ -3750,7 +3772,6 @@ impl Workspace {
                 })
         };
         let m = mod_key();
-        let terminal_active = matches!(self.tabs.get(self.active_tab), Some(MainTab::Terminal(_)));
         v_flex()
             .w(px(52.))
             .h_full()
@@ -3775,21 +3796,23 @@ impl Workspace {
                     "act-terminal",
                     icons::terminal(),
                     "Terminal",
-                    format!("New terminal ({m}+Shift+`)"),
-                    terminal_active,
+                    format!("Open sessions, SSH hosts and shells (new one: {m}+Shift+`)"),
+                    self.show_side && self.side_view == SideView::Terminal,
                     true,
                 )
-                .on_click(cx.listener(|this, _, w, cx| this.new_terminal(&NewTerminal, w, cx))),
+                .on_click(cx.listener(|this, _, _, cx| this.show_page(SideView::Terminal, cx))),
             )
-            .child(item(
-                "act-tunnels",
-                icons::tunnels(),
-                "Tunnels",
-                "Tunnel list arrives later; set one up with 'Connect through' on a connection"
-                    .into(),
-                false,
-                false,
-            ))
+            .child(
+                item(
+                    "act-tunnels",
+                    icons::tunnels(),
+                    "Tunnels",
+                    "SSH port forwards: start, stop and copy their address".into(),
+                    self.show_side && self.side_view == SideView::Tunnels,
+                    true,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.show_page(SideView::Tunnels, cx))),
+            )
             .child(item(
                 "act-macros",
                 icons::macros(),
@@ -3810,14 +3833,17 @@ impl Workspace {
                 .on_click(cx.listener(|this, _, w, cx| this.show_history(w, cx))),
             )
             .child(div().flex_1())
-            .child(item(
-                "act-settings",
-                icons::settings(),
-                "Settings",
-                "A settings page arrives later. The theme is in the title bar".into(),
-                false,
-                false,
-            ))
+            .child(
+                item(
+                    "act-settings",
+                    icons::settings(),
+                    "Settings",
+                    "Theme, layout, shortcuts and where your data lives".into(),
+                    self.show_side && self.side_view == SideView::Settings,
+                    true,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.show_page(SideView::Settings, cx))),
+            )
     }
 
     fn render_side_panel(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -4837,7 +4863,7 @@ impl Workspace {
         // Every tab in one list, grouped by connection (terminals together),
         // groups in the order they first appear.
         let ws = cx.entity().downgrade();
-        let mut groups: Vec<(String, Vec<(usize, String, bool)>)> = Vec::new();
+        let mut groups: Vec<(String, Vec<TabEntry>)> = Vec::new();
         for (ix, t) in self.tabs.iter().enumerate() {
             let (group, label) = match t {
                 MainTab::Query(id) => {
@@ -4858,11 +4884,7 @@ impl Workspace {
             }
         }
         let count = self.tabs.len();
-        let mut tools = h_flex()
-            .h_full()
-            .flex_shrink_0()
-            .px_1()
-            .gap_1();
+        let mut tools = h_flex().h_full().flex_shrink_0().px_1().gap_1();
         tools = tools.when(count > 1, |bar| {
             bar.child(
                 Button::new("all-tabs")
@@ -4877,15 +4899,14 @@ impl Workspace {
                             menu = menu.label(group);
                             for (ix, label, active) in list {
                                 let ws = ws.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(label).checked(active).on_click(
+                                menu =
+                                    menu.item(PopupMenuItem::new(label).checked(active).on_click(
                                         move |_, window, cx| {
                                             let _ = ws.update(cx, |this, cx| {
                                                 this.activate_tab(ix, window, cx)
                                             });
                                         },
-                                    ),
-                                );
+                                    ));
                             }
                         }
                         menu
@@ -4932,9 +4953,15 @@ impl Workspace {
         let sheet = colors::bg_base();
         let fade = |left: bool| {
             let (from, to) = if left {
-                (linear_color_stop(sheet, 0.), linear_color_stop(sheet.opacity(0.), 1.))
+                (
+                    linear_color_stop(sheet, 0.),
+                    linear_color_stop(sheet.opacity(0.), 1.),
+                )
             } else {
-                (linear_color_stop(sheet.opacity(0.), 0.), linear_color_stop(sheet, 1.))
+                (
+                    linear_color_stop(sheet.opacity(0.), 0.),
+                    linear_color_stop(sheet, 1.),
+                )
             };
             div()
                 .absolute()
@@ -5196,7 +5223,11 @@ impl Workspace {
     /// Ctrl+T / "+" > New SQL editor: a blank tab on the same connection as
     /// the SQL tab in front.
     fn new_sql_editor(&mut self, _: &NewSqlEditor, window: &mut Window, cx: &mut Context<Self>) {
-        let on = self.doc.active.or(self.doc.want).filter(|id| self.is_database(*id));
+        let on = self
+            .doc
+            .active
+            .or(self.doc.want)
+            .filter(|id| self.is_database(*id));
         // A blank front Doc with no tab (all tabs were closed) is reused.
         let shown = self
             .tabs
@@ -6439,6 +6470,15 @@ impl Render for Workspace {
                                                 SideView::Connections => self
                                                     .render_side_panel(window, cx)
                                                     .into_any_element(),
+                                                SideView::Terminal => {
+                                                    self.render_terminal_page(cx).into_any_element()
+                                                }
+                                                SideView::Tunnels => self
+                                                    .render_tunnels_page(window, cx)
+                                                    .into_any_element(),
+                                                SideView::Settings => self
+                                                    .render_settings_page(window, cx)
+                                                    .into_any_element(),
                                             }),
                                         ),
                                 )
@@ -6540,6 +6580,9 @@ impl Render for Workspace {
             })
     }
 }
+
+#[path = "side_pages.rs"]
+mod pages;
 
 #[cfg(test)]
 #[path = "workspace_tests.rs"]
