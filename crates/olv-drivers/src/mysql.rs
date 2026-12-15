@@ -74,14 +74,7 @@ impl MySqlSession {
             .prefer_socket(false)
             .wait_timeout(None)
             .into();
-        let conn = tokio::time::timeout(Duration::from_secs(10), Conn::new(opts.clone()))
-            .await
-            .map_err(|_| DriverError::connect("Timed out connecting to the server (10 s)"))?
-            .map_err(|e| {
-                let mut err = map_err(&e);
-                err.kind = ErrorKind::Connect;
-                err
-            })?;
+        let conn = open(opts.clone()).await?;
         let mut session = Self {
             id: conn.id(),
             conn: Some(conn),
@@ -112,9 +105,7 @@ impl MySqlSession {
             return self.main();
         }
         if self.side.is_none() {
-            let c = Conn::new(self.opts.clone())
-                .await
-                .map_err(|e| map_err(&e))?;
+            let c = open(self.opts.clone()).await?;
             self.side = Some(c);
         }
         Ok(self.side.as_mut().expect("just set"))
@@ -763,9 +754,34 @@ async fn send_page(
     })
 }
 
+/// Opens a connection, giving the whole sign-in 10 s: a host that takes
+/// the socket and then says nothing must not hang the app.
+async fn open(opts: Opts) -> Result<Conn, DriverError> {
+    open_within(opts, CONNECT_WAIT).await
+}
+
+async fn open_within(opts: Opts, wait: Duration) -> Result<Conn, DriverError> {
+    let at = format!("{}:{}", opts.ip_or_hostname(), opts.tcp_port());
+    match tokio::time::timeout(wait, Conn::new(opts)).await {
+        Ok(Ok(c)) => Ok(c),
+        Ok(Err(e)) => {
+            let mut err = map_err(&e);
+            err.kind = ErrorKind::Connect;
+            Err(err)
+        }
+        Err(_) => Err(DriverError::connect(format!(
+            "{at} took the connection but did not answer within {} s. \
+             Is it a MySQL or MariaDB server, and is the port right?",
+            wait.as_secs()
+        ))),
+    }
+}
+
+const CONNECT_WAIT: Duration = Duration::from_secs(10);
+
 /// MySQL cancels from a second connection: `KILL QUERY <id>`.
 async fn kill_query(opts: Opts, id: u32) {
-    if let Ok(mut side) = Conn::new(opts).await {
+    if let Ok(mut side) = open(opts).await {
         let _ = side.query_drop(format!("KILL QUERY {id}")).await;
         let _ = side.disconnect().await;
     }
@@ -977,6 +993,39 @@ mod tests {
     //! small table and drop it again.
     use super::*;
     use olv_core::{Engine, Environment};
+
+    /// A host that takes the socket and never greets: the connect gives up.
+    #[tokio::test]
+    async fn a_silent_server_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let (sock, _) = listener.accept().await.unwrap();
+                held.push(sock);
+            }
+        });
+        let opts: Opts = OptsBuilder::default()
+            .ip_or_hostname("127.0.0.1")
+            .tcp_port(port)
+            .user(Some("x"))
+            .into();
+        let r = tokio::time::timeout(
+            Duration::from_secs(30),
+            open_within(opts, Duration::from_secs(1)),
+        )
+        .await
+        .expect("connect must give up on its own");
+        let e = r.err().expect("no server, no session");
+        assert_eq!(e.kind, ErrorKind::Connect);
+        assert!(
+            e.message.contains("did not answer within 1 s"),
+            "{}",
+            e.message
+        );
+        hold.abort();
+    }
 
     fn config(var: &str) -> Option<(ConnectionConfig, Option<String>)> {
         let url = std::env::var(var).ok()?;
@@ -1234,6 +1283,29 @@ mod tests {
         assert!(tables
             .iter()
             .all(|t| t.schema.as_deref() == Some(other.as_str())));
+    }
+
+    /// A wrong password says so, as a connect error, without the password.
+    async fn wrong_password(var: &str) {
+        let Some((cfg, _)) = config(var) else { return };
+        let wrong = "olv-not-the-password-7f3a";
+        let e = MySqlSession::connect(&cfg, Some(wrong))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(e.kind, ErrorKind::Connect);
+        assert!(e.message.contains("Access denied"), "{}", e.message);
+        assert!(!format!("{e:?}").contains(wrong));
+    }
+
+    #[tokio::test]
+    async fn mysql_wrong_password_says_so() {
+        wrong_password("OLV_TEST_MYSQL").await;
+    }
+
+    #[tokio::test]
+    async fn mariadb_wrong_password_says_so() {
+        wrong_password("OLV_TEST_MARIADB").await;
     }
 
     #[tokio::test]

@@ -699,6 +699,44 @@ fn connect_lab_pg(f: &mut Fixture) -> Option<uuid::Uuid> {
     Some(id)
 }
 
+/// A host that takes the socket and never answers keeps the tab on
+/// "Connecting…"; picking another connection meanwhile works at once, and
+/// the stuck one cannot land on the tab later.
+#[gpui::test]
+fn a_hanging_connect_does_not_trap_the_tab(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for s in listener.incoming() {
+            held.push(s);
+        }
+    });
+    let mut cfg = ConnectionConfig::new("silent", olv_core::Engine::Postgres);
+    cfg.host = Some("127.0.0.1".into());
+    cfg.port = Some(port);
+    cfg.user = Some("x".into());
+    let silent = cfg.id;
+    let sqlite = f.ws.read_with(&f.cx, |w, _| w.doc.active.unwrap());
+    f.ws.update(&mut f.cx, |w, _| w.store.upsert(cfg).unwrap());
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.connect(silent, window, cx)));
+    f.cx.run_until_parked();
+    f.ws.read_with(&f.cx, |w, _| {
+        assert!(matches!(w.doc.conn, ConnState::Connecting));
+    });
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.connect(sqlite, window, cx)));
+    wait(&mut f, "back on the SQLite file", |w| {
+        w.doc.active == Some(sqlite) && matches!(w.doc.conn, ConnState::Connected { .. })
+    });
+    set_sql(&mut f, "select * from items;");
+    click(&mut f, "run");
+    wait(&mut f, "ran", finished);
+    assert_eq!(rows(&f), 3);
+}
+
 /// A cancel the user asked for reads "Stopped" in amber, not "Error".
 #[gpui::test]
 fn a_cancelled_query_reads_stopped_not_error(cx: &mut TestAppContext) {

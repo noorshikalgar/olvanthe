@@ -48,8 +48,38 @@ const CURSOR: &str = "olv_page";
 /// matter, small enough to stop near the limit without reading far past it.
 const FETCH_CHUNK: usize = 10_000;
 
+/// The whole sign-in: TCP, TLS-less startup, auth and the first queries.
+const CONNECT_WAIT: Duration = Duration::from_secs(15);
+
 impl PgSession {
     pub async fn connect(
+        config: &ConnectionConfig,
+        password: Option<&str>,
+    ) -> Result<Self, DriverError> {
+        Self::connect_within(config, password, CONNECT_WAIT).await
+    }
+
+    /// `connect_timeout` only covers the TCP connect: a server or tunnel
+    /// that takes the socket and then says nothing would hang the sign-in
+    /// for good. The whole handshake gets `wait`.
+    pub async fn connect_within(
+        config: &ConnectionConfig,
+        password: Option<&str>,
+        wait: Duration,
+    ) -> Result<Self, DriverError> {
+        let host = config.host.clone().unwrap_or_else(|| "localhost".into());
+        let port = config.port.unwrap_or(5432);
+        match tokio::time::timeout(wait, Self::connect_now(config, password)).await {
+            Ok(r) => r,
+            Err(_) => Err(DriverError::connect(format!(
+                "{host}:{port} took the connection but did not answer within {} s. \
+                 Is it a PostgreSQL server, and is the port right?",
+                wait.as_secs()
+            ))),
+        }
+    }
+
+    async fn connect_now(
         config: &ConnectionConfig,
         password: Option<&str>,
     ) -> Result<Self, DriverError> {
@@ -863,6 +893,48 @@ mod tests {
         s.execute(&q(format!("drop schema \"{schema}\" cascade")), &mut sink)
             .await
             .unwrap();
+    }
+
+    /// A server (or a tunnel) that takes the socket and never answers: the
+    /// connect gives up with a plain message instead of waiting forever.
+    #[tokio::test]
+    async fn a_silent_server_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let (sock, _) = listener.accept().await.unwrap();
+                held.push(sock);
+            }
+        });
+        let mut cfg = ConnectionConfig::new("silent", Engine::Postgres);
+        cfg.host = Some("127.0.0.1".into());
+        cfg.port = Some(port);
+        cfg.user = Some("x".into());
+        let t = std::time::Instant::now();
+        let r = tokio::time::timeout(
+            Duration::from_secs(30),
+            PgSession::connect_within(&cfg, None, Duration::from_secs(1)),
+        )
+        .await
+        .expect("connect must give up on its own");
+        let e = r.err().expect("no server, no session");
+        assert_eq!(e.kind, ErrorKind::Connect);
+        assert!(e.message.contains("did not answer"), "{}", e.message);
+        assert!(t.elapsed() < Duration::from_secs(5));
+        hold.abort();
+    }
+
+    /// A wrong password says so, as a connect error, without the password.
+    #[tokio::test]
+    async fn a_wrong_password_says_so() {
+        let Some((cfg, _)) = config() else { return };
+        let wrong = "olv-not-the-password-7f3a";
+        let e = PgSession::connect(&cfg, Some(wrong)).await.err().unwrap();
+        assert_eq!(e.kind, ErrorKind::Connect);
+        assert!(e.message.contains("password"), "{}", e.message);
+        assert!(!format!("{e:?}").contains(wrong));
     }
 
     #[tokio::test]
