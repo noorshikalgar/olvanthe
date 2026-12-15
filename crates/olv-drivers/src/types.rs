@@ -277,6 +277,23 @@ pub(crate) fn pageable(sql: &str) -> bool {
     matches!(first.as_str(), "select" | "with" | "values" | "table") && olv_sql::is_read_only(sql)
 }
 
+/// What a name without a schema resolves against: PostgreSQL's schema
+/// (`search_path`), MySQL's current database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Namespaces {
+    pub kind: NamespaceKind,
+    /// The one in use now (`None`: MySQL with no database chosen).
+    pub current: Option<String>,
+    /// Every one the user may switch to, sorted.
+    pub all: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NamespaceKind {
+    Schema,
+    Database,
+}
+
 /// A live connection. One statement runs at a time.
 #[async_trait]
 pub trait Session: Send {
@@ -342,6 +359,21 @@ pub trait Session: Send {
     /// too.
     async fn close_paged(&mut self) -> Result<(), DriverError> {
         Ok(())
+    }
+
+    /// The schemas (or databases) this session can switch to, and the one in
+    /// use. `None` where the engine has no such thing (SQLite).
+    async fn namespaces(&mut self) -> Result<Option<Namespaces>, DriverError> {
+        Ok(None)
+    }
+
+    /// Makes `name` the one unqualified names resolve against. Ends a paused
+    /// query first.
+    async fn use_namespace(&mut self, name: &str) -> Result<(), DriverError> {
+        let _ = name;
+        Err(DriverError::query(
+            "This database has no schemas to switch.",
+        ))
     }
 }
 

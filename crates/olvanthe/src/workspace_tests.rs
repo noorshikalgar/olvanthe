@@ -644,6 +644,100 @@ fn open_in_terminal_runs_the_cli_or_explains(cx: &mut TestAppContext) {
     });
 }
 
+// ---- default schema / database (PostgreSQL needs OLV_TEST_PG) -------------
+
+/// SQLite has no schemas to pick: no picker.
+#[gpui::test]
+fn sqlite_has_no_schema_picker(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    assert!(!on_screen(&mut f, "namespace-picker"));
+}
+
+/// Pick a schema in the toolbar, then a name without one finds its table.
+/// Reconnecting keeps the pick.
+#[gpui::test]
+fn the_schema_picker_sets_where_names_resolve(cx: &mut TestAppContext) {
+    let Ok(url) = std::env::var("OLV_TEST_PG") else {
+        eprintln!("OLV_TEST_PG not set; skipping");
+        return;
+    };
+    let rest = url.strip_prefix("postgres://").unwrap();
+    let (auth, hostpart) = rest.split_once('@').unwrap();
+    let (user, pass) = auth.split_once(':').unwrap();
+    let (hostport, db) = hostpart.split_once('/').unwrap_or((hostpart, "postgres"));
+    let (host, port) = hostport.split_once(':').unwrap_or((hostport, "5432"));
+
+    let mut f = setup(cx, Environment::Local);
+    let mut cfg = ConnectionConfig::new("lab pg", olv_core::Engine::Postgres);
+    cfg.host = Some(host.into());
+    cfg.port = port.parse().ok();
+    cfg.user = Some(user.into());
+    cfg.database = Some(db.into());
+    cfg.read_only = Some(false);
+    let id = cfg.id;
+    let secrets = Arc::new(MemorySecrets::default());
+    olv_core::SecretStore::set(&*secrets, id, pass).unwrap();
+    f.ws.update(&mut f.cx, |w, _| {
+        w.store.upsert(cfg).unwrap();
+        w.secrets = secrets;
+    });
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.connect(id, window, cx)));
+    wait(&mut f, "lab connected", |w| {
+        w.doc.active == Some(id) && matches!(w.doc.conn, ConnState::Connected { .. })
+    });
+    assert!(on_screen(&mut f, "namespace-picker"));
+
+    let schema = format!("olv_pick_{}", std::process::id());
+    set_sql(
+        &mut f,
+        &format!("create schema {schema}; create table {schema}.olv_pick_t as select 7 as n;"),
+    );
+    f.cx.simulate_keystrokes("ctrl-shift-enter");
+    wait(&mut f, "created", finished);
+    // DDL reloads the tree, and the picker's list with it.
+    wait(&mut f, "the new schema is offered", |w| {
+        w.doc
+            .namespaces
+            .as_ref()
+            .is_some_and(|n| n.all.contains(&schema))
+    });
+    let ix = f.ws.read_with(&f.cx, |w, _| {
+        w.doc
+            .namespaces
+            .as_ref()
+            .unwrap()
+            .all
+            .iter()
+            .position(|s| *s == schema)
+            .unwrap()
+    });
+    click(&mut f, "namespace-picker");
+    let keys = vec!["down"; ix + 1].join(" ") + " enter";
+    f.cx.simulate_keystrokes(&keys);
+    wait(&mut f, "switched", |w| {
+        w.doc.namespaces.as_ref().and_then(|n| n.current.clone()) == Some(schema.clone())
+    });
+
+    set_sql(&mut f, "select n from olv_pick_t;");
+    click(&mut f, "run");
+    wait(&mut f, "ran", finished);
+    f.ws.read_with(&f.cx, |w, cx| {
+        assert!(
+            matches!(w.doc.run, RunState::Done(_)),
+            "the unqualified name resolved"
+        );
+        assert_eq!(
+            w.doc.table.read(cx).delegate().result.rows[0][0],
+            olv_drivers::Value::Int(7)
+        );
+    });
+
+    set_sql(&mut f, &format!("drop schema {schema} cascade;"));
+    click(&mut f, "run");
+    wait(&mut f, "dropped", finished);
+}
+
 // ---- SSH hosts (needs OLV_TEST_SSH=user:pass@host:port) ---------------------
 
 #[gpui::test]

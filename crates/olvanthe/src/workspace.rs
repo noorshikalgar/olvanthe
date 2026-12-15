@@ -211,6 +211,11 @@ enum RunEvent {
 pub(crate) struct Doc {
     /// "Query 3", shown on the tab.
     title: String,
+    /// Schemas (PG) or databases (MySQL) of the connection, and the one in
+    /// use; `None` for SQLite or before connecting.
+    pub(crate) namespaces: Option<olv_drivers::Namespaces>,
+    /// The one the user picked in this tab, put back after a reconnect.
+    namespace_pick: Option<String>,
     active: Option<Uuid>,
     conn: ConnState,
     tables: Vec<TableRef>,
@@ -1092,6 +1097,8 @@ impl Workspace {
             expanded: HashMap::new(),
             open_tables: Default::default(),
             selected_table: None,
+            namespaces: None,
+            namespace_pick: None,
             groups_open: Default::default(),
             pending_generate: None,
             schema,
@@ -1272,6 +1279,11 @@ impl Workspace {
             cx.notify();
             return;
         }
+        if self.doc.active != Some(id) {
+            self.doc.namespace_pick = None;
+        }
+        let pick = self.doc.namespace_pick.clone();
+        self.doc.namespaces = None;
         self.doc.active = Some(id);
         self.doc.conn = ConnState::Connecting;
         self.doc.more = false;
@@ -1317,11 +1329,19 @@ impl Workspace {
             };
             let version = session.server_version().await.unwrap_or_default();
             let role = session.whoami().await.ok().flatten();
+            // The tab's picked schema survives a reconnect. Before the tree
+            // loads: on MySQL the database decides which tables it shows.
+            if let Some(p) = &pick {
+                let _ = session.use_namespace(p).await;
+            }
+            let namespaces = session.namespaces().await.ok().flatten();
             let cancel = session.cancel_handle();
             let (tables, columns) = load_schema(&mut *session, &cancel, SCHEMA_WAIT)
                 .await
                 .map_err(DriverError::connect)?;
-            Ok::<_, DriverError>((session, version, role, tables, columns, cancel, tunnel))
+            Ok::<_, DriverError>((
+                session, version, role, tables, columns, cancel, tunnel, namespaces,
+            ))
         });
         cx.spawn_in(window, async move |this, cx| {
             let executor = cx.background_executor().clone();
@@ -1336,7 +1356,8 @@ impl Workspace {
                         return; // the user picked another connection meanwhile
                     }
                     match result {
-                        Ok((session, version, role, tables, columns, cancel, tunnel)) => {
+                        Ok((session, version, role, tables, columns, cancel, tunnel, ns)) => {
+                            this.doc.namespaces = ns;
                             *this.doc.schema.borrow_mut() = build_schema(&tables, columns);
                             this.doc.tables = tables;
                             this.doc.conn = ConnState::Connected {
@@ -1370,7 +1391,10 @@ impl Workspace {
         let pending = io::spawn(async move {
             let mut s = session.lock().await;
             let cancel = s.cancel_handle();
-            load_schema(&mut **s, &cancel, SCHEMA_WAIT).await
+            let loaded = load_schema(&mut **s, &cancel, SCHEMA_WAIT).await;
+            // New or dropped schemas show in the picker too.
+            let ns = s.namespaces().await.ok().flatten();
+            loaded.map(|(tables, columns)| (tables, columns, ns))
         });
         cx.spawn_in(window, async move |this, cx| {
             let executor = cx.background_executor().clone();
@@ -1384,9 +1408,12 @@ impl Workspace {
                     });
                 });
             }
-            if let Ok(Ok((tables, columns))) = result {
+            if let Ok(Ok((tables, columns, ns))) = result {
                 let _ = this.update_in(cx, |this, window, cx| {
                     let _ = this.in_doc(doc_id, |this| {
+                        if ns.is_some() {
+                            this.doc.namespaces = ns;
+                        }
                         *this.doc.schema.borrow_mut() = build_schema(&tables, columns);
                         this.doc.tables = tables;
                         // Open tables stay open and show their new shape.
@@ -5756,6 +5783,126 @@ impl Workspace {
             })
     }
 
+    /// "rnacen ⌄" after the connection: the schema (PG) or database (MySQL)
+    /// that names without one resolve against.
+    fn render_namespace_picker(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let ns = self.doc.namespaces.clone()?;
+        if !matches!(self.doc.conn, ConnState::Connected { .. }) {
+            return None;
+        }
+        let (what, none) = match ns.kind {
+            olv_drivers::NamespaceKind::Schema => ("schema", "no schema"),
+            olv_drivers::NamespaceKind::Database => ("database", "no database"),
+        };
+        let ws = cx.entity().downgrade();
+        let current = ns.current.clone();
+        Some(
+            button("namespace-picker")
+                .debug_selector(|| "namespace-picker".into())
+                .ghost()
+                .small()
+                .icon(icons::workspace())
+                .label(current.clone().unwrap_or_else(|| none.to_string()))
+                .dropdown_caret(true)
+                .tooltip(format!(
+                    "Default {what}: names without one are looked up here"
+                ))
+                .dropdown_menu(move |menu, _, cx| {
+                    let mut menu = crate::menu_state::track_menu(menu, cx)
+                        .min_w(px(MENU_MIN_W))
+                        .max_h(px(420.))
+                        .scrollable(true)
+                        .label(if what == "schema" {
+                            "Default schema"
+                        } else {
+                            "Database"
+                        });
+                    for name in &ns.all {
+                        let ws = ws.clone();
+                        let pick = name.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(name.clone())
+                                .checked(current.as_ref() == Some(name))
+                                .on_click(move |_, window, cx| {
+                                    let pick = pick.clone();
+                                    let _ = ws.update(cx, |this, cx| {
+                                        this.use_namespace(pick, window, cx)
+                                    });
+                                }),
+                        );
+                    }
+                    menu
+                }),
+        )
+    }
+
+    /// Switches the tab's default schema (database on MySQL), then reloads
+    /// the tree where that changes what it shows.
+    pub(crate) fn use_namespace(
+        &mut self,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ConnState::Connected { session, .. } = &self.doc.conn else {
+            return;
+        };
+        if matches!(self.doc.run, RunState::Running { .. }) {
+            self.info(Level::Info, "Wait for the query to finish, then switch.");
+            return cx.notify();
+        }
+        let database = self
+            .doc
+            .namespaces
+            .as_ref()
+            .is_some_and(|n| n.kind == olv_drivers::NamespaceKind::Database);
+        let session = session.clone();
+        let doc_id = self.doc.id();
+        // A paged read ends with the switch: its rows stay, no more come.
+        self.doc.more = false;
+        let target = name.clone();
+        let pending = io::spawn(async move {
+            let mut s = session.lock().await;
+            s.use_namespace(&target).await?;
+            s.namespaces().await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            let result = pending.wait(&executor).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let _ = this.in_doc(doc_id, |this| {
+                    match result {
+                        Ok(Ok(ns)) => {
+                            this.doc.namespaces = ns;
+                            this.doc.namespace_pick = Some(name.clone());
+                            let what = if database { "database" } else { "schema" };
+                            this.info(
+                                Level::Info,
+                                format!("Names without a {what} now use {name}."),
+                            );
+                            if database {
+                                this.refresh_tables(window, cx);
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            this.info(
+                                Level::Error,
+                                format!("Could not switch to {name}: {}", e.message),
+                            );
+                            this.doc.output_tab = OutputTab::Messages;
+                        }
+                        Err(e) => {
+                            this.info(Level::Error, format!("Could not switch to {name}: {e}"))
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let cfg = self.active_config();
         let prod = cfg.is_some_and(|c| c.environment == Environment::Prod);
@@ -5779,6 +5926,7 @@ impl Workspace {
             .border_color(colors::border())
             .when(prod, |d| d.bg(colors::prod_tint()))
             .child(self.render_connection_picker(cx))
+            .when_some(self.render_namespace_picker(cx), |d, p| d.child(p))
             .when(cfg.is_some_and(|c| c.is_read_only()), |d| {
                 d.child(
                     h_flex()

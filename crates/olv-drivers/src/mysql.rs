@@ -189,6 +189,47 @@ impl MySqlSession {
 
 #[async_trait]
 impl Session for MySqlSession {
+    async fn namespaces(&mut self) -> Result<Option<Namespaces>, DriverError> {
+        let current = self
+            .rows("select database()")
+            .await?
+            .into_iter()
+            .next()
+            .and_then(|r| r.into_iter().next())
+            .filter(|s| !s.is_empty() && s != "NULL");
+        let all = self
+            .rows(
+                "select schema_name from information_schema.schemata \
+                 where schema_name not in ('mysql', 'information_schema', 'performance_schema', 'sys') \
+                 order by schema_name",
+            )
+            .await?
+            .into_iter()
+            .filter_map(|r| r.into_iter().next())
+            .collect();
+        Ok(Some(Namespaces {
+            kind: NamespaceKind::Database,
+            current,
+            all,
+        }))
+    }
+
+    /// `USE` on the session's own connection; the side connection (schema
+    /// tree during a paused query) is dropped so it reopens on the new one.
+    async fn use_namespace(&mut self, name: &str) -> Result<(), DriverError> {
+        self.close_paged().await?;
+        let sql = format!(
+            "use {}",
+            olv_sql::quote_ident(name, olv_sql::QuoteStyle::Backtick)
+        );
+        self.simple(&sql).await?;
+        self.opts = OptsBuilder::from_opts(self.opts.clone())
+            .db_name(Some(name.to_owned()))
+            .into();
+        self.side = None;
+        Ok(())
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             transactions: true,
@@ -1163,6 +1204,46 @@ mod tests {
             let mut s = MySqlSession::connect(&cfg, pass.as_deref()).await.unwrap();
             crate::describe_check::check(&mut s, None).await;
         }
+    }
+
+    /// The database picker: lists databases, says the current one, and USE
+    /// switches it (to another one when the user can see two).
+    async fn switches_database(var: &str) {
+        let Some((cfg, pass)) = config(var) else {
+            return;
+        };
+        let mut s = MySqlSession::connect(&cfg, pass.as_deref()).await.unwrap();
+        let ns = s.namespaces().await.unwrap().unwrap();
+        assert_eq!(ns.kind, NamespaceKind::Database);
+        assert_eq!(ns.current, cfg.database);
+        assert!(!ns.all.is_empty());
+        assert!(!ns.all.iter().any(|d| d == "mysql" || d == "sys"));
+        let other = ns
+            .all
+            .iter()
+            .find(|d| Some(*d) != ns.current.as_ref())
+            .cloned()
+            .unwrap_or_else(|| ns.all[0].clone());
+        s.use_namespace(&other).await.unwrap();
+        assert_eq!(
+            s.namespaces().await.unwrap().unwrap().current.as_deref(),
+            Some(other.as_str())
+        );
+        // The tree follows: its tables are the new database's.
+        let tables = s.list_tables().await.unwrap();
+        assert!(tables
+            .iter()
+            .all(|t| t.schema.as_deref() == Some(other.as_str())));
+    }
+
+    #[tokio::test]
+    async fn mysql_switches_database() {
+        switches_database("OLV_TEST_MYSQL").await;
+    }
+
+    #[tokio::test]
+    async fn mariadb_switches_database() {
+        switches_database("OLV_TEST_MARIADB").await;
     }
 
     #[tokio::test]

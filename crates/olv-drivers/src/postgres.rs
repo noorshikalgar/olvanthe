@@ -249,6 +249,46 @@ impl PgSession {
 
 #[async_trait]
 impl Session for PgSession {
+    async fn namespaces(&mut self) -> Result<Option<Namespaces>, DriverError> {
+        let current: Option<String> = self
+            .client
+            .query_one("select current_schema()::text", &[])
+            .await
+            .map_err(|e| map_err(&e))?
+            .get(0);
+        let rows = self
+            .client
+            .query(
+                "select nspname::text from pg_namespace \
+                 where nspname not like 'pg\\_%' and nspname <> 'information_schema' \
+                 and has_schema_privilege(oid, 'USAGE') order by 1",
+                &[],
+            )
+            .await
+            .map_err(|e| map_err(&e))?;
+        Ok(Some(Namespaces {
+            kind: NamespaceKind::Schema,
+            current,
+            all: rows.iter().map(|r| r.get(0)).collect(),
+        }))
+    }
+
+    /// `search_path` becomes the schema, then public (so shared functions
+    /// and extensions there still resolve). The name is bound, not pasted.
+    async fn use_namespace(&mut self, name: &str) -> Result<(), DriverError> {
+        self.close_paged().await?;
+        self.client
+            .query_one(
+                "select set_config('search_path', \
+                 case when $1 = 'public' then 'public' \
+                 else quote_ident($1) || ', public' end, false)",
+                &[&name],
+            )
+            .await
+            .map_err(|e| map_err(&e))?;
+        Ok(())
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             transactions: true,
@@ -775,6 +815,54 @@ mod tests {
         crate::describe_check::check(&mut s, Some("public")).await;
         let role = s.whoami().await.unwrap().unwrap();
         assert_eq!(Some(&role.name), cfg.user.as_ref());
+    }
+
+    /// The schema picker: list, switch, and an unqualified name now finds
+    /// the table in the picked schema. A quoted odd name is bound safely.
+    #[tokio::test]
+    async fn switches_the_default_schema() {
+        let Some((cfg, pass)) = config() else {
+            eprintln!("OLV_TEST_PG not set; skipping");
+            return;
+        };
+        eprintln!("schema switch against {:?}", cfg.host);
+        let mut s = PgSession::connect(&cfg, pass.as_deref()).await.unwrap();
+        let schema = format!("olv ns {}", std::process::id());
+        let q = |sql: String| sql;
+        let mut sink = CollectSink::default();
+        s.execute(&q(format!("create schema \"{schema}\"")), &mut sink)
+            .await
+            .unwrap();
+        s.execute(
+            &q(format!(
+                "create table \"{schema}\".olv_ns_t as select 42 as n"
+            )),
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        let ns = s.namespaces().await.unwrap().unwrap();
+        assert_eq!(ns.kind, NamespaceKind::Schema);
+        assert_eq!(ns.current.as_deref(), Some("public"));
+        assert!(ns.all.contains(&schema), "{:?}", ns.all);
+
+        s.use_namespace(&schema).await.unwrap();
+        let ns = s.namespaces().await.unwrap().unwrap();
+        assert_eq!(ns.current.as_deref(), Some(schema.as_str()));
+        let mut rows = CollectSink::default();
+        s.execute("select n from olv_ns_t", &mut rows)
+            .await
+            .unwrap();
+        assert_eq!(rows.rows[0][0], Value::Int(42));
+
+        s.use_namespace("public").await.unwrap();
+        assert_eq!(
+            s.namespaces().await.unwrap().unwrap().current.as_deref(),
+            Some("public")
+        );
+        s.execute(&q(format!("drop schema \"{schema}\" cascade")), &mut sink)
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
