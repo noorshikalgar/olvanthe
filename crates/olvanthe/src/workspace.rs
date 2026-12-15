@@ -4276,13 +4276,25 @@ impl Workspace {
         } else {
             format!("Show table details ({m}+I)")
         };
+        // One segmented control, framed like the command field beside it.
         h_flex()
-            .gap_0p5()
+            .id("layout-group")
+            .debug_selector(|| "layout-group".into())
+            .h(px(28.))
+            .p(px(2.))
+            .gap(px(2.))
+            .rounded(px(8.))
+            .bg(colors::bg_base())
+            .border_1()
+            .border_color(colors::border())
             .child(
                 button("layout-left")
                     .debug_selector(|| "layout-left".into())
                     .ghost()
                     .small()
+                    .h(px(22.))
+                    .w(px(30.))
+                    .rounded(px(6.))
                     .child(layout_glyph(PanelEdge::Left, side_on, true))
                     .tooltip(side_tip)
                     .on_click(cx.listener(|this, _, w, cx| {
@@ -4294,6 +4306,9 @@ impl Workspace {
                     .debug_selector(|| "layout-bottom".into())
                     .ghost()
                     .small()
+                    .h(px(22.))
+                    .w(px(30.))
+                    .rounded(px(6.))
                     .child(layout_glyph(PanelEdge::Bottom, out_on, true))
                     .tooltip(out_tip)
                     .on_click(cx.listener(|this, _, w, cx| {
@@ -4305,6 +4320,9 @@ impl Workspace {
                     .debug_selector(|| "layout-right".into())
                     .ghost()
                     .small()
+                    .h(px(22.))
+                    .w(px(30.))
+                    .rounded(px(6.))
                     .child(layout_glyph(PanelEdge::Right, details_on, details_ok))
                     .tooltip(details_tip)
                     .off(!details_ok)
