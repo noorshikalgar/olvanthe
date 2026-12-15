@@ -657,9 +657,20 @@ fn sqlite_has_no_schema_picker(cx: &mut TestAppContext) {
 /// Reconnecting keeps the pick.
 #[gpui::test]
 fn the_schema_picker_sets_where_names_resolve(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    if connect_lab_pg(&mut f).is_none() {
+        return;
+    }
+    assert!(on_screen(&mut f, "namespace-picker"));
+    schema_pick_journey(&mut f);
+}
+
+/// Adds the OLV_TEST_PG database as a connection and connects the tab.
+/// `None` (and a note) when the variable is not set.
+fn connect_lab_pg(f: &mut Fixture) -> Option<uuid::Uuid> {
     let Ok(url) = std::env::var("OLV_TEST_PG") else {
         eprintln!("OLV_TEST_PG not set; skipping");
-        return;
+        return None;
     };
     let rest = url.strip_prefix("postgres://").unwrap();
     let (auth, hostpart) = rest.split_once('@').unwrap();
@@ -667,7 +678,6 @@ fn the_schema_picker_sets_where_names_resolve(cx: &mut TestAppContext) {
     let (hostport, db) = hostpart.split_once('/').unwrap_or((hostpart, "postgres"));
     let (host, port) = hostport.split_once(':').unwrap_or((hostport, "5432"));
 
-    let mut f = setup(cx, Environment::Local);
     let mut cfg = ConnectionConfig::new("lab pg", olv_core::Engine::Postgres);
     cfg.host = Some(host.into());
     cfg.port = port.parse().ok();
@@ -683,20 +693,39 @@ fn the_schema_picker_sets_where_names_resolve(cx: &mut TestAppContext) {
     });
     let ws = f.ws.clone();
     f.cx.update(|window, cx| ws.update(cx, |w, cx| w.connect(id, window, cx)));
-    wait(&mut f, "lab connected", |w| {
+    wait(f, "lab connected", |w| {
         w.doc.active == Some(id) && matches!(w.doc.conn, ConnState::Connected { .. })
     });
-    assert!(on_screen(&mut f, "namespace-picker"));
+    Some(id)
+}
 
+/// A cancel the user asked for reads "Stopped" in amber, not "Error".
+#[gpui::test]
+fn a_cancelled_query_reads_stopped_not_error(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    if connect_lab_pg(&mut f).is_none() {
+        return;
+    }
+    set_sql(&mut f, "select pg_sleep(60);");
+    click(&mut f, "run");
+    wait(&mut f, "running", |w| {
+        matches!(w.doc.run, RunState::Running { .. })
+    });
+    click(&mut f, "cancel");
+    wait(&mut f, "stopped", finished);
+    assert!(on_screen(&mut f, "run-stopped"));
+}
+
+fn schema_pick_journey(f: &mut Fixture) {
     let schema = format!("olv_pick_{}", std::process::id());
     set_sql(
-        &mut f,
+        f,
         &format!("create schema {schema}; create table {schema}.olv_pick_t as select 7 as n;"),
     );
     f.cx.simulate_keystrokes("ctrl-shift-enter");
-    wait(&mut f, "created", finished);
+    wait(f, "created", finished);
     // DDL reloads the tree, and the picker's list with it.
-    wait(&mut f, "the new schema is offered", |w| {
+    wait(f, "the new schema is offered", |w| {
         w.doc
             .namespaces
             .as_ref()
@@ -712,16 +741,16 @@ fn the_schema_picker_sets_where_names_resolve(cx: &mut TestAppContext) {
             .position(|s| *s == schema)
             .unwrap()
     });
-    click(&mut f, "namespace-picker");
+    click(f, "namespace-picker");
     let keys = vec!["down"; ix + 1].join(" ") + " enter";
     f.cx.simulate_keystrokes(&keys);
-    wait(&mut f, "switched", |w| {
+    wait(f, "switched", |w| {
         w.doc.namespaces.as_ref().and_then(|n| n.current.clone()) == Some(schema.clone())
     });
 
-    set_sql(&mut f, "select n from olv_pick_t;");
-    click(&mut f, "run");
-    wait(&mut f, "ran", finished);
+    set_sql(f, "select n from olv_pick_t;");
+    click(f, "run");
+    wait(f, "ran", finished);
     f.ws.read_with(&f.cx, |w, cx| {
         assert!(
             matches!(w.doc.run, RunState::Done(_)),
@@ -733,9 +762,9 @@ fn the_schema_picker_sets_where_names_resolve(cx: &mut TestAppContext) {
         );
     });
 
-    set_sql(&mut f, &format!("drop schema {schema} cascade;"));
-    click(&mut f, "run");
-    wait(&mut f, "dropped", finished);
+    set_sql(f, &format!("drop schema {schema} cascade;"));
+    click(f, "run");
+    wait(f, "dropped", finished);
 }
 
 // ---- SSH hosts (needs OLV_TEST_SSH=user:pass@host:port) ---------------------
@@ -2380,6 +2409,10 @@ fn cancel_stops_a_long_query_by_button_and_by_key(cx: &mut TestAppContext) {
         wait(&mut f, "running", |w| {
             matches!(w.doc.run, RunState::Running { .. })
         });
+        // Columns asked for meanwhile wait for the query, and say so.
+        f.ws.read_with(&f.cx, |w, _| {
+            assert_eq!(w.loading_columns_text(), "Waiting for the running query…");
+        });
         if by_key {
             f.cx.simulate_keystrokes("ctrl-.");
         } else {
@@ -2391,6 +2424,7 @@ fn cancel_stops_a_long_query_by_button_and_by_key(cx: &mut TestAppContext) {
                 matches!(w.doc.run, RunState::Failed(_)),
                 "cancelled, not finished"
             );
+            assert_eq!(w.loading_columns_text(), "Loading columns…");
         });
     }
     set_sql(&mut f, "select * from items;");

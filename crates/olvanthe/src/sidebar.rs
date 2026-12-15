@@ -869,8 +869,16 @@ impl Workspace {
                 return body.child(
                     div()
                         .pl(px(56.))
+                        .pr_2()
                         .h(px(28.))
-                        .child(small_text("Loading columns…")),
+                        .flex()
+                        .items_center()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .truncate()
+                                .child(small_text(self.loading_columns_text())),
+                        ),
                 )
             }
             Some(Detail::Failed(e)) => {

@@ -5783,6 +5783,16 @@ impl Workspace {
             })
     }
 
+    /// The tree and details panel share the tab's connection: while a query
+    /// runs, columns wait for it. Say so instead of a plain "Loading".
+    pub(crate) fn loading_columns_text(&self) -> &'static str {
+        if matches!(self.doc.run, RunState::Running { .. }) {
+            "Waiting for the running query…"
+        } else {
+            "Loading columns…"
+        }
+    }
+
     /// "rnacen ⌄" after the connection: the schema (PG) or database (MySQL)
     /// that names without one resolve against.
     fn render_namespace_picker(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
@@ -7317,10 +7327,20 @@ impl Workspace {
                 RunState::Failed(e)
                     if self.doc.table.read(cx).delegate().result.columns.is_empty() =>
                 {
+                    let stopped = e.kind == ErrorKind::Cancelled;
                     v_flex()
                         .p_3()
                         .gap_1()
-                        .child(
+                        .child(if stopped {
+                            // Stopped on purpose (Cancel, or the server's time
+                            // limit): amber, like the footer, not a red failure.
+                            h_flex()
+                                .gap_2()
+                                .text_color(colors::warn())
+                                .child(icons::stopped())
+                                .child("Stopped")
+                                .debug_selector(|| "run-stopped".into())
+                        } else {
                             h_flex()
                                 .gap_2()
                                 .text_color(colors::error_text())
@@ -7329,8 +7349,8 @@ impl Workspace {
                                     // The word says what happened; the code is for searching.
                                     Some(code) => format!("Error · {code}"),
                                     None => "Error".into(),
-                                }),
-                        )
+                                })
+                        })
                         .child(div().text_size(px(ts::BODY)).child(e.message.clone()))
                         .when_some(e.detail.clone(), |d, x| d.child(small_text(x)))
                         .when_some(e.hint.clone(), |d, x| {

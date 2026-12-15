@@ -173,7 +173,7 @@ impl Workspace {
             None | Some(Detail::Loading) => div()
                 .px_4()
                 .py_2()
-                .child(small_text("Loading columns…"))
+                .child(small_text(self.loading_columns_text()))
                 .into_any_element(),
             Some(Detail::Failed(e)) => {
                 let retry = t.clone();
