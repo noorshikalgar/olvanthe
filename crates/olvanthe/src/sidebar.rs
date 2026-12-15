@@ -283,7 +283,7 @@ impl Workspace {
                     .text_color(colors::text_muted()),
             )
             .tooltip(|window, cx| {
-                gpui_kit::component::tooltip::Tooltip::new("Switch connection").build(window, cx)
+                crate::menu_state::Tip::new("Switch connection").build(window, cx)
             })
             .on_click(cx.listener(|this, _, window, cx| this.toggle_switcher(window, cx)))
             .context_menu({
@@ -595,7 +595,7 @@ impl Workspace {
         let ws = cx.entity().downgrade();
         let is_view = t.kind == TableKind::View;
         move |menu, window, cx| {
-            let menu = menu.min_w(px(super::MENU_MIN_W));
+            let menu = crate::menu_state::track_menu(menu, cx).min_w(px(super::MENU_MIN_W));
             type Act = fn(&mut Workspace, &TableRef, &mut Window, &mut Context<Workspace>);
             let item = |label: &'static str, icon: gpui_kit::component::Icon, f: Act| {
                 let (ws, t) = (ws.clone(), t.clone());
@@ -636,8 +636,8 @@ impl Workspace {
                 "Generate SQL",
                 window,
                 cx,
-                move |m, _, _| {
-                    let m = m.min_w(px(super::MENU_MIN_W));
+                move |m, _, cx| {
+                    let m = crate::menu_state::track_menu(m, cx).min_w(px(super::MENU_MIN_W));
                     let m = m.item(PopupMenuItem::new("SELECT").on_click(g1.clone()));
                     if is_view {
                         return m;
@@ -957,7 +957,7 @@ impl Workspace {
                             if c.primary_key { ", primary key" } else { "" }
                         );
                         move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                            crate::menu_state::Tip::new(tip.clone())
                                 .build(window, cx)
                         }
                     })
@@ -966,8 +966,8 @@ impl Workspace {
                             this.insert_at_caret(&n1, window, cx);
                         }
                     }))
-                    .context_menu(move |menu, _, _| {
-                        let menu = menu.min_w(px(super::MENU_MIN_W));
+                    .context_menu(move |menu, _, cx| {
+                        let menu = crate::menu_state::track_menu(menu, cx).min_w(px(super::MENU_MIN_W));
                         let (a, b) = (ws.clone(), ws.clone());
                         let (x, y) = (n2.clone(), n2.clone());
                         menu.item(
@@ -1085,7 +1085,7 @@ impl Workspace {
                                 .child(fact),
                         )
                         .tooltip(move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                            crate::menu_state::Tip::new(tip.clone())
                                 .build(window, cx)
                         }),
                 );

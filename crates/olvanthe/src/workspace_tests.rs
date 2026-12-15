@@ -3109,3 +3109,37 @@ fn long_type_names_are_shortened() {
     assert_eq!(short_type("BIGINT"), "bigint");
     assert_eq!(short_type("character varying[]"), "varchar[]");
 }
+
+/// While a menu is open, tooltips stay quiet: closing it, or a newer menu
+/// replacing it, is tracked right.
+#[gpui::test]
+fn tooltips_stay_quiet_while_a_menu_is_open(cx: &mut TestAppContext) {
+    use crate::menu_state::{menu_open, track_menu};
+    use gpui_kit::component::menu::PopupMenu;
+    use gpui_kit::DismissEvent;
+    let mut f = setup(cx, Environment::Local);
+    let build = |f: &mut Fixture| {
+        f.cx.update(|window, cx| PopupMenu::build(window, cx, |m, _, cx| track_menu(m, cx)))
+    };
+    let dismiss = |f: &mut Fixture, m: &gpui_kit::Entity<PopupMenu>| {
+        f.cx.update(|_, cx| m.update(cx, |_, cx| cx.emit(DismissEvent)));
+        f.cx.run_until_parked();
+    };
+    assert!(!menu_open());
+    let first = build(&mut f);
+    assert!(menu_open(), "open once built");
+    dismiss(&mut f, &first);
+    assert!(!menu_open(), "closed on dismiss");
+
+    let a = build(&mut f);
+    let b = build(&mut f);
+    dismiss(&mut f, &a);
+    assert!(menu_open(), "an older menu closing does not clear a newer one");
+    dismiss(&mut f, &b);
+    assert!(!menu_open());
+
+    let c = build(&mut f);
+    drop(c);
+    f.cx.update(|_, _| {}); // releases happen when effects flush
+    assert!(!menu_open(), "a menu dropped without a dismiss is closed too");
+}

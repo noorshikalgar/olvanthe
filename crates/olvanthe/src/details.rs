@@ -386,7 +386,7 @@ impl Workspace {
                                 .child(super::short_type(&c.data_type)),
                         )
                         .tooltip(move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(tip.clone())
+                            crate::menu_state::Tip::new(tip.clone())
                                 .build(window, cx)
                         }),
                 );

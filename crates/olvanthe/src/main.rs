@@ -13,6 +13,7 @@ mod grid;
 mod icons;
 mod io;
 mod memory;
+mod menu_state;
 mod runtime;
 mod ssh;
 mod terminal_view;

@@ -55,9 +55,9 @@ impl Workspace {
                 "{} \u{b7} switch workspace (each has its own connections, tunnels, tabs and history)",
                 current.name
             ))
-            .dropdown_menu(move |menu, _, _| {
+            .dropdown_menu(move |menu, _, cx| {
                 // Scrolls past half the window, however many there are.
-                let mut menu = menu
+                let mut menu = crate::menu_state::track_menu(menu, cx)
                     .min_w(px(MENU_MIN_W + 60.))
                     .max_w(px(420.))
                     .scrollable(true)

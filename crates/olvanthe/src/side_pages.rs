@@ -195,7 +195,7 @@ impl Workspace {
             )
             .debug_selector(|| "term-local".into())
             .tooltip(move |window, cx| {
-                gpui_kit::component::tooltip::Tooltip::new(format!(
+                crate::menu_state::Tip::new(format!(
                     "New local terminal ({m}+Shift+`)"
                 ))
                 .build(window, cx)
@@ -277,7 +277,7 @@ impl Workspace {
                     false,
                 )
                 .tooltip(move |window, cx| {
-                    gpui_kit::component::tooltip::Tooltip::new(format!(
+                    crate::menu_state::Tip::new(format!(
                         "Open {cli} on this connection, signed in"
                     ))
                     .build(window, cx)
@@ -730,8 +730,8 @@ impl Workspace {
                             })),
                     ),
             )
-            .dropdown_menu(move |mut menu, _, _| {
-                menu = menu.min_w(px(super::MENU_MIN_W));
+            .dropdown_menu(move |mut menu, _, cx| {
+                menu = crate::menu_state::track_menu(menu, cx).min_w(px(super::MENU_MIN_W));
                 for (id, name) in hosts.clone() {
                     let ws = ws.clone();
                     menu = menu.item(
@@ -1003,8 +1003,8 @@ impl Workspace {
                             .text_color(colors::error_text())
                             .child(e)
                     }))
-                    .context_menu(move |menu, _, _| {
-                        let menu = menu.min_w(px(super::MENU_MIN_W));
+                    .context_menu(move |menu, _, cx| {
+                        let menu = crate::menu_state::track_menu(menu, cx).min_w(px(super::MENU_MIN_W));
                         let (a, b) = (ws.clone(), ws.clone());
                         let mut menu =
                             menu.item(PopupMenuItem::new("Edit…").icon(icons::in_menu(icons::edit())).on_click(

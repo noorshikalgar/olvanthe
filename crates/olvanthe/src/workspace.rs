@@ -68,7 +68,9 @@ enum ConnState {
 
 enum RunState {
     Idle,
-    Running { started: Instant },
+    /// `cancelling` once Cancel is pressed: a remote server can take a few
+    /// seconds to stop (Postgres cancels over a second connection).
+    Running { started: Instant, cancelling: bool },
     Done(Summary),
     Failed(DriverError),
 }
@@ -2730,6 +2732,7 @@ impl Workspace {
         self.clear_error_marks(cx);
         self.doc.run = RunState::Running {
             started: Instant::now(),
+            cancelling: false,
         };
         self.doc.output_tab = OutputTab::Results;
 
@@ -2996,9 +2999,13 @@ impl Workspace {
     }
 
     fn cancel_query(&mut self, _: &CancelQuery, _: &mut Window, cx: &mut Context<Self>) {
-        if let (RunState::Running { .. }, ConnState::Connected { cancel, .. }) =
-            (&self.doc.run, &self.doc.conn)
+        if let (RunState::Running { cancelling, .. }, ConnState::Connected { cancel, .. }) =
+            (&mut self.doc.run, &self.doc.conn)
         {
+            if *cancelling {
+                return; // already asked; the server is on it
+            }
+            *cancelling = true;
             cancel.cancel();
             self.info(Level::Warning, "Cancel requested.");
             cx.notify();
@@ -3789,8 +3796,8 @@ fn connection_menu(
     ssh: bool,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     type Handler = fn(&mut Workspace, Uuid, &mut Window, &mut Context<Workspace>);
-    move |menu, _, _| {
-        let menu = menu.min_w(px(MENU_MIN_W));
+    move |menu, _, cx| {
+        let menu = crate::menu_state::track_menu(menu, cx).min_w(px(MENU_MIN_W));
         let item = |label: &'static str, icon: Icon, action: Box<dyn Action>, f: Handler| {
             let ws = ws.clone();
             PopupMenuItem::new(label)
@@ -3866,8 +3873,8 @@ fn history_menu(
     sql: String,
     can_run: bool,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
-    move |menu, _, _| {
-        let menu = menu.min_w(px(MENU_MIN_W));
+    move |menu, _, cx| {
+        let menu = crate::menu_state::track_menu(menu, cx).min_w(px(MENU_MIN_W));
         type Act = fn(&mut Workspace, Uuid, String, &mut Window, &mut Context<Workspace>);
         let item = |label: &'static str, icon: Icon, f: Act| {
             let (ws, sql) = (ws.clone(), sql.clone());
@@ -3910,8 +3917,8 @@ fn tab_menu(
     pinned: bool,
     last_closed: Option<String>,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
-    move |menu, _, _| {
-        let menu = menu.min_w(px(MENU_MIN_W));
+    move |menu, _, cx| {
+        let menu = crate::menu_state::track_menu(menu, cx).min_w(px(MENU_MIN_W));
         let on = |f: fn(&mut Workspace, Option<EntityId>, &mut Window, &mut Context<Workspace>)| {
             let ws = ws.clone();
             move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
@@ -4329,8 +4336,8 @@ impl Workspace {
                         .small()
                         .icon(if light { icons::sun() } else { icons::moon() })
                         .tooltip(format!("Theme and layout ({m}+K {m}+T cycles themes)"))
-                        .dropdown_menu(move |mut menu, _, _| {
-                            menu = menu.min_w(px(MENU_MIN_W));
+                        .dropdown_menu(move |mut menu, _, cx| {
+                            menu = crate::menu_state::track_menu(menu, cx).min_w(px(MENU_MIN_W));
                             menu = menu.label("Theme");
                             for t in colors::THEMES {
                                 let ws = ws.clone();
@@ -4610,7 +4617,7 @@ impl Workspace {
                 })
                 .child(icon.size(px(18.)))
                 .tooltip(move |window, cx| {
-                    gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                    crate::menu_state::Tip::new(tip.clone()).build(window, cx)
                 })
         };
         let m = mod_key();
@@ -5018,7 +5025,7 @@ impl Workspace {
                             .child(icon.size(px(14.)).flex_shrink_0())
                             .child(div().truncate().child(text.clone()))
                             .tooltip(move |window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new(text.clone())
+                                crate::menu_state::Tip::new(text.clone())
                                     .build(window, cx)
                             })
                     }),
@@ -5127,8 +5134,8 @@ impl Workspace {
                     .text_color(colors::text_muted()),
             )
             .tooltip("The connection this tab runs on")
-            .dropdown_menu(move |mut menu, _, _| {
-                menu = menu.min_w(px(MENU_MIN_W));
+            .dropdown_menu(move |mut menu, _, cx| {
+                menu = crate::menu_state::track_menu(menu, cx).min_w(px(MENU_MIN_W));
                 for (id, name, env) in choices.clone() {
                     let ws = ws.clone();
                     menu = menu.item(
@@ -5275,14 +5282,20 @@ impl Workspace {
                 )
             })
             .when(running, |d| {
+                let cancelling = matches!(self.doc.run, RunState::Running { cancelling: true, .. });
                 d.child(
                     button("cancel")
                         .debug_selector(|| "cancel".into())
                         .danger()
                         .small()
-                        .icon(icons::stop())
-                        .label("Cancel")
-                        .tooltip(format!("Cancel query ({m}+.)"))
+                        .when(cancelling, |b| b.icon(icons::spinner()).label("Cancelling…"))
+                        .when(!cancelling, |b| b.icon(icons::stop()).label("Cancel"))
+                        .off(cancelling)
+                        .tooltip(if cancelling {
+                            "Waiting for the server to stop the query".to_string()
+                        } else {
+                            format!("Cancel query ({m}+.)")
+                        })
                         .on_click(
                             cx.listener(|this, _, w, cx| this.cancel_query(&CancelQuery, w, cx)),
                         ),
@@ -5485,8 +5498,8 @@ impl Workspace {
                     .label(count.to_string())
                     .icon(icons::chevron_down())
                     .tooltip(format!("All {count} open tabs"))
-                    .dropdown_menu(move |mut menu, _, _| {
-                        menu = menu.min_w(px(MENU_MIN_W));
+                    .dropdown_menu(move |mut menu, _, cx| {
+                        menu = crate::menu_state::track_menu(menu, cx).min_w(px(MENU_MIN_W));
                         for (group, list) in groups.clone() {
                             menu = menu.label(group);
                             for (ix, label, active) in list {
@@ -5513,8 +5526,8 @@ impl Workspace {
                 .small()
                 .icon(icons::plus())
                 .tooltip("New tab")
-                .dropdown_menu(move |menu, _, _| {
-                    let menu = menu.min_w(px(MENU_MIN_W));
+                .dropdown_menu(move |menu, _, cx| {
+                    let menu = crate::menu_state::track_menu(menu, cx).min_w(px(MENU_MIN_W));
                     let (a, b) = (ws.clone(), ws.clone());
                     menu.item(
                         PopupMenuItem::new("New SQL editor")
@@ -6312,8 +6325,8 @@ impl Workspace {
                 .icon(icons::export())
                 .label("Export")
                 .tooltip("Save every row to a file: runs the query again on a second connection")
-                .dropdown_menu(move |mut menu, _, _| {
-                    menu = menu.min_w(px(MENU_MIN_W));
+                .dropdown_menu(move |mut menu, _, cx| {
+                    menu = crate::menu_state::track_menu(menu, cx).min_w(px(MENU_MIN_W));
                     for (label, kind) in [
                         ("CSV", ExportKind::Csv),
                         ("JSON", ExportKind::Json),
@@ -6576,8 +6589,11 @@ impl Workspace {
         let rows_shown = self.doc.table.read(cx).delegate().result.rows.len() as u64;
         // Icon + value pairs (design rules), not a dot-separated string.
         let footer: Vec<(Icon, String)> = match &self.doc.run {
-            RunState::Running { started } => vec![
-                (icons::spinner(), "Running".into()),
+            RunState::Running { started, cancelling } => vec![
+                (
+                    icons::spinner(),
+                    if *cancelling { "Cancelling…" } else { "Running" }.into(),
+                ),
                 (
                     icons::history(),
                     format!("{:.1} s", started.elapsed().as_secs_f32()),
@@ -6749,7 +6765,7 @@ impl Workspace {
                     .hover(|d| d.bg(colors::bg_elevated()))
                     .on_click(cx.listener(move |this, _, w, cx| this.reveal_connection(id, w, cx)))
                     .tooltip(move |window, cx| {
-                        gpui_kit::component::tooltip::Tooltip::new(if offline {
+                        crate::menu_state::Tip::new(if offline {
                             "Show in the tree and connect again"
                         } else {
                             "Show in the connection tree"
@@ -6823,7 +6839,7 @@ impl Workspace {
                             .child(icons::commit_mode().size(px(13.)))
                             .child("Manual commit")
                             .tooltip(|window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new(format!(
+                                crate::menu_state::Tip::new(format!(
                                     "Switch to auto-commit ({}+Alt+A)",
                                     mod_key()
                                 ))
@@ -6879,7 +6895,7 @@ impl Workspace {
                         .child(icons::error().size(px(13.)).flex_shrink_0())
                         .child(div().truncate().child(reason.clone()))
                         .tooltip(move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(reason.clone())
+                            crate::menu_state::Tip::new(reason.clone())
                                 .build(window, cx)
                         }),
                 )
@@ -6893,7 +6909,7 @@ impl Workspace {
                         .text_color(colors::text_soft())
                         .child(short)
                         .tooltip(move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(full.clone())
+                            crate::menu_state::Tip::new(full.clone())
                                 .build(window, cx)
                         }),
                 )
@@ -6911,7 +6927,7 @@ impl Workspace {
                         .text_color(colors::text_muted())
                         .child(crate::memory::human(bytes))
                         .tooltip(|window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new("Memory used by Olvanthe")
+                            crate::menu_state::Tip::new("Memory used by Olvanthe")
                                 .build(window, cx)
                         }),
                 )
