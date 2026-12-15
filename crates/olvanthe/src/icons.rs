@@ -73,4 +73,5 @@ icons! {
     switcher => "chevrons-up-down",
     generate => "wand-sparkles",
     insert => "text-cursor-input",
+    more => "ellipsis",
 }

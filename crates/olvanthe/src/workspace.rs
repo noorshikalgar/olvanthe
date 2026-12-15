@@ -288,6 +288,10 @@ pub struct Workspace {
     pub(crate) side_width: f32,
     /// The app's own memory use, refreshed every few seconds.
     pub(crate) memory: Option<u64>,
+    /// A quiet confirmation in the status bar ("Copied 1 statement"),
+    /// cleared after a few seconds.
+    pub(crate) status_note: Option<SharedString>,
+    status_note_task: Option<Task<()>>,
     pub(crate) output_height: f32,
     pub(crate) export_job: Option<ExportJob>,
     pub(crate) form: Option<ConnectionForm>,
@@ -360,6 +364,9 @@ from orders o join customers c on c.id = o.customer_id\n\
 order by o.id;\n";
 
 pub const AUTOSAVE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long a status-bar note stays.
+pub(crate) const NOTE_FOR: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// How long a revealed connection row stays outlined.
 pub const REVEAL: std::time::Duration = std::time::Duration::from_millis(1200);
@@ -742,6 +749,8 @@ impl Workspace {
             palette: None,
             side_width: SIDE_WIDTH,
             memory: crate::memory::resident_bytes(),
+            status_note: None,
+            status_note_task: None,
             output_height: OUTPUT_HEIGHT,
             export_job: None,
             term_info: HashMap::new(),
@@ -2114,6 +2123,64 @@ impl Workspace {
     }
 
     /// Runs a past statement again on the active connection (guards apply).
+    /// Says something small in the status bar for a few seconds.
+    pub(crate) fn note(
+        &mut self,
+        text: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.status_note = Some(text.into());
+        self.status_note_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(NOTE_FOR).await;
+            let _ = this.update(cx, |this, cx| {
+                this.status_note = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    /// History click: the statement in a new SQL tab on the connection it
+    /// ran on, not run. A deleted connection falls back to this tab's.
+    pub(crate) fn history_to_new_tab(
+        &mut self,
+        ran_on: Uuid,
+        sql: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let conn = if self.is_database(ran_on) {
+            Some(ran_on)
+        } else {
+            let here = self.doc.active;
+            let name = here
+                .and_then(|id| self.store.get(id))
+                .map(|c| c.name.clone());
+            self.note(
+                match name {
+                    Some(n) => format!("Its connection is gone; opened on {n}"),
+                    None => "Its connection is gone; pick one for this tab".into(),
+                },
+                window,
+                cx,
+            );
+            here
+        };
+        let text = format!("{};", sql.trim_end().trim_end_matches(';'));
+        self.open_query_tab(conn, &text, window, cx);
+    }
+
+    pub(crate) fn copy_history_sql(
+        &mut self,
+        sql: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.write_to_clipboard(ClipboardItem::new_string(sql));
+        self.note("Copied 1 statement", window, cx);
+    }
+
     pub(crate) fn rerun_from_history(
         &mut self,
         sql: String,
@@ -2184,7 +2251,9 @@ impl Workspace {
                 facts.push(e.connection_name.clone());
             }
             facts.push(ago(now.saturating_sub(e.at)));
-            let (open_sql, run_sql) = (e.sql.clone(), e.sql.clone());
+            let (open_sql, run_sql, menu_sql) = (e.sql.clone(), e.sql.clone(), e.sql.clone());
+            let ran_on = e.connection;
+            let can_run = active_name.is_some();
             let tip = match &active_name {
                 Some(n) => format!("Run again on {n}"),
                 None => "Connect to run it again".into(),
@@ -2230,9 +2299,10 @@ impl Workspace {
                                     .text_size(px(ts::MONO))
                                     .child(if more { format!("{first} …") } else { first }),
                             )
-                            // Run again shows on the row under the mouse.
+                            // Run again and the menu show on the row under the
+                            // mouse; right-click gives the same menu.
                             .child(
-                                div()
+                                h_flex()
                                     .invisible()
                                     .group_hover("hist-row", |s| s.visible())
                                     .child(
@@ -2247,13 +2317,33 @@ impl Workspace {
                                                 cx.stop_propagation();
                                                 this.rerun_from_history(run_sql.clone(), window, cx)
                                             })),
+                                    )
+                                    .child(
+                                        button(SharedString::from(format!("hist-more-{i}")))
+                                            .debug_selector(move || format!("hist-more-{i}"))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(icons::more())
+                                            .tooltip("More")
+                                            .dropdown_menu(history_menu(
+                                                cx.entity().downgrade(),
+                                                ran_on,
+                                                menu_sql.clone(),
+                                                can_run,
+                                            )),
                                     ),
                             ),
                     )
                     .child(div().pl_6().child(small_text(facts.join(" · "))))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_from_history(open_sql.clone(), window, cx)
-                    })),
+                        this.history_to_new_tab(ran_on, open_sql.clone(), window, cx)
+                    }))
+                    .context_menu(history_menu(
+                        cx.entity().downgrade(),
+                        ran_on,
+                        e.sql.clone(),
+                        can_run,
+                    )),
             );
         }
         if found.is_empty() {
@@ -3680,6 +3770,48 @@ fn connection_menu(
                 icons::delete(),
                 Workspace::ask_delete_connection,
             ))
+    }
+}
+
+/// The menu on a history row (right-click or its ⋯).
+fn history_menu(
+    ws: WeakEntity<Workspace>,
+    ran_on: Uuid,
+    sql: String,
+    can_run: bool,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _, _| {
+        type Act = fn(&mut Workspace, Uuid, String, &mut Window, &mut Context<Workspace>);
+        let item = |label: &'static str, icon: Icon, f: Act| {
+            let (ws, sql) = (ws.clone(), sql.clone());
+            PopupMenuItem::new(label)
+                .icon(icon)
+                .on_click(move |_, window, cx| {
+                    let _ = ws.update(cx, |this, cx| f(this, ran_on, sql.clone(), window, cx));
+                })
+        };
+        menu.item(item(
+            "Open in new tab",
+            icons::sql_file(),
+            |this, id, sql, w, cx| this.history_to_new_tab(id, sql, w, cx),
+        ))
+        .item(item(
+            "Insert at cursor",
+            icons::insert(),
+            |this, _, sql, w, cx| this.insert_at_caret(&sql, w, cx),
+        ))
+        .item(
+            item(
+                "Run again in this tab",
+                icons::play(),
+                |this, _, sql, w, cx| this.rerun_from_history(sql, w, cx),
+            )
+            .disabled(!can_run),
+        )
+        .separator()
+        .item(item("Copy SQL", icons::copy(), |this, _, sql, w, cx| {
+            this.copy_history_sql(sql, w, cx)
+        }))
     }
 }
 
@@ -6352,6 +6484,17 @@ impl Workspace {
                 )
             })
             .child(div().flex_1())
+            .when_some(self.status_note.clone(), |d, note| {
+                d.child(
+                    h_flex()
+                        .id("status-note")
+                        .debug_selector(|| "status-note".into())
+                        .gap_1()
+                        .text_color(colors::ok_text())
+                        .child(icons::ok_mark().size(px(12.)))
+                        .child(note),
+                )
+            })
             .when_some(failed, |d, reason| {
                 d.child(
                     h_flex()

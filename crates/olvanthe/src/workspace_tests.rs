@@ -2262,7 +2262,8 @@ fn commit_mode_from_toolbar_and_status_bar(cx: &mut TestAppContext) {
     assert!(!on_screen(&mut f, "status-commit-mode"));
 }
 
-/// History: a row click puts the SQL in the editor; run-again runs it.
+/// History: a row click opens the SQL in a new tab on the connection it ran
+/// on (not run); run-again runs it in the current tab.
 #[gpui::test]
 fn history_row_opens_and_run_again_runs(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
@@ -2271,11 +2272,16 @@ fn history_row_opens_and_run_again_runs(cx: &mut TestAppContext) {
     wait(&mut f, "ran", finished);
     set_sql(&mut f, "");
     click(&mut f, "act-history");
+    let runs = f.ws.read_with(&f.cx, |w, _| w.history.entries().len());
     click(&mut f, "hist-0");
-    assert!(
-        editor_text(&f).contains("select name from items where id = 2;"),
-        "the SQL is back in the editor"
-    );
+    wait(&mut f, "new tab connected", |w| {
+        w.query_docs().count() == 2 && matches!(w.doc.conn, ConnState::Connected { .. })
+    });
+    assert_eq!(editor_text(&f), "select name from items where id = 2;");
+    assert_eq!(front_connection(&f).as_deref(), Some("test-db"));
+    f.ws.read_with(&f.cx, |w, _| {
+        assert_eq!(w.history.entries().len(), runs, "opening ran nothing")
+    });
     set_sql(&mut f, "select 1;");
     click(&mut f, "run");
     wait(&mut f, "ran", finished);
@@ -2738,4 +2744,51 @@ fn details_relations_and_preview(cx: &mut TestAppContext) {
     wait(&mut f, "preview done", finished);
     assert_eq!(rows(&f), 3);
     assert_eq!(editor_text(&f), sql);
+}
+
+/// The history menu: Copy says so in the status bar; Insert puts the SQL at
+/// the caret; an entry whose connection is gone opens on this tab's.
+#[gpui::test]
+fn history_menu_copies_inserts_and_survives_a_deleted_connection(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    set_sql(&mut f, "select 7;");
+    click(&mut f, "run");
+    wait(&mut f, "ran", finished);
+    click(&mut f, "act-history");
+    right_click(&mut f, "hist-0");
+    // Open in new tab, Insert at cursor, Run again, Copy SQL.
+    f.cx.simulate_keystrokes("up enter");
+    f.cx.run_until_parked();
+    assert_eq!(
+        f.cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+        Some("select 7")
+    );
+    assert!(on_screen(&mut f, "status-note"));
+    f.cx.executor().advance_clock(super::NOTE_FOR);
+    f.cx.run_until_parked();
+    assert!(!on_screen(&mut f, "status-note"));
+
+    set_sql(&mut f, "-- ");
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| {
+        ws.update(cx, |w, cx| {
+            let len = w.doc.editor.read(cx).value().len();
+            w.doc.editor.update(cx, |e, cx| {
+                e.set_cursor_position(super::position_of("-- ", len), window, cx)
+            });
+            w.insert_at_caret("select 7;", window, cx)
+        })
+    });
+    assert_eq!(editor_text(&f), "-- select 7;");
+
+    let gone = uuid::Uuid::new_v4();
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| {
+        ws.update(cx, |w, cx| w.history_to_new_tab(gone, "select 8".into(), window, cx))
+    });
+    f.cx.run_until_parked();
+    assert_eq!(editor_text(&f), "select 8;");
+    assert_eq!(front_connection(&f).as_deref(), Some("test-db"));
+    let note = f.ws.read_with(&f.cx, |w, _| w.status_note.clone());
+    assert!(note.unwrap().contains("opened on test-db"));
 }
