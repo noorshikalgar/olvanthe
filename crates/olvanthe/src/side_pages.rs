@@ -4,7 +4,7 @@
 //! has the same frame: a title row with at most one action, then sections of
 //! 32 px rows (icon, name, quiet detail on the right).
 
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
 use gpui_kit::component::{h_flex, v_flex, Icon, Sizable};
@@ -13,8 +13,8 @@ use gpui_kit::*;
 use olv_core::{Engine, ThemeChoice};
 
 use super::{
-    colors, commands, icons, mod_key, small_text, ts, ConnState, MainTab, NewConnection,
-    NewTerminal, TermOrigin, Workspace,
+    button, colors, commands, icons, mod_key, small_text, ts, ConnDialogClose, ConnDialogSubmit,
+    ConnState, MainTab, NewConnection, NewTerminal, TermOrigin, Workspace,
 };
 
 /// The title row every page starts with.
@@ -166,7 +166,7 @@ impl Workspace {
                 }))
                 .child(
                     div().invisible().group_hover("row", |s| s.visible()).child(
-                        Button::new(("term-close", ix))
+                        button(("term-close", ix))
                             .ghost()
                             .xsmall()
                             .icon(icons::close())
@@ -218,7 +218,7 @@ impl Workspace {
             .collect();
         list = list.child(
             section("SSH hosts").child(div().flex_1()).child(
-                Button::new("term-add-host")
+                button("term-add-host")
                     .debug_selector(|| "term-add-host".into())
                     .ghost()
                     .xsmall()
@@ -285,7 +285,7 @@ impl Workspace {
             .child(page_header(
                 "Terminal",
                 Some(
-                    Button::new("term-new")
+                    button("term-new")
                         .ghost()
                         .small()
                         .icon(icons::plus())
@@ -413,7 +413,7 @@ impl Workspace {
             )
             .child(
                 h_flex().px_2().pt_2().child(
-                    Button::new("open-data-dir")
+                    button("open-data-dir")
                         .debug_selector(|| "open-data-dir".into())
                         .small()
                         .outline()
@@ -456,6 +456,9 @@ pub(super) struct TunnelForm {
     pub(super) remote_port: Entity<InputState>,
     pub(super) via: Option<uuid::Uuid>,
     pub(super) error: Option<String>,
+    focus: FocusHandle,
+    /// Where focus was before the dialog opened; it goes back there.
+    before: Option<FocusHandle>,
 }
 
 /// Reads a port field: empty is `empty`, otherwise 1-65535.
@@ -479,6 +482,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let saved = edit.and_then(|id| self.store.tunnel(id).cloned());
+        let before = window.focused(cx);
         let field =
             |placeholder: &str, value: String, window: &mut Window, cx: &mut Context<Self>| {
                 let p = placeholder.to_owned();
@@ -532,13 +536,24 @@ impl Workspace {
             remote_port,
             via,
             error: None,
+            focus: cx.focus_handle(),
+            before,
         });
         self.show_side = true;
         self.side_view = super::SideView::Tunnels;
         cx.notify();
     }
 
-    pub(super) fn save_tunnel_form(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn close_tunnel_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(f) = self.tunnel_form.take() {
+            if let Some(h) = f.before {
+                h.focus(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn save_tunnel_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(f) = &self.tunnel_form else { return };
         let read = |e: &Entity<InputState>| e.read(cx).value().to_string();
         let built = (|| {
@@ -567,7 +582,7 @@ impl Workspace {
         });
         match result {
             Ok(id) => {
-                self.tunnel_form = None;
+                self.close_tunnel_form(window, cx);
                 // An edited tunnel that was running restarts on its next start.
                 if let Some(TunnelRun::Open(_)) = self.tunnel_runs.get(&id) {
                     self.info(
@@ -658,12 +673,14 @@ impl Workspace {
         cx.notify();
     }
 
-    fn render_tunnel_form(&self, f: &TunnelForm, cx: &mut Context<Self>) -> impl IntoElement {
-        let labeled = |label: &'static str, input: &Entity<InputState>| {
-            v_flex()
-                .gap_1()
-                .child(small_text(label))
-                .child(Input::new(input).small())
+    /// The new/edit tunnel dialog: same look and keys as the connection one.
+    pub(super) fn render_tunnel_dialog(
+        &self,
+        f: &TunnelForm,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let field = |label: &'static str, input: &Entity<InputState>| {
+            super::dialog_field(label, Input::new(input).into_any_element())
         };
         let hosts: Vec<(uuid::Uuid, String)> = self
             .store
@@ -672,109 +689,165 @@ impl Workspace {
             .filter(|c| c.engine == Engine::Ssh)
             .map(|c| (c.id, c.name.clone()))
             .collect();
+        let no_hosts = hosts.is_empty();
         let via_name = f
             .via
             .and_then(|id| hosts.iter().find(|(h, _)| *h == id))
             .map(|(_, n)| n.clone());
         let ws = cx.entity().downgrade();
         let picked = f.via;
-        v_flex()
-            .debug_selector(|| "tunnel-form".into())
-            .mx_2()
-            .mt_1()
-            .p_3()
-            .gap_2()
-            .rounded(px(8.))
-            .bg(colors::bg_elevated())
-            .border_1()
-            .border_color(colors::border())
+        let via = button("tunnel-via")
+            .debug_selector(|| "tunnel-via".into())
+            .outline()
+            .w_full()
+            // Reads as a select: what is picked on the left, caret right.
+            .dropdown_caret(true)
             .child(
-                div()
-                    .text_size(px(ts::BODY))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(if f.editing.is_some() {
-                        "Edit tunnel"
-                    } else {
-                        "New tunnel"
-                    }),
-            )
-            .child(labeled("Name", &f.name))
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(small_text("Through SSH host"))
+                h_flex()
+                    .min_w_0()
+                    .gap_2()
                     .child(
-                        Button::new("tunnel-via")
-                            .debug_selector(|| "tunnel-via".into())
-                            .small()
-                            .outline()
-                            .icon(icons::server())
-                            .label(via_name.unwrap_or_else(|| {
-                                if hosts.is_empty() {
+                        icons::server()
+                            .size(px(14.))
+                            .text_color(colors::text_muted()),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .child(via_name.unwrap_or_else(|| {
+                                if no_hosts {
                                     "No SSH hosts yet".into()
                                 } else {
                                     "Pick a host".into()
                                 }
-                            }))
-                            .dropdown_menu(move |mut menu, _, _| {
-                                for (id, name) in hosts.clone() {
-                                    let ws = ws.clone();
-                                    menu = menu.item(
-                                        PopupMenuItem::new(name)
-                                            .checked(picked == Some(id))
-                                            .on_click(move |_, _, cx| {
-                                                let _ = ws.update(cx, |this, cx| {
-                                                    if let Some(f) = &mut this.tunnel_form {
-                                                        f.via = Some(id);
-                                                    }
-                                                    cx.notify();
-                                                });
-                                            }),
-                                    );
-                                }
-                                menu
-                            }),
+                            })),
                     ),
             )
+            .dropdown_menu(move |mut menu, _, _| {
+                for (id, name) in hosts.clone() {
+                    let ws = ws.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(name)
+                            .checked(picked == Some(id))
+                            .on_click(move |_, _, cx| {
+                                let _ = ws.update(cx, |this, cx| {
+                                    if let Some(f) = &mut this.tunnel_form {
+                                        f.via = Some(id);
+                                        f.error = None;
+                                    }
+                                    cx.notify();
+                                });
+                            }),
+                    );
+                }
+                menu
+            });
+        let body = v_flex()
+            .gap_4()
+            .p_4()
+            .child(field("Name", &f.name))
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(super::dialog_field(
+                        "Through SSH host",
+                        via.into_any_element(),
+                    ))
+                    .when(no_hosts, |d| {
+                        d.child(small_text(
+                            "Add the server as an SSH host first (New connection, SSH host).",
+                        ))
+                    }),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_start()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(field("Reach host", &f.remote_host)),
+                            )
+                            .child(div().w(px(96.)).child(field("Port", &f.remote_port))),
+                    )
+                    .child(small_text(
+                        "As the SSH server sees it: localhost is the server itself.",
+                    )),
+            )
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(field("Local port", &f.local_port))
+                    .child(small_text(
+                        "The port on this computer. Leave it empty for any free one.",
+                    )),
+            );
+        let footer = super::dialog_footer()
             .child(
                 h_flex()
+                    .flex_1()
+                    .min_w_0()
                     .gap_2()
-                    .child(div().flex_1().child(labeled("Reach host", &f.remote_host)))
-                    .child(div().w(px(84.)).child(labeled("Port", &f.remote_port))),
-            )
-            .child(labeled("Local port (empty: any free one)", &f.local_port))
-            .children(f.error.clone().map(|e| {
-                h_flex()
-                    .gap_1()
                     .text_size(px(ts::SMALL))
                     .text_color(colors::error_text())
-                    .child(icons::error().size(px(12.)))
-                    .child(e)
-            }))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .justify_end()
-                    .child(
-                        Button::new("tunnel-cancel")
-                            .debug_selector(|| "tunnel-cancel".into())
-                            .small()
-                            .ghost()
-                            .label("Cancel")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.tunnel_form = None;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("tunnel-save")
-                            .debug_selector(|| "tunnel-save".into())
-                            .small()
-                            .primary()
-                            .label("Save")
-                            .on_click(cx.listener(|this, _, _, cx| this.save_tunnel_form(cx))),
-                    ),
+                    .when_some(f.error.clone(), |d, e| {
+                        d.debug_selector(|| "tunnel-error".into())
+                            .child(icons::error().size(px(14.)).flex_shrink_0())
+                            .child(div().min_w_0().child(e))
+                    }),
             )
+            .child(
+                button("tunnel-cancel")
+                    .debug_selector(|| "tunnel-cancel".into())
+                    .small()
+                    .ghost()
+                    .label("Cancel")
+                    .tooltip("Close without saving (Esc)")
+                    .on_click(cx.listener(|this, _, w, cx| this.close_tunnel_form(w, cx))),
+            )
+            .child(
+                button("tunnel-save")
+                    .debug_selector(|| "tunnel-save".into())
+                    .small()
+                    .primary()
+                    .label("Save")
+                    .tooltip("Save (Enter)")
+                    .on_click(cx.listener(|this, _, w, cx| this.save_tunnel_form(w, cx))),
+            );
+        super::dialog_scrim("tunnel-scrim").child(
+            super::dialog_box("tunnel-dialog", 480.)
+                .key_context("TunnelDialog")
+                .track_focus(&f.focus)
+                .on_action(
+                    cx.listener(|this, _: &ConnDialogClose, w, cx| this.close_tunnel_form(w, cx)),
+                )
+                .on_action(
+                    cx.listener(|this, _: &ConnDialogSubmit, w, cx| this.save_tunnel_form(w, cx)),
+                )
+                .child(super::dialog_header(
+                    if f.editing.is_some() {
+                        "Edit tunnel"
+                    } else {
+                        "New tunnel"
+                    },
+                    "tunnel-close",
+                    cx.listener(|this, _, w, cx| this.close_tunnel_form(w, cx)),
+                ))
+                .child(
+                    div()
+                        .id("tunnel-body")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .child(body),
+                )
+                .child(footer),
+        )
     }
 
     pub(super) fn render_tunnels_page(
@@ -783,12 +856,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let mut list = v_flex().px_2().pb_3();
-        if let Some(f) = &self.tunnel_form {
-            list = list.child(self.render_tunnel_form(f, cx));
-        }
 
         list = list.child(section("Port forwards"));
-        if self.store.tunnels().is_empty() && self.tunnel_form.is_none() {
+        if self.store.tunnels().is_empty() {
             list = list.child(div().px_2().pb_1().child(small_text(
                 "None yet. A tunnel opens a port on this computer that reaches a host behind an SSH server. Add one with +.",
             )));
@@ -861,7 +931,7 @@ impl Workspace {
                             )
                             .when_some(address.clone(), |d, addr| {
                                 d.child(
-                                    Button::new(SharedString::from(format!("tunnel-copy-{id}")))
+                                    button(SharedString::from(format!("tunnel-copy-{id}")))
                                         .ghost()
                                         .xsmall()
                                         .icon(icons::copy())
@@ -874,7 +944,7 @@ impl Workspace {
                                 )
                             })
                             .child(
-                                Button::new(SharedString::from(format!("tunnel-toggle-{id}")))
+                                button(SharedString::from(format!("tunnel-toggle-{id}")))
                                     .debug_selector(move || format!("tunnel-toggle-{id}"))
                                     .ghost()
                                     .xsmall()
@@ -929,7 +999,7 @@ impl Workspace {
                     .context_menu(move |menu, _, _| {
                         let (a, b) = (ws.clone(), ws.clone());
                         let mut menu =
-                            menu.item(PopupMenuItem::new("Edit").icon(icons::edit()).on_click(
+                            menu.item(PopupMenuItem::new("Edit…").icon(icons::edit()).on_click(
                                 move |_, window, cx| {
                                     let _ = a.update(cx, |this, cx| {
                                         this.open_tunnel_form(Some(id), window, cx)
@@ -948,11 +1018,13 @@ impl Workspace {
                             );
                         }
                         menu.separator().item(
-                            PopupMenuItem::new("Delete").icon(icons::delete()).on_click(
-                                move |_, _, cx| {
-                                    let _ = b.update(cx, |this, cx| this.delete_tunnel(id, cx));
-                                },
-                            ),
+                            PopupMenuItem::new("Delete…")
+                                .icon(icons::delete())
+                                .on_click(move |_, window, cx| {
+                                    let _ = b.update(cx, |this, cx| {
+                                        this.ask_delete_tunnel(id, window, cx)
+                                    });
+                                }),
                         )
                     }),
             );
@@ -1006,7 +1078,7 @@ impl Workspace {
             .child(page_header(
                 "Tunnels",
                 Some(
-                    Button::new("tunnel-add")
+                    button("tunnel-add")
                         .debug_selector(|| "tunnel-add".into())
                         .ghost()
                         .small()

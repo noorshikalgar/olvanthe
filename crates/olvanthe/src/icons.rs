@@ -25,6 +25,7 @@ icons! {
     plus => "plus",
     chevron_down => "chevron-down",
     chevron_right => "chevron-right",
+    chevron_up => "chevron-up",
     key => "key-round",
     index => "list-tree",
     link => "link",

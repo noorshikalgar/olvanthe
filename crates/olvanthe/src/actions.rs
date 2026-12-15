@@ -115,7 +115,13 @@ pub fn bind_keys(cx: &mut App) {
 
     // The connection dialog: Esc closes, Enter saves and connects, also
     // from inside its fields.
-    for ctx in ["ConnectionDialog", "ConnectionDialog > Input"] {
+    for ctx in [
+        "ConnectionDialog",
+        "ConnectionDialog > Input",
+        "TunnelDialog",
+        "TunnelDialog > Input",
+        "ConfirmDialog",
+    ] {
         cx.bind_keys([
             KeyBinding::new("enter", ConnDialogSubmit, Some(ctx)),
             KeyBinding::new("escape", ConnDialogClose, Some(ctx)),

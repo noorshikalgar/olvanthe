@@ -430,7 +430,8 @@ fn tunnels_page_adds_edits_and_explains_failures(cx: &mut TestAppContext) {
 
     click(&mut f, "act-tunnels");
     click(&mut f, "tunnel-add");
-    assert!(on_screen(&mut f, "tunnel-form"));
+    // A dialog like New connection, not a form squeezed into the sidebar.
+    assert!(on_screen(&mut f, "tunnel-dialog"));
     // The only SSH host is picked already; no port yet: explained, not saved.
     set_input(&mut f, |t| t.name.clone(), "prod db");
     set_input(&mut f, |t| t.remote_host.clone(), "db.internal");
@@ -444,7 +445,7 @@ fn tunnels_page_adds_edits_and_explains_failures(cx: &mut TestAppContext) {
     set_input(&mut f, |t| t.remote_port.clone(), "5432");
     set_input(&mut f, |t| t.local_port.clone(), "15432");
     click(&mut f, "tunnel-save");
-    assert!(!on_screen(&mut f, "tunnel-form"));
+    assert!(!on_screen(&mut f, "tunnel-dialog"));
     let saved = f.ws.read_with(&f.cx, |w, _| w.store.tunnels().to_vec());
     assert_eq!(saved.len(), 1);
     assert_eq!(
@@ -469,7 +470,10 @@ fn tunnels_page_adds_edits_and_explains_failures(cx: &mut TestAppContext) {
     });
     assert_eq!(port, "5432");
     set_input(&mut f, |t| t.remote_port.clone(), "6432");
-    click(&mut f, "tunnel-save");
+    // Enter saves, as in every dialog.
+    f.cx.simulate_keystrokes("enter");
+    f.cx.run_until_parked();
+    assert!(!on_screen(&mut f, "tunnel-dialog"));
     let saved = f.ws.read_with(&f.cx, |w, _| w.store.tunnels().to_vec());
     assert_eq!(
         (saved.len(), saved[0].id, saved[0].remote_port),
@@ -487,7 +491,17 @@ fn tunnels_page_adds_edits_and_explains_failures(cx: &mut TestAppContext) {
     });
     assert!(failed.contains("SSH host was deleted"), "{failed}");
 
-    f.ws.update(&mut f.cx, |w, cx| w.delete_tunnel(id, cx));
+    // Esc closes the dialog without saving.
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_tunnel_form(None, window, cx)));
+    f.cx.simulate_keystrokes("escape");
+    assert!(!on_screen(&mut f, "tunnel-dialog"));
+
+    // Delete asks first.
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.ask_delete_tunnel(id, window, cx)));
+    assert!(on_screen(&mut f, "confirm-dialog"));
+    click(&mut f, "confirm-yes");
     assert!(f.ws.read_with(&f.cx, |w, _| w.store.tunnels().is_empty()));
     assert!(!on_screen(&mut f, "tunnel-prod db"));
 }
@@ -2363,4 +2377,132 @@ fn history_search_narrows_the_list(cx: &mut TestAppContext) {
     f.cx.run_until_parked();
     assert!(on_screen(&mut f, "hist-0"));
     assert!(!on_screen(&mut f, "hist-1"), "only the count query matches");
+}
+
+// ---- edit, delete, dialog frame (bug reports 2026-12-15) -------------------
+
+/// Right-click a connection, Edit: the dialog comes back filled, its kind is
+/// fixed, and saving keeps the same connection (same id, tabs still on it).
+#[gpui::test]
+fn connections_can_be_edited_in_place(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let id = f.ws.read_with(&f.cx, |w, _| w.doc.active.unwrap());
+    let before = connection_count(&f);
+    right_click(&mut f, "conn-test-db");
+    // Last two items: Edit…, Delete….
+    f.cx.simulate_keystrokes("up up enter");
+    f.cx.run_until_parked();
+    f.ws.read_with(&f.cx, |w, _| {
+        let form = w.form.as_ref().expect("edit dialog open");
+        assert_eq!(form.editing, Some(id));
+        assert_eq!(form.engine, olv_core::Engine::Sqlite);
+    });
+    assert_eq!(input_text(&f, |f| &f.name), "test-db");
+    assert_eq!(input_text(&f, |f| &f.path), f.db.to_string_lossy());
+    // Another kind cannot be picked for a saved connection.
+    click(&mut f, "eng-pg");
+    f.ws.read_with(&f.cx, |w, _| {
+        assert_eq!(w.form.as_ref().unwrap().engine, olv_core::Engine::Sqlite)
+    });
+    let name =
+        f.ws.read_with(&f.cx, |w, _| w.form.as_ref().unwrap().name.clone());
+    f.cx.update(|window, cx| {
+        name.update(cx, |s, cx| s.set_value("main db".to_owned(), window, cx))
+    });
+    click(&mut f, "form-save");
+    wait(&mut f, "reconnected after the edit", |w| {
+        w.form.is_none() && matches!(w.doc.conn, ConnState::Connected { .. })
+    });
+    assert_eq!(connection_count(&f), before);
+    f.ws.read_with(&f.cx, |w, _| {
+        assert_eq!(w.store.get(id).unwrap().name, "main db");
+        assert_eq!(w.doc.active, Some(id));
+        // Settings the dialog does not show survive.
+        assert_eq!(w.store.get(id).unwrap().read_only, Some(false));
+    });
+}
+
+/// Delete asks first (Esc keeps it), then forgets the connection; the tab
+/// that used it stays, without a connection.
+#[gpui::test]
+fn deleting_a_connection_asks_first(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let id = f.ws.read_with(&f.cx, |w, _| w.doc.active.unwrap());
+    let host = ConnectionConfig::ssh("bastion", "192.0.2.1", "ops");
+    let host_id = host.id;
+    let mut db = ConnectionConfig::new("behind", olv_core::Engine::Postgres);
+    db.via = Some(host_id);
+    f.ws.update(&mut f.cx, |w, _| {
+        w.store.upsert(host).unwrap();
+        w.store.upsert(db).unwrap();
+    });
+    // What leans on an SSH host is named in the question.
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.ask_delete_connection(host_id, window, cx)));
+    let msg =
+        f.ws.read_with(&f.cx, |w, _| w.confirm.as_ref().unwrap().message.clone());
+    assert!(msg.contains("1 database goes through it"), "{msg}");
+    f.cx.simulate_keystrokes("escape");
+    assert!(!on_screen(&mut f, "confirm-dialog"));
+    assert!(f.ws.read_with(&f.cx, |w, _| w.store.get(host_id).is_some()));
+
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.ask_delete_connection(id, window, cx)));
+    assert!(on_screen(&mut f, "confirm-dialog"));
+    click(&mut f, "confirm-yes");
+    f.ws.read_with(&f.cx, |w, _| {
+        assert!(w.store.get(id).is_none());
+        assert_eq!(w.doc.active, None);
+        assert!(w.confirm.is_none());
+    });
+}
+
+/// The connection dialog sits in the middle of the window and keeps one
+/// height whichever kind is picked.
+#[gpui::test]
+fn the_connection_dialog_is_centred_and_steady(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let view = f.cx.update(|w, _| w.viewport_size());
+    f.cx.simulate_keystrokes("ctrl-n");
+    let first = f.cx.debug_bounds("conn-dialog").expect("dialog drawn");
+    let centre = first.center();
+    assert!(
+        (centre.y - view.height / 2.).abs() < gpui::px(2.)
+            && (centre.x - view.width / 2.).abs() < gpui::px(2.),
+        "dialog centre {centre:?}, window {view:?}"
+    );
+    for kind in ["eng-mysql", "eng-sqlite", "eng-ssh", "eng-pg"] {
+        click(&mut f, kind);
+        let b = f.cx.debug_bounds("conn-dialog").unwrap();
+        assert_eq!(
+            b.size.height, first.size.height,
+            "{kind} changed the height"
+        );
+    }
+}
+
+/// Hiding the results panel leaves a way back on screen, not only Ctrl+J.
+#[gpui::test]
+fn hidden_results_come_back_from_the_footer(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    assert!(!on_screen(&mut f, "show-output"));
+    click(&mut f, "hide-output");
+    assert!(!show_output(&f));
+    click(&mut f, "show-output");
+    assert!(show_output(&f));
+    assert!(!on_screen(&mut f, "show-output"));
+}
+
+/// Buttons show the hand cursor; a disabled one shows the arrow.
+#[test]
+fn buttons_show_the_hand_unless_disabled() {
+    use super::ButtonOff;
+    use gpui_kit::Styled;
+    let mut on = super::button("x");
+    assert_eq!(
+        on.style().mouse_cursor,
+        Some(gpui::CursorStyle::PointingHand)
+    );
+    let mut off = super::button("y").off(true);
+    assert_eq!(off.style().mouse_cursor, Some(gpui::CursorStyle::Arrow));
 }

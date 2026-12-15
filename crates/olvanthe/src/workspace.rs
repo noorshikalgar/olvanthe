@@ -130,6 +130,10 @@ pub(crate) enum ConnTest {
 }
 
 pub(crate) struct ConnectionForm {
+    /// Editing this saved connection; `None` makes a new one.
+    pub(crate) editing: Option<Uuid>,
+    /// Editing, with a password in the keychain: an empty field keeps it.
+    has_password: bool,
     pub(crate) engine: Engine,
     /// Paste a URL here to fill the fields below.
     pub(crate) url: Entity<InputState>,
@@ -153,6 +157,22 @@ pub(crate) struct ConnectionForm {
     /// For databases: the SSH host to tunnel through.
     via: Option<Uuid>,
     error: Option<String>,
+}
+
+/// A yes/no question about something that cannot be undone.
+pub(crate) struct ConfirmDialog {
+    pub(crate) title: String,
+    pub(crate) message: String,
+    pub(crate) yes: &'static str,
+    pub(crate) action: ConfirmAction,
+    focus: FocusHandle,
+    before: Option<FocusHandle>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ConfirmAction {
+    DeleteConnection(Uuid),
+    DeleteTunnel(Uuid),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -285,6 +305,8 @@ pub struct Workspace {
     /// Tunnels started this session, by id (stopped ones are absent).
     tunnel_runs: HashMap<Uuid, pages::TunnelRun>,
     tunnel_form: Option<pages::TunnelForm>,
+    /// "Delete …?" waiting for an answer.
+    pub(crate) confirm: Option<ConfirmDialog>,
     /// Main-area tabs: the SQL tab first, then terminals.
     tabs: Vec<MainTab>,
     /// Open SSH sessions, shared by terminal tabs and tunnels.
@@ -667,6 +689,7 @@ impl Workspace {
             tab_scrolled_to: Default::default(),
             tunnel_runs: HashMap::new(),
             tunnel_form: None,
+            confirm: None,
             tabs: vec![MainTab::Query(first)],
             reveal: None,
             reveal_task: None,
@@ -1434,7 +1457,7 @@ impl Workspace {
                     thousands(job.progress.rows())
                 ))
                 .child(
-                    Button::new("export-cancel")
+                    button("export-cancel")
                         .ghost()
                         .small()
                         .label("Cancel")
@@ -1453,7 +1476,7 @@ impl Workspace {
                     thousands(*rows)
                 ))
                 .child(
-                    Button::new("export-reveal")
+                    button("export-reveal")
                         .ghost()
                         .xsmall()
                         .icon(icons::folder())
@@ -1461,7 +1484,7 @@ impl Workspace {
                         .on_click(move |_, _, cx| cx.reveal_path(&path)),
                 )
                 .child(
-                    Button::new("export-dismiss")
+                    button("export-dismiss")
                         .ghost()
                         .xsmall()
                         .icon(icons::close())
@@ -1483,7 +1506,7 @@ impl Workspace {
                         .child(format!("Export of {file} failed: {why}")),
                 )
                 .child(
-                    Button::new("export-dismiss")
+                    button("export-dismiss")
                         .ghost()
                         .xsmall()
                         .icon(icons::close())
@@ -1669,7 +1692,7 @@ impl Workspace {
             .map(|c| c.name.clone())
             .unwrap_or_default();
         let mode_btn = |m: Mode| {
-            Button::new(SharedString::from(format!("vv-{}", m.label())))
+            button(SharedString::from(format!("vv-{}", m.label())))
                 .small()
                 .label(m.label())
                 // A view switch, not an action: quiet, selected state only.
@@ -1714,7 +1737,7 @@ impl Workspace {
                     )
                     .children(modes.into_iter().map(mode_btn))
                     .child(
-                        Button::new("vv-wrap")
+                        button("vv-wrap")
                             .xsmall()
                             .icon(icons::wrap())
                             .when(p.wrap, |b| b.primary())
@@ -1732,7 +1755,7 @@ impl Workspace {
                             })),
                     )
                     .child(
-                        Button::new("vv-copy")
+                        button("vv-copy")
                             .ghost()
                             .xsmall()
                             .icon(icons::copy())
@@ -1740,7 +1763,7 @@ impl Workspace {
                             .on_click(cx.listener(|this, _, _, cx| this.copy_value(cx))),
                     )
                     .child(
-                        Button::new("vv-close")
+                        button("vv-close")
                             .ghost()
                             .xsmall()
                             .icon(icons::close())
@@ -2064,7 +2087,7 @@ impl Workspace {
         let active_name = self.active_config().map(|c| c.name.clone());
 
         let scope_btn = |id: &'static str, label: &'static str, all: bool| {
-            Button::new(id)
+            button(id)
                 .small()
                 .label(label)
                 .ghost()
@@ -2157,13 +2180,13 @@ impl Workspace {
                                     .invisible()
                                     .group_hover("hist-row", |s| s.visible())
                                     .child(
-                                        Button::new(SharedString::from(format!("hist-run-{i}")))
+                                        button(SharedString::from(format!("hist-run-{i}")))
                                             .debug_selector(move || format!("hist-run-{i}"))
                                             .ghost()
                                             .xsmall()
                                             .icon(icons::play())
                                             .tooltip(tip)
-                                            .disabled(active_name.is_none())
+                                            .off(active_name.is_none())
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 cx.stop_propagation();
                                                 this.rerun_from_history(run_sql.clone(), window, cx)
@@ -2842,10 +2865,32 @@ impl Workspace {
     // ---- new connection form ----------------------------------------------
 
     fn open_form(&mut self, _: &NewConnection, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_conn_form(None, window, cx);
+    }
+
+    /// The same dialog, filled with a saved connection. Saving keeps its id,
+    /// so tabs, history and tunnels stay pointed at it.
+    pub(crate) fn edit_connection(
+        &mut self,
+        id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.form.as_ref().is_some_and(|f| f.editing != Some(id)) {
+            self.form = None;
+        }
+        self.open_conn_form(Some(id), window, cx);
+    }
+
+    fn open_conn_form(&mut self, edit: Option<Uuid>, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(f) = &self.form {
-            f.url.update(cx, |s, cx| s.focus(window, cx));
+            f.name.update(cx, |s, cx| s.focus(window, cx));
             return;
         }
+        let saved = edit.and_then(|id| self.store.get(id).cloned());
+        let has_password = saved
+            .as_ref()
+            .is_some_and(|c| matches!(self.secrets.get(c.id), Ok(Some(_))));
         // Read focus before a field takes it, so closing gives it back.
         let before = window.focused(cx);
         let field =
@@ -2866,13 +2911,32 @@ impl Workspace {
                     this.fill_from_url(&text, window, cx);
                 }
             });
-        url.update(cx, |s, cx| s.focus(window, cx));
-        let (host, database, user, path) = (
-            field("localhost", "localhost", window, cx),
-            field("postgres", "postgres", window, cx),
-            field("postgres", "postgres", window, cx),
-            field("C:\\data\\app.sqlite", "", window, cx),
-        );
+        let s = saved.as_ref();
+        let or =
+            |v: Option<&String>, default: &str| v.cloned().unwrap_or_else(|| default.to_owned());
+        let key_path = s.and_then(|c| match &c.ssh_auth {
+            Some(olv_core::SshAuth::Key { path }) => Some(path.clone()),
+            _ => None,
+        });
+        let (host, database, user, path) = match s {
+            Some(c) => (
+                field("localhost", &or(c.host.as_ref(), ""), window, cx),
+                field("postgres", &or(c.database.as_ref(), ""), window, cx),
+                field("postgres", &or(c.user.as_ref(), ""), window, cx),
+                field(
+                    "C:\\data\\app.sqlite",
+                    &or(c.path.as_ref().or(key_path.as_ref()), ""),
+                    window,
+                    cx,
+                ),
+            ),
+            None => (
+                field("localhost", "localhost", window, cx),
+                field("postgres", "postgres", window, cx),
+                field("postgres", "postgres", window, cx),
+                field("C:\\data\\app.sqlite", "", window, cx),
+            ),
+        };
         let name_hint = [&host, &database, &user, &path]
             .into_iter()
             .map(|e| {
@@ -2883,24 +2947,56 @@ impl Workspace {
                 })
             })
             .collect();
+        let engine = s.map_or(Engine::Postgres, |c| c.engine);
+        let port = s
+            .and_then(|c| c.port)
+            .map_or_else(|| "5432".to_owned(), |p| p.to_string());
+        let password_hint = if has_password {
+            "Saved. Type to change it"
+        } else {
+            ""
+        };
+        let ssh_auth = match s.and_then(|c| c.ssh_auth.as_ref()) {
+            Some(olv_core::SshAuth::Key { .. }) => SshAuthChoice::Key,
+            Some(olv_core::SshAuth::Agent) => SshAuthChoice::Agent,
+            _ => SshAuthChoice::Password,
+        };
+        let name = field(
+            "",
+            &s.map(|c| c.name.clone()).unwrap_or_default(),
+            window,
+            cx,
+        );
+        // New: the URL first (paste and go). Editing: the name.
+        if edit.is_some() {
+            name.update(cx, |s, cx| s.focus(window, cx));
+        } else {
+            url.update(cx, |s, cx| s.focus(window, cx));
+        }
         self.form = Some(ConnectionForm {
-            engine: Engine::Postgres,
-            environment: Environment::Local,
+            editing: edit,
+            has_password,
+            engine,
+            environment: s.map_or(Environment::Local, |c| c.environment),
             url,
             focus: cx.focus_handle(),
             before,
             test: ConnTest::Idle,
             _url_changes: url_changes,
             _name_hint: name_hint,
-            name: field("", "", window, cx),
+            name,
             host,
-            port: field("5432", "5432", window, cx),
+            port: field("5432", &port, window, cx),
             database,
             user,
-            password: cx.new(|cx| InputState::new(window, cx).masked(true)),
+            password: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .masked(true)
+                    .placeholder(password_hint)
+            }),
             path,
-            ssh_auth: SshAuthChoice::Password,
-            via: None,
+            ssh_auth,
+            via: s.and_then(|c| c.via),
             error: None,
         });
         self.refresh_name_hint(window, cx);
@@ -2945,7 +3041,8 @@ impl Workspace {
     /// Picking an engine fills its usual port and user.
     fn pick_engine(&mut self, e: Engine, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = &mut self.form else { return };
-        if form.engine != e {
+        // A saved connection keeps its kind; make a new one for another.
+        if form.engine != e && form.editing.is_none() {
             let (port, user) = match e {
                 Engine::Ssh => ("22", "root"),
                 Engine::Mysql => ("3306", "root"),
@@ -2998,6 +3095,11 @@ impl Workspace {
     /// The connection the dialog describes, and the password typed (may be
     /// empty). `None` after putting the reason in the dialog.
     fn form_config(&mut self, cx: &mut Context<Self>) -> Option<(ConnectionConfig, String)> {
+        let saved = self
+            .form
+            .as_ref()?
+            .editing
+            .and_then(|id| self.store.get(id).cloned());
         let form = self.form.as_mut()?;
         let read =
             |e: &Entity<InputState>, cx: &Context<Self>| e.read(cx).value().trim().to_owned();
@@ -3016,7 +3118,15 @@ impl Workspace {
         if name.is_empty() {
             name = crate::conn_url::default_name(form.engine, &host, &database, &user, &path);
         }
-        let mut config = ConnectionConfig::new(name, form.engine);
+        // Editing keeps what the dialog does not show (folder, read-only,
+        // commit mode, start-up SQL) and the id everything points at.
+        let mut config = match saved {
+            Some(mut c) => {
+                c.name = name;
+                c
+            }
+            None => ConnectionConfig::new(name, form.engine),
+        };
         config.environment = form.environment;
         if form.engine != Engine::Sqlite && form.engine != Engine::Ssh {
             config.via = form.via;
@@ -3090,7 +3200,23 @@ impl Workspace {
             cx.notify();
             return;
         }
+        let edited = self.form.as_ref().is_some_and(|f| f.editing.is_some());
         self.close_form(&ConnDialogClose, window, cx);
+        if edited {
+            // Tabs on it pick up the new settings now; open terminals keep
+            // their session until they are opened again.
+            let name = self
+                .store
+                .get(id)
+                .map(|c| c.name.clone())
+                .unwrap_or_default();
+            if self.is_open(id) {
+                self.reconnect_id(id, window, cx);
+            }
+            self.info(Level::Info, format!("Saved {name}."));
+            cx.notify();
+            return;
+        }
         // Same as a click in the tree: a database connects in a SQL tab,
         // an SSH host opens its shell (never becomes a SQL tab's connection).
         self.open_connection(id, window, cx);
@@ -3161,6 +3287,192 @@ impl Workspace {
         })
         .detach();
         cx.notify();
+    }
+}
+
+impl Workspace {
+    fn ask(
+        &mut self,
+        title: String,
+        message: String,
+        yes: &'static str,
+        action: ConfirmAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let before = window.focused(cx);
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        self.confirm = Some(ConfirmDialog {
+            title,
+            message,
+            yes,
+            action,
+            focus,
+            before,
+        });
+        cx.notify();
+    }
+
+    /// "Delete …?" for a connection, saying what else leans on it.
+    pub(crate) fn ask_delete_connection(
+        &mut self,
+        id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(c) = self.store.get(id) else { return };
+        let name = c.name.clone();
+        let mut message = if c.engine == Engine::Ssh {
+            format!("{name} is removed from this computer with its saved password. It cannot be undone. Open terminals stay open.")
+        } else {
+            format!("{name} is removed from this computer with its saved password. It cannot be undone. Tabs on it keep their SQL.")
+        };
+        let dbs = self
+            .store
+            .all()
+            .iter()
+            .filter(|d| d.via == Some(id))
+            .count();
+        let tunnels = self.store.tunnels().iter().filter(|t| t.via == id).count();
+        let plural =
+            |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+        let leaning: Vec<String> = [
+            (dbs > 0).then(|| plural(dbs, "database", "databases")),
+            (tunnels > 0).then(|| plural(tunnels, "tunnel", "tunnels")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        if !leaning.is_empty() {
+            message.push_str(&format!(
+                " {} {} through it and will need another SSH host.",
+                leaning.join(" and "),
+                if dbs + tunnels == 1 { "goes" } else { "go" }
+            ));
+        }
+        self.ask(
+            format!("Delete {name}?"),
+            message,
+            "Delete",
+            ConfirmAction::DeleteConnection(id),
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn ask_delete_tunnel(
+        &mut self,
+        id: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(t) = self.store.tunnel(id) else {
+            return;
+        };
+        let name = t.name.clone();
+        self.ask(
+            format!("Delete {name}?"),
+            "The tunnel is stopped and removed. It cannot be undone; the SSH host stays.".into(),
+            "Delete",
+            ConfirmAction::DeleteTunnel(id),
+            window,
+            cx,
+        );
+    }
+
+    fn close_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(c) = self.confirm.take() {
+            if let Some(h) = c.before {
+                h.focus(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_yes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(action) = self.confirm.as_ref().map(|c| c.action) else {
+            return;
+        };
+        self.close_confirm(window, cx);
+        match action {
+            ConfirmAction::DeleteConnection(id) => self.delete_connection(id, cx),
+            ConfirmAction::DeleteTunnel(id) => self.delete_tunnel(id, cx),
+        }
+    }
+
+    /// Forgets a saved connection. Refused while a tab on it has an open
+    /// transaction; tabs on it are left without a connection.
+    pub(crate) fn delete_connection(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        let Some(name) = self.store.get(id).map(|c| c.name.clone()) else {
+            return;
+        };
+        if !self.disconnect_id(id, cx) {
+            return;
+        }
+        for d in std::iter::once(&mut self.doc).chain(self.parked.iter_mut()) {
+            if d.active == Some(id) {
+                d.active = None;
+            }
+            if d.want == Some(id) {
+                d.want = None;
+            }
+        }
+        if let Err(e) = self.store.remove(id) {
+            self.info(Level::Error, format!("Could not delete {name}: {e}"));
+            cx.notify();
+            return;
+        }
+        let _ = self.secrets.delete(id);
+        self.save_session(cx);
+        self.info(Level::Info, format!("Deleted {name}."));
+        cx.notify();
+    }
+
+    fn render_confirm(&self, c: &ConfirmDialog, cx: &mut Context<Self>) -> impl IntoElement {
+        dialog_scrim("confirm-scrim").child(
+            dialog_box("confirm-dialog", 440.)
+                .key_context("ConfirmDialog")
+                .track_focus(&c.focus)
+                .on_action(
+                    cx.listener(|this, _: &ConnDialogClose, w, cx| this.close_confirm(w, cx)),
+                )
+                .on_action(cx.listener(|this, _: &ConnDialogSubmit, w, cx| this.confirm_yes(w, cx)))
+                .child(dialog_header(
+                    c.title.clone(),
+                    "confirm-close",
+                    cx.listener(|this, _, w, cx| this.close_confirm(w, cx)),
+                ))
+                .child(
+                    div()
+                        .p_4()
+                        .text_size(px(ts::BODY))
+                        .text_color(colors::text_soft())
+                        .child(c.message.clone()),
+                )
+                .child(
+                    dialog_footer()
+                        .justify_end()
+                        .child(
+                            button("confirm-no")
+                                .debug_selector(|| "confirm-no".into())
+                                .small()
+                                .ghost()
+                                .label("Cancel")
+                                .tooltip("Keep it (Esc)")
+                                .on_click(cx.listener(|this, _, w, cx| this.close_confirm(w, cx))),
+                        )
+                        .child(
+                            button("confirm-yes")
+                                .debug_selector(|| "confirm-yes".into())
+                                .small()
+                                .danger()
+                                .label(c.yes)
+                                .tooltip(format!("{} (Enter)", c.yes))
+                                .on_click(cx.listener(|this, _, w, cx| this.confirm_yes(w, cx))),
+                        ),
+                ),
+        )
     }
 }
 
@@ -3239,6 +3551,7 @@ fn is_ddl(sql: &str) -> bool {
 fn connection_menu(
     ws: WeakEntity<Workspace>,
     id: Uuid,
+    ssh: bool,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     type Handler = fn(&mut Workspace, Uuid, &mut Window, &mut Context<Workspace>);
     move |menu, _, _| {
@@ -3251,39 +3564,62 @@ fn connection_menu(
                     let _ = ws.update(cx, |this, cx| f(this, id, window, cx));
                 })
         };
-        menu.item(item(
-            "Open SQL editor",
-            icons::sql_file(),
-            Box::new(FocusEditor),
-            Workspace::open_sql_for,
-        ))
-        .item(item(
-            "Open in terminal",
-            icons::terminal(),
-            Box::new(OpenInTerminal),
-            Workspace::open_cli_for,
-        ))
-        .separator()
-        .item(item(
-            "Connect / reconnect",
-            icons::reconnect(),
-            Box::new(Reconnect),
-            Workspace::reconnect_id,
-        ))
-        .item(item(
-            "Disconnect",
-            icons::unplug(),
-            Box::new(Disconnect),
-            |this, id, _, cx| {
-                this.disconnect_id(id, cx);
-            },
-        ))
-        .item(item(
-            "Copy connection URL",
-            icons::copy(),
-            Box::new(CopyConnectionUrl),
-            |this, id, _, cx| this.copy_url_for(id, cx),
-        ))
+        let plain = |label: &'static str, icon: Icon, f: Handler| {
+            let ws = ws.clone();
+            PopupMenuItem::new(label)
+                .icon(icon)
+                .on_click(move |_, window, cx| {
+                    let _ = ws.update(cx, |this, cx| f(this, id, window, cx));
+                })
+        };
+        let menu = if ssh {
+            menu.item(plain(
+                "Open terminal",
+                icons::terminal(),
+                |this, id, w, cx| this.open_ssh_terminal(id, w, cx),
+            ))
+        } else {
+            menu.item(item(
+                "Open SQL editor",
+                icons::sql_file(),
+                Box::new(FocusEditor),
+                Workspace::open_sql_for,
+            ))
+            .item(item(
+                "Open in terminal",
+                icons::terminal(),
+                Box::new(OpenInTerminal),
+                Workspace::open_cli_for,
+            ))
+            .separator()
+            .item(item(
+                "Connect / reconnect",
+                icons::reconnect(),
+                Box::new(Reconnect),
+                Workspace::reconnect_id,
+            ))
+            .item(item(
+                "Disconnect",
+                icons::unplug(),
+                Box::new(Disconnect),
+                |this, id, _, cx| {
+                    this.disconnect_id(id, cx);
+                },
+            ))
+            .item(item(
+                "Copy connection URL",
+                icons::copy(),
+                Box::new(CopyConnectionUrl),
+                |this, id, _, cx| this.copy_url_for(id, cx),
+            ))
+        };
+        menu.separator()
+            .item(plain("Edit…", icons::edit(), Workspace::edit_connection))
+            .item(plain(
+                "Delete…",
+                icons::delete(),
+                Workspace::ask_delete_connection,
+            ))
     }
 }
 
@@ -3586,6 +3922,117 @@ fn render_detail(qualified: &str, detail: &Detail) -> Div {
     body
 }
 
+/// The connection dialog's height, the same for every kind so switching
+/// kinds does not make it jump. The longest form scrolls inside.
+const CONN_DIALOG_H: f32 = 740.;
+
+/// The dim layer every dialog sits on, with the dialog centred. Clicking it
+/// does nothing: a stray click must not throw away what was typed.
+pub(crate) fn dialog_scrim(id: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .absolute()
+        .inset_0()
+        // Nothing under the dialog may take the mouse.
+        .occlude()
+        .flex()
+        .items_center()
+        .justify_center()
+        .p_6()
+        .bg(gpui::hsla(0., 0., 0., 0.55))
+        .on_click(|_, _, cx| cx.stop_propagation())
+}
+
+/// The dialog box itself: same surface, edge and corners everywhere.
+pub(crate) fn dialog_box(id: &'static str, width: f32) -> Stateful<Div> {
+    v_flex()
+        .id(id)
+        .debug_selector(move || id.into())
+        .w(px(width))
+        .max_w_full()
+        .max_h_full()
+        .bg(colors::bg_elevated())
+        .border_1()
+        .border_color(colors::border())
+        .rounded(px(10.))
+        .shadow_lg()
+}
+
+/// Title row with the close button.
+pub(crate) fn dialog_header(
+    title: impl Into<SharedString>,
+    close_id: &'static str,
+    on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    h_flex()
+        .px_4()
+        .h(px(48.))
+        .flex_shrink_0()
+        .border_b_1()
+        .border_color(colors::border())
+        .child(
+            div()
+                .flex_1()
+                .text_size(px(ts::TITLE))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title.into()),
+        )
+        .child(
+            button(close_id)
+                .debug_selector(move || close_id.into())
+                .ghost()
+                .small()
+                .icon(icons::close())
+                .tooltip("Close (Esc)")
+                .on_click(on_close),
+        )
+}
+
+/// A labelled field, as every dialog lays them out.
+pub(crate) fn dialog_field(label: &'static str, input: AnyElement) -> Div {
+    v_flex()
+        .gap_1()
+        .min_w_0()
+        .child(
+            div()
+                .text_size(px(ts::SMALL))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(colors::text_soft())
+                .child(label),
+        )
+        .child(input)
+}
+
+/// Button row along the bottom.
+pub(crate) fn dialog_footer() -> Div {
+    h_flex()
+        .px_4()
+        .py_3()
+        .gap_2()
+        .flex_shrink_0()
+        .border_t_1()
+        .border_color(colors::border())
+}
+
+/// Kit buttons keep the arrow cursor; ours show the hand like everything
+/// else that can be clicked in the app.
+pub(crate) fn button(id: impl Into<ElementId>) -> Button {
+    Button::new(id).cursor_pointer()
+}
+
+/// `disabled` that also puts the arrow back: a button that does nothing
+/// must not look clickable.
+pub(crate) trait ButtonOff {
+    fn off(self, disabled: bool) -> Self;
+}
+
+impl ButtonOff for Button {
+    fn off(self, disabled: bool) -> Self {
+        self.disabled(disabled)
+            .when(disabled, |b| b.cursor_default())
+    }
+}
+
 fn small_text(s: impl Into<SharedString>) -> Div {
     div()
         .text_size(px(ts::SMALL))
@@ -3673,7 +4120,7 @@ impl Workspace {
                     // shortcut cycles themes without opening it.
                     let ws = cx.entity().downgrade();
                     let layout = self.layout;
-                    Button::new("theme-menu")
+                    button("theme-menu")
                         .ghost()
                         .small()
                         .icon(if light { icons::sun() } else { icons::moon() })
@@ -3927,7 +4374,11 @@ impl Workspace {
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_connection(id, window, cx)
                         }))
-                        .context_menu(connection_menu(cx.entity().downgrade(), id)),
+                        .context_menu(connection_menu(
+                            cx.entity().downgrade(),
+                            id,
+                            c.engine == Engine::Ssh,
+                        )),
                 );
             }
         }
@@ -4033,7 +4484,7 @@ impl Workspace {
                             .child("Connections"),
                     )
                     .child(
-                        Button::new("new-conn")
+                        button("new-conn")
                             .debug_selector(|| "new-conn".into())
                             .ghost()
                             .small()
@@ -4096,7 +4547,7 @@ impl Workspace {
         };
         let input = |e: &Entity<InputState>| Input::new(e).into_any_element();
         let chip = |id: SharedString, on: bool| {
-            Button::new(id)
+            button(id)
                 .small()
                 .when(on, |b| b.primary())
                 .when(!on, |b| b.outline())
@@ -4109,6 +4560,8 @@ impl Workspace {
                            title: &'static str,
                            sub: &'static str| {
             let on = f.engine == e;
+            // A saved connection keeps its kind.
+            let locked = f.editing.is_some() && !on;
             h_flex()
                 .id(id)
                 .debug_selector(move || id.into())
@@ -4116,12 +4569,13 @@ impl Workspace {
                 .px_3()
                 .py_2()
                 .rounded(px(6.))
-                .cursor_pointer()
                 .when(on, |d| {
                     d.bg(colors::bg_selected()).text_color(colors::text())
                 })
-                .when(!on, |d| {
-                    d.text_color(colors::text_soft())
+                .when(locked, |d| d.text_color(colors::text_muted()).opacity(0.6))
+                .when(!on && !locked, |d| {
+                    d.cursor_pointer()
+                        .text_color(colors::text_soft())
                         .hover(|d| d.bg(colors::bg_panel()).text_color(colors::text()))
                 })
                 .child(icon.size(px(16.)))
@@ -4231,9 +4685,11 @@ impl Workspace {
                                 .child(field("Password", password_input())),
                         ),
                 )
-                .child(small_text(
-                    "The password goes in the OS keychain, never in a file.",
-                ));
+                .child(small_text(if f.has_password {
+                    "Saved in the OS keychain. Leave it empty to keep it."
+                } else {
+                    "The password goes in the OS keychain, never in a file."
+                }));
             // Connect through: direct, or one of the saved SSH hosts.
             let hosts: Vec<(Uuid, String)> = self
                 .store
@@ -4324,7 +4780,11 @@ impl Workspace {
                                 },
                                 password_input(),
                             ))
-                            .child(small_text("Leave it empty to be asked in the terminal.")),
+                            .child(small_text(if f.has_password {
+                                "Leave it empty to keep the saved one."
+                            } else {
+                                "Leave it empty to be asked in the terminal."
+                            })),
                     )
                 });
         }
@@ -4368,20 +4828,16 @@ impl Workspace {
             (None, ConnTest::Idle) => None,
         };
         let testing = matches!(f.test, ConnTest::Testing);
-        let footer = h_flex()
-            .px_4()
-            .py_3()
-            .gap_2()
-            .border_t_1()
-            .border_color(colors::border())
+        let editing = f.editing.is_some();
+        let footer = dialog_footer()
             .child(
-                Button::new("form-test")
+                button("form-test")
                     .debug_selector(|| "form-test".into())
                     .small()
                     .outline()
                     .icon(icons::plug())
                     .label("Test connection")
-                    .disabled(testing)
+                    .off(testing)
                     .on_click(cx.listener(|this, _, window, cx| this.test_connection(window, cx))),
             )
             .child(
@@ -4402,7 +4858,7 @@ impl Workspace {
                     }),
             )
             .child(
-                Button::new("form-cancel")
+                button("form-cancel")
                     .debug_selector(|| "form-cancel".into())
                     .small()
                     .ghost()
@@ -4413,90 +4869,58 @@ impl Workspace {
                     })),
             )
             .child(
-                Button::new("form-save")
+                button("form-save")
                     .debug_selector(|| "form-save".into())
                     .small()
                     .primary()
-                    .label("Save and connect")
-                    .tooltip("Save and connect (Enter)")
+                    .label(if editing { "Save" } else { "Save and connect" })
+                    .tooltip(if editing {
+                        "Save (Enter)"
+                    } else {
+                        "Save and connect (Enter)"
+                    })
                     .on_click(cx.listener(|this, _, window, cx| this.save_form(window, cx))),
             );
 
-        // A scrim over the window. Clicking it does nothing: a stray click
-        // must not throw away what was typed.
-        div()
-            .id("conn-dialog-scrim")
-            .absolute()
-            .inset_0()
-            // Nothing under the dialog may take the mouse.
-            .occlude()
-            .flex()
-            // Anchored near the top: when the form grows or shrinks with
-            // the engine, only the bottom edge moves.
-            .items_start()
-            .justify_center()
-            .pt(px(48.))
-            .bg(gpui::hsla(0., 0., 0., 0.55))
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .child(
-                v_flex()
-                    .id("conn-dialog")
-                    .debug_selector(|| "conn-dialog".into())
-                    .key_context("ConnectionDialog")
-                    .track_focus(&f.focus)
-                    .on_action(cx.listener(Self::close_form))
-                    .on_action(cx.listener(Self::submit_form))
-                    .w(px(720.))
-                    .max_h(gpui::relative(0.88))
-                    .bg(colors::bg_elevated())
-                    .border_1()
-                    .border_color(colors::border())
-                    .rounded(px(10.))
-                    .shadow_lg()
-                    .child(
-                        h_flex()
-                            .px_4()
-                            .h(px(48.))
-                            .flex_shrink_0()
-                            .border_b_1()
-                            .border_color(colors::border())
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .text_size(px(ts::TITLE))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("New connection"),
-                            )
-                            .child(
-                                Button::new("form-close")
-                                    .debug_selector(|| "form-close".into())
-                                    .ghost()
-                                    .small()
-                                    .icon(icons::close())
-                                    .tooltip("Close (Esc)")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.close_form(&ConnDialogClose, window, cx)
-                                    })),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_shrink_1()
-                            .min_h_0()
-                            .items_stretch()
-                            .child(rail)
-                            .child(
-                                div()
-                                    .id("conn-dialog-body")
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_y_scroll()
-                                    .p_4()
-                                    .child(body),
-                            ),
-                    )
-                    .child(footer),
-            )
+        let title = if f.editing.is_some() {
+            "Edit connection"
+        } else {
+            "New connection"
+        };
+        dialog_scrim("conn-dialog-scrim").child(
+            dialog_box("conn-dialog", 720.)
+                .key_context("ConnectionDialog")
+                .track_focus(&f.focus)
+                .on_action(cx.listener(Self::close_form))
+                .on_action(cx.listener(Self::submit_form))
+                // One height for every kind: switching kinds must not make
+                // the dialog jump. Longer forms scroll inside.
+                .h(px(CONN_DIALOG_H))
+                .child(dialog_header(
+                    title,
+                    "form-close",
+                    cx.listener(|this, _, window, cx| {
+                        this.close_form(&ConnDialogClose, window, cx)
+                    }),
+                ))
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .items_stretch()
+                        .child(rail)
+                        .child(
+                            div()
+                                .id("conn-dialog-body")
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_y_scroll()
+                                .p_4()
+                                .child(body),
+                        ),
+                )
+                .child(footer),
+        )
     }
 
     /// The tab's connection: environment colour and name.
@@ -4513,7 +4937,7 @@ impl Workspace {
             .map(|c| (c.id, c.name.clone(), c.environment))
             .collect();
         let ws = cx.entity().downgrade();
-        Button::new("conn-picker")
+        button("conn-picker")
             .debug_selector(|| "conn-picker".into())
             .small()
             .outline()
@@ -4613,7 +5037,7 @@ impl Workspace {
             .child(div().flex_1())
             .when(self.doc.tx_open, |d| {
                 d.child(
-                    Button::new("commit")
+                    button("commit")
                         .debug_selector(|| "commit".into())
                         .success()
                         .small()
@@ -4623,7 +5047,7 @@ impl Workspace {
                         .on_click(cx.listener(|this, _, w, cx| this.commit(&Commit, w, cx))),
                 )
                 .child(
-                    Button::new("rollback")
+                    button("rollback")
                         .debug_selector(|| "rollback".into())
                         .small()
                         .icon(icons::rollback())
@@ -4633,7 +5057,7 @@ impl Workspace {
                 )
             })
             .child(
-                Button::new("commit-mode")
+                button("commit-mode")
                     .debug_selector(|| "commit-mode".into())
                     .ghost()
                     .small()
@@ -4650,7 +5074,7 @@ impl Workspace {
             )
             .when(!running, |d| {
                 d.child(
-                    Button::new("run-script")
+                    button("run-script")
                         .debug_selector(|| "run-script".into())
                         .outline()
                         .small()
@@ -4662,7 +5086,7 @@ impl Workspace {
                         .on_click(cx.listener(|this, _, w, cx| this.run_script(&RunScript, w, cx))),
                 )
                 .child(
-                    Button::new("run")
+                    button("run")
                         .debug_selector(|| "run".into())
                         .custom(tinted)
                         .outline()
@@ -4685,7 +5109,7 @@ impl Workspace {
             })
             .when(running, |d| {
                 d.child(
-                    Button::new("cancel")
+                    button("cancel")
                         .debug_selector(|| "cancel".into())
                         .danger()
                         .small()
@@ -4822,7 +5246,7 @@ impl Workspace {
                     }))
                     .when(pinned, |d| {
                         d.child(
-                            Button::new(("unpin-tab", ix))
+                            button(("unpin-tab", ix))
                                 .ghost()
                                 .xsmall()
                                 .icon(icons::pin())
@@ -4844,7 +5268,7 @@ impl Workspace {
                                     d.invisible().group_hover("tab", |s| s.visible())
                                 })
                                 .child(
-                                    Button::new(("close-tab", ix))
+                                    button(("close-tab", ix))
                                         .debug_selector(move || format!("close-tab-{ix}"))
                                         .ghost()
                                         .xsmall()
@@ -4887,7 +5311,7 @@ impl Workspace {
         let mut tools = h_flex().h_full().flex_shrink_0().px_1().gap_1();
         tools = tools.when(count > 1, |bar| {
             bar.child(
-                Button::new("all-tabs")
+                button("all-tabs")
                     .debug_selector(|| "all-tabs".into())
                     .ghost()
                     .small()
@@ -4915,7 +5339,7 @@ impl Workspace {
         });
         let ws = cx.entity().downgrade();
         let tools = tools.child(
-            Button::new("new-tab")
+            button("new-tab")
                 .debug_selector(|| "new-tab".into())
                 .ghost()
                 .small()
@@ -5011,7 +5435,7 @@ impl Workspace {
                 h_flex()
                     .gap_2()
                     .child(
-                        Button::new("empty-new-sql")
+                        button("empty-new-sql")
                             .debug_selector(|| "empty-new-sql".into())
                             .small()
                             .primary()
@@ -5022,7 +5446,7 @@ impl Workspace {
                             })),
                     )
                     .child(
-                        Button::new("empty-new-term")
+                        button("empty-new-term")
                             .small()
                             .outline()
                             .icon(icons::terminal())
@@ -5619,7 +6043,7 @@ impl Workspace {
                 h_flex()
                     .gap_2()
                     .child(
-                        Button::new("danger-cancel")
+                        button("danger-cancel")
                             .small()
                             .label("Cancel")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -5628,11 +6052,11 @@ impl Workspace {
                             })),
                     )
                     .child(
-                        Button::new("danger-run")
+                        button("danger-run")
                             .danger()
                             .small()
                             .label("Run anyway")
-                            .disabled(!typed_ok)
+                            .off(!typed_ok)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.confirm_danger(&ConfirmDanger, window, cx)
                             })),
@@ -5680,6 +6104,22 @@ impl Workspace {
             .child(target)
             .child(div().flex_1())
             .child(dialect)
+            // Hidden results must have a way back that does not need the
+            // shortcut.
+            .when(!self.show_output, |d| {
+                d.child(
+                    button("show-output")
+                        .debug_selector(|| "show-output".into())
+                        .ghost()
+                        .xsmall()
+                        .icon(icons::chevron_up())
+                        .label("Show results")
+                        .tooltip(format!("Show results, messages and log ({}+J)", mod_key()))
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.toggle_output(&ToggleOutputPanel, w, cx)
+                        })),
+                )
+            })
     }
 
     fn render_output(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -5693,7 +6133,7 @@ impl Workspace {
         let has_rows = !self.doc.table.read(cx).delegate().result.rows.is_empty();
         let ws = cx.entity().downgrade();
         let export_btn = (has_rows && self.doc.output_tab == OutputTab::Results).then(|| {
-            Button::new("export-menu")
+            button("export-menu")
                 .debug_selector(|| "export-menu".into())
                 .ghost()
                 .small()
@@ -5717,7 +6157,7 @@ impl Workspace {
                 })
         });
         let value_btn = (has_rows && self.doc.output_tab == OutputTab::Results).then(|| {
-            Button::new("show-value")
+            button("show-value")
                 .debug_selector(|| "show-value".into())
                 .small()
                 .icon(icons::value())
@@ -5826,7 +6266,7 @@ impl Workspace {
                                         "Reconnecting…"
                                     }))
                                     .child(
-                                        Button::new("run-again")
+                                        button("run-again")
                                             .small()
                                             .primary()
                                             .icon(icons::reconnect())
@@ -5835,7 +6275,7 @@ impl Workspace {
                                             } else {
                                                 format!("Run the {n} statements again")
                                             })
-                                            .disabled(!ready)
+                                            .off(!ready)
                                             .on_click(
                                                 cx.listener(|this, _, w, cx| this.run_again(w, cx)),
                                             ),
@@ -5850,7 +6290,7 @@ impl Workspace {
                             let col = before.rsplit('\n').next().unwrap_or("").chars().count() + 1;
                             d.child(
                                 h_flex().pt_1().child(
-                                    Button::new("go-to-error")
+                                    button("go-to-error")
                                         .small()
                                         .icon(icons::locate())
                                         .label(format!("Go to error (line {line}, column {col})"))
@@ -6031,7 +6471,7 @@ impl Workspace {
                             .children(export_btn)
                             .children(value_btn)
                             .child(
-                                Button::new("hide-output")
+                                button("hide-output")
                                     .debug_selector(|| "hide-output".into())
                                     .ghost()
                                     .small()
@@ -6574,6 +7014,12 @@ impl Render for Workspace {
             .child(self.render_status_bar(cx))
             .when_some(self.form.as_ref(), |d, f| {
                 d.child(self.render_conn_dialog(f, cx))
+            })
+            .when_some(self.tunnel_form.as_ref(), |d, f| {
+                d.child(self.render_tunnel_dialog(f, cx))
+            })
+            .when_some(self.confirm.as_ref(), |d, c| {
+                d.child(self.render_confirm(c, cx))
             })
             .when_some(self.palette.as_ref(), |d, p| {
                 d.child(self.render_palette(p, window, cx))
