@@ -674,7 +674,9 @@ fn connect_lab_pg(f: &mut Fixture) -> Option<uuid::Uuid> {
     };
     let rest = url.strip_prefix("postgres://").unwrap();
     let (auth, hostpart) = rest.split_once('@').unwrap();
-    let (user, pass) = auth.split_once(':').unwrap();
+    let (user, pass) = auth
+        .split_once(':')
+        .map_or((auth, None), |(u, p)| (u, Some(p)));
     let (hostport, db) = hostpart.split_once('/').unwrap_or((hostpart, "postgres"));
     let (host, port) = hostport.split_once(':').unwrap_or((hostport, "5432"));
 
@@ -686,7 +688,9 @@ fn connect_lab_pg(f: &mut Fixture) -> Option<uuid::Uuid> {
     cfg.read_only = Some(false);
     let id = cfg.id;
     let secrets = Arc::new(MemorySecrets::default());
-    olv_core::SecretStore::set(&*secrets, id, pass).unwrap();
+    if let Some(pass) = pass {
+        olv_core::SecretStore::set(&*secrets, id, pass).unwrap();
+    }
     f.ws.update(&mut f.cx, |w, _| {
         w.store.upsert(cfg).unwrap();
         w.secrets = secrets;
@@ -805,6 +809,73 @@ fn run_all_confirmed(f: &mut Fixture, sql: &str) {
     f.ws.read_with(&f.cx, |w, _| {
         assert!(matches!(w.doc.run, RunState::Done(_)), "{sql} failed");
     });
+}
+
+/// T6 bench (ignored; needs OLV_BENCH_PG, the tools/bench database):
+/// exports every row of `orders` through the app's export path, for each
+/// format, and prints rows/s, file size and the app's memory.
+/// `cargo test --release -p olvanthe -- --ignored export_bench --nocapture`
+#[gpui::test]
+#[ignore]
+fn export_bench(cx: &mut TestAppContext) {
+    use super::{ExportKind, ExportState};
+    let Ok(url) = std::env::var("OLV_BENCH_PG") else {
+        eprintln!("OLV_BENCH_PG not set; skipping");
+        return;
+    };
+    std::env::set_var("OLV_TEST_PG", &url);
+    let mut f = setup(cx, Environment::Local);
+    connect_lab_pg(&mut f).unwrap();
+    let rows: u64 = std::env::var("OLV_BENCH_EXPORT_ROWS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2_000_000);
+    set_sql(&mut f, &format!("select * from orders limit {rows};"));
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "first page", finished);
+    let dir = tempfile::tempdir_in(std::env::temp_dir()).unwrap();
+    for (kind, ext) in [
+        (ExportKind::Csv, "csv"),
+        (ExportKind::Json, "json"),
+        (ExportKind::Sql, "sql"),
+    ] {
+        let out = dir.path().join(format!("orders.{ext}"));
+        let path = out.clone();
+        let before = crate::memory::resident_bytes().unwrap_or(0);
+        let mut peak = before;
+        let t = std::time::Instant::now();
+        f.cx.update(|window, cx| {
+            f.ws.update(cx, |w, cx| {
+                w.export_job = None;
+                w.start_export(kind, path, window, cx)
+            })
+        });
+        loop {
+            f.cx.executor().advance_clock(crate::io::TICK);
+            f.cx.run_until_parked();
+            peak = peak.max(crate::memory::resident_bytes().unwrap_or(0));
+            if f.ws.read_with(&f.cx, |w, _| export_done(w)) {
+                break;
+            }
+            assert!(t.elapsed() < Duration::from_secs(900), "export too slow");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let secs = t.elapsed().as_secs_f64();
+        let done =
+            f.ws.read_with(&f.cx, |w, _| match &w.export_job.as_ref().unwrap().state {
+                ExportState::Done { rows, .. } => *rows,
+                ExportState::Failed(e) => panic!("{ext}: {e}"),
+                ExportState::Running => unreachable!(),
+            });
+        let size = std::fs::metadata(&out).unwrap().len();
+        println!(
+            "| Export {done} rows to {ext} | {secs:.1} s | {:.0}k rows/s, {} MB file, app +{} MB peak |",
+            done as f64 / secs / 1000.0,
+            size / (1024 * 1024),
+            peak.saturating_sub(before) / (1024 * 1024)
+        );
+        std::fs::remove_file(&out).unwrap();
+    }
 }
 
 /// A cancel the user asked for reads "Stopped" in amber, not "Error".
