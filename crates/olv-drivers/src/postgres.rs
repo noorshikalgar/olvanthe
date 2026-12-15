@@ -431,7 +431,12 @@ fn map_err(e: &tokio_postgres::Error) -> DriverError {
         return err;
     };
     if db.code().code() == "57014" {
-        return DriverError::cancelled(); // query_canceled
+        // query_canceled: by us, or by the server's own time limit.
+        let mut err = DriverError::cancelled();
+        if db.message().contains("statement timeout") {
+            err.message = "Stopped by the server's time limit (statement_timeout)".into();
+        }
+        return err;
     }
     let mut err = DriverError::query(db.message());
     // 57P01–57P03: the server ended this session (admin shutdown, crash

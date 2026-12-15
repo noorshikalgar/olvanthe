@@ -947,7 +947,7 @@ impl Workspace {
                             .text_size(px(ts::SMALL))
                             .font_family(crate::fonts::mono())
                             .text_color(colors::text_muted())
-                            .child(c.data_type.to_lowercase()),
+                            .child(super::short_type(&c.data_type)),
                     )
                     .tooltip({
                         let tip = format!(

@@ -3064,3 +3064,48 @@ fn a_table_list_that_never_comes_gives_up_and_cancels() {
     assert!(why.contains("VPN or firewall"), "{why}");
     assert!(cancelled.load(Ordering::SeqCst), "the stuck query is cancelled");
 }
+
+/// Rows that streamed in before a cancel stay on screen.
+#[gpui::test]
+fn cancel_mid_stream_keeps_the_rows_so_far(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    set_sql(
+        &mut f,
+        "with recursive c(x) as (select 1 union all select x + 1 from c where x < 2000000000) select x from c;",
+    );
+    click(&mut f, "run");
+    wait(&mut f, "some rows", |w| {
+        matches!(w.doc.run, RunState::Running { .. })
+    });
+    for _ in 0..200 {
+        if rows(&f) > 0 {
+            break;
+        }
+        f.cx.executor().advance_clock(crate::io::TICK);
+        f.cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(rows(&f) > 0, "rows streamed in");
+    click(&mut f, "cancel");
+    wait(&mut f, "stopped", finished);
+    let kept = rows(&f);
+    assert!(kept > 0, "the rows so far stay");
+    f.ws.read_with(&f.cx, |w, _| {
+        assert!(matches!(&w.doc.run, RunState::Failed(e) if e.kind == olv_drivers::ErrorKind::Cancelled));
+    });
+}
+
+/// Long Postgres type names fit the narrow type column.
+#[test]
+fn long_type_names_are_shortened() {
+    use super::short_type;
+    assert_eq!(short_type("character varying"), "varchar");
+    assert_eq!(short_type("character varying(100)"), "varchar(100)");
+    assert_eq!(short_type("character(3)"), "char(3)");
+    assert_eq!(short_type("timestamp without time zone"), "timestamp");
+    assert_eq!(short_type("timestamp(3) with time zone"), "timestamptz(3)");
+    assert_eq!(short_type("time with time zone"), "timetz");
+    assert_eq!(short_type("double precision"), "float8");
+    assert_eq!(short_type("BIGINT"), "bigint");
+    assert_eq!(short_type("character varying[]"), "varchar[]");
+}

@@ -3992,9 +3992,32 @@ pub fn install_tooltip_timing(cx: &mut App) {
 fn summary_line(s: &Summary) -> String {
     let ms = s.elapsed.as_secs_f64() * 1000.0;
     match s.rows_affected {
-        Some(n) if s.rows == 0 => format!("{n} rows affected · {ms:.0} ms"),
-        _ => format!("{} rows · {ms:.0} ms", fmt_count(s.rows)),
+        Some(n) if s.rows == 0 => format!("{} affected · {ms:.0} ms", rows_word(n)),
+        _ => format!("{} · {ms:.0} ms", rows_word(s.rows)),
     }
+}
+
+/// The short name Postgres also accepts, for narrow type columns:
+/// `character varying(100)` → `varchar(100)`, `timestamp with time zone` →
+/// `timestamptz`. Tooltips keep the full name.
+fn short_type(t: &str) -> String {
+    let mut s = t.to_lowercase().replace("character varying", "varchar");
+    s = s.replace("bit varying", "varbit").replace("double precision", "float8");
+    if s.starts_with("character") {
+        s = s.replacen("character", "char", 1);
+    }
+    if let Some(base) = s.strip_suffix(" with time zone") {
+        s = match base.strip_prefix("timestamp") {
+            Some(rest) => format!("timestamptz{rest}"),
+            None => format!("timetz{}", base.strip_prefix("time").unwrap_or(base)),
+        };
+    }
+    s.replace(" without time zone", "")
+}
+
+/// "1 row", "2,500 rows".
+fn rows_word(n: u64) -> String {
+    format!("{} {}", fmt_count(n), if n == 1 { "row" } else { "rows" })
 }
 
 fn fmt_count(n: u64) -> String {
@@ -6321,7 +6344,7 @@ impl Workspace {
         });
         let rows = self.doc.table.read(cx).delegate().result.rows.len();
         let results_count = match &self.doc.run {
-            RunState::Done(_) | RunState::Running { .. } if rows > 0 => {
+            RunState::Done(_) | RunState::Running { .. } | RunState::Failed(_) if rows > 0 => {
                 Some(fmt_count(rows as u64))
             }
             _ => None,
@@ -6561,16 +6584,16 @@ impl Workspace {
                 ),
                 (
                     icons::results(),
-                    format!("{} rows so far", fmt_count(rows_shown)),
+                    format!("{} so far", rows_word(rows_shown)),
                 ),
             ],
             RunState::Done(s) => {
                 let ms = format!("{:.0} ms", s.elapsed.as_secs_f64() * 1000.0);
                 let mut pairs = match s.rows_affected {
                     Some(n) if s.rows == 0 => {
-                        vec![(icons::commit(), format!("{} rows affected", fmt_count(n)))]
+                        vec![(icons::commit(), format!("{} affected", rows_word(n)))]
                     }
-                    _ => vec![(icons::results(), format!("{} rows", fmt_count(s.rows)))],
+                    _ => vec![(icons::results(), rows_word(s.rows))],
                 };
                 pairs.push((icons::history(), ms));
                 if s.stopped_early {
@@ -6581,10 +6604,18 @@ impl Workspace {
                 }
                 pairs
             }
-            RunState::Failed(e) if e.kind == ErrorKind::Cancelled => {
-                vec![(icons::stop(), "Cancelled".into())]
+            RunState::Failed(e) => {
+                let mut pairs = if e.kind == ErrorKind::Cancelled {
+                    vec![(icons::stop(), e.message.clone())]
+                } else {
+                    vec![(icons::error(), "Failed: see Messages".into())]
+                };
+                // Rows that came before the stop stay; say how many.
+                if rows_shown > 0 {
+                    pairs.push((icons::results(), format!("{} kept", rows_word(rows_shown))));
+                }
+                pairs
             }
-            RunState::Failed(_) => vec![(icons::error(), "Failed: see Messages".into())],
             RunState::Idle => Vec::new(),
         };
 

@@ -17,6 +17,10 @@ pub fn in_menu(icon: Icon) -> Icon {
 macro_rules! icons {
     ($($fn_name:ident => $file:literal),* $(,)?) => {
         $(pub fn $fn_name() -> Icon { lucide($file) })*
+
+        /// Every file the app asks for, so a test can check the bundle has it.
+        #[cfg(test)]
+        pub(crate) const ALL_FILES: &[&str] = &[$($file),*];
     };
 }
 
@@ -56,7 +60,7 @@ icons! {
     superuser => "shield-alert",
     export => "download",
     folder => "folder-open",
-    wrap => "wrap-text",
+    wrap => "text-wrap",
     value => "panel-right-open",
     pin_off => "pin-off",
     reopen => "rotate-ccw",
@@ -83,4 +87,23 @@ icons! {
     generate => "wand-sparkles",
     insert => "text-cursor-input",
     more => "ellipsis",
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::AssetSource as _;
+
+    /// A name the bundle lacks draws nothing at all (seen: "wrap-text" was
+    /// renamed "text-wrap" upstream and the wrap button went blank).
+    #[test]
+    fn every_icon_is_in_the_bundle() {
+        let assets = gpui_kit::assets::AllAssets;
+        for name in super::ALL_FILES {
+            let path = format!("icons/{name}.svg");
+            assert!(
+                matches!(assets.load(&path), Ok(Some(_))),
+                "{path} is not in the icon bundle"
+            );
+        }
+    }
 }
