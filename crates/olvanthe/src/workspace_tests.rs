@@ -2539,6 +2539,76 @@ fn cancel_stops_a_long_query_by_button_and_by_key(cx: &mut TestAppContext) {
     assert_eq!(rows(&f), 3, "the session still works");
 }
 
+/// A big paste stops wrapping long lines before it lands (wrapping made a
+/// 3 MB paste freeze the window for 3 s), says so, and the script still
+/// splits into every statement. Cut back to a small script, it wraps again.
+#[gpui::test]
+fn a_big_script_stops_wrapping_and_stays_whole(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let big: String = (0..3000)
+        .map(|i| format!("insert into items (name) values ('row {i}; with a semicolon and some more words to make it longer');\n"))
+        .collect();
+    assert!(big.len() > super::NO_WRAP_ABOVE);
+    click(&mut f, "editor");
+    f.cx.simulate_keystrokes("ctrl-a");
+    f.cx.update(|_, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(big.clone())));
+    f.cx.simulate_keystrokes("ctrl-v");
+    f.cx.run_until_parked();
+    f.ws.read_with(&f.cx, |w, cx| {
+        assert!(w.doc.wrap_off, "wrapping switched off for the paste");
+        assert_eq!(w.doc.editor.read(cx).value().len(), big.len());
+        let note = w.status_note.clone().unwrap_or_default().to_string();
+        assert!(note.contains("Big script"), "{note}");
+    });
+    assert_eq!(olv_sql::split(&editor_text(&f)).len(), 3000);
+
+    // Select all and type over it, as a user would.
+    f.cx.simulate_keystrokes("ctrl-a s e l e c t space 1");
+    f.cx.run_until_parked();
+    f.ws.read_with(&f.cx, |w, _| assert!(!w.doc.wrap_off, "small again: wraps"));
+}
+
+/// A script says, when it ends, how many statements ran and how long it
+/// took (the footer shows only its last statement); a stop says where.
+#[gpui::test]
+fn a_script_reports_how_much_ran(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    set_sql(
+        &mut f,
+        "insert into items (name) values ('d'); select 1; select count(*) from items;",
+    );
+    f.cx.simulate_keystrokes("ctrl-shift-enter");
+    wait(&mut f, "ran", |w| {
+        w.doc
+            .messages
+            .iter()
+            .any(|m| m.text.starts_with("Ran 3 statements in "))
+    });
+    set_sql(&mut f, "select 1; select * from no_such_table; select 2;");
+    f.cx.simulate_keystrokes("ctrl-shift-enter");
+    wait(&mut f, "stopped", |w| {
+        w.doc
+            .messages
+            .iter()
+            .any(|m| m.text.starts_with("Stopped at statement 2 of 3 in "))
+    });
+}
+
+/// The confirm banner for a long script lists the first statements and
+/// says how many more would run.
+#[gpui::test]
+fn the_risk_banner_counts_the_rest_of_a_script(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    set_sql(
+        &mut f,
+        "delete from items; select 1; select 2; select 3; select 4; select 5;",
+    );
+    f.cx.simulate_keystrokes("ctrl-shift-enter");
+    f.cx.run_until_parked();
+    assert!(on_screen(&mut f, "danger-more"));
+    f.cx.simulate_keystrokes("escape");
+}
+
 /// The panel hides with its button and comes back with the key.
 #[gpui::test]
 fn hide_output_by_button_and_bring_it_back_by_key(cx: &mut TestAppContext) {

@@ -37,6 +37,11 @@ use crate::io::{self, Mailbox};
 use crate::terminal_view::TerminalView;
 use crate::{colors, demo, icons};
 
+/// Past this many bytes the editor stops wrapping long lines (see
+/// `fit_wrap_to_size`); it wraps again under the lower mark.
+const NO_WRAP_ABOVE: usize = 200 * 1024;
+const WRAP_AGAIN_BELOW: usize = 100 * 1024;
+
 /// Rows kept in the grid for one statement. More stay on the server.
 const FETCH_LIMIT: usize = 200_000;
 /// A paused query left alone this long is closed, so it does not hold a
@@ -214,6 +219,8 @@ pub(crate) struct Doc {
     /// Schemas (PG) or databases (MySQL) of the connection, and the one in
     /// use; `None` for SQLite or before connecting.
     pub(crate) namespaces: Option<olv_drivers::Namespaces>,
+    /// The script is big, so long lines scroll instead of wrapping.
+    pub(crate) wrap_off: bool,
     /// The one the user picked in this tab, put back after a reconnect.
     namespace_pick: Option<String>,
     active: Option<Uuid>,
@@ -260,6 +267,8 @@ pub(crate) struct Doc {
     run_origins: Vec<Option<usize>>,
     /// Statements finished so far in the current run.
     run_index: usize,
+    /// When the current (or last) run began: a script's total time.
+    run_started: Option<Instant>,
     /// Editor offset of the last error the server located, for "Go to error".
     error_at: Option<usize>,
     /// What Ctrl+Enter would run right now, kept in step with the cursor.
@@ -942,6 +951,7 @@ impl Workspace {
                 e.set_value(text.clone(), window, cx);
                 e.set_cursor_position(cursor, window, cx);
             });
+            this.fit_wrap_to_size(window, cx);
         }
         let search = this.history_search.clone();
         this._subscriptions.push(cx.subscribe_in(
@@ -1024,6 +1034,8 @@ impl Workspace {
             EditorState::new(window, cx)
                 .language("sql")
                 .line_number(true)
+                // A big script opens unwrapped (see `fit_wrap_to_size`).
+                .soft_wrap(text.len() <= NO_WRAP_ABOVE)
                 .default_value(text.to_owned())
         });
         let table = cx.new(|cx| {
@@ -1052,9 +1064,10 @@ impl Workspace {
                     this.refresh_target(cx);
                 }
             }),
-            // Typing schedules an autosave.
+            // Typing schedules an autosave; a big script stops wrapping.
             cx.subscribe_in(&editor, window, |this, _, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::Change) {
+                    this.fit_wrap_to_size(window, cx);
                     this.save_session_soon(window, cx);
                 }
             }),
@@ -1099,6 +1112,7 @@ impl Workspace {
             selected_table: None,
             namespaces: None,
             namespace_pick: None,
+            wrap_off: text.len() > NO_WRAP_ABOVE,
             groups_open: Default::default(),
             pending_generate: None,
             schema,
@@ -1119,6 +1133,7 @@ impl Workspace {
             result_sql: None,
             run_origins: Vec::new(),
             run_index: 0,
+            run_started: None,
             error_at: None,
             target: None,
             target_mark,
@@ -2901,6 +2916,73 @@ impl Workspace {
     // ---- running SQL -------------------------------------------------------
 
     /// Recomputes what Run would execute and marks it in the gutter.
+    /// Wrapping long lines means laying out every line of the script: a
+    /// 3 MB paste froze the window for 3 s with it, 0.14 s without. Big
+    /// scripts scroll sideways instead; small ones wrap as before.
+    pub(crate) fn fit_wrap_to_size(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let len = self.doc.editor.read(cx).value().len();
+        let wrap = if self.doc.wrap_off {
+            len < WRAP_AGAIN_BELOW
+        } else {
+            len <= NO_WRAP_ABOVE
+        };
+        if wrap == !self.doc.wrap_off {
+            return;
+        }
+        if !wrap {
+            return self.stop_wrapping(window, cx);
+        }
+        self.doc.wrap_off = false;
+        self.doc
+            .editor
+            .update(cx, |e, cx| e.set_soft_wrap(true, window, cx));
+    }
+
+    /// Runs before the editor inserts a paste: a big one switches wrapping
+    /// off first, since the insert itself lays out every wrapped line.
+    fn paste_guard(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> impl Fn(&ClipboardItem, &mut Window, &mut App) -> bool + 'static {
+        let ws = cx.entity().downgrade();
+        move |item, window, cx| {
+            let big = item.text().is_some_and(|t| t.len() > NO_WRAP_ABOVE);
+            if big {
+                let _ = ws.update(cx, |this, cx| this.stop_wrapping(window, cx));
+                // The paste scrolls to the caret against the old, wrapped
+                // layout and lands near the top: once the new layout is
+                // drawn, bring the caret into view again.
+                let ws = ws.clone();
+                window.on_next_frame(move |window, _| {
+                    window.on_next_frame(move |window, cx| {
+                        let _ = ws.update(cx, |this, cx| {
+                            this.doc.editor.update(cx, |e, cx| {
+                                let at = e.cursor_position();
+                                e.set_cursor_position(at, window, cx);
+                            })
+                        });
+                    });
+                });
+            }
+            false // the editor still does the paste
+        }
+    }
+
+    fn stop_wrapping(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.doc.wrap_off {
+            return;
+        }
+        self.doc.wrap_off = true;
+        self.doc
+            .editor
+            .update(cx, |e, cx| e.set_soft_wrap(false, window, cx));
+        self.note(
+            "Big script: long lines scroll sideways instead of wrapping, so typing stays fast.",
+            window,
+            cx,
+        );
+    }
+
     fn refresh_target(&mut self, cx: &mut Context<Self>) {
         let (target, caret) = self.doc.editor.read_with(cx, |e, _| {
             let text = e.value();
@@ -3125,6 +3207,7 @@ impl Workspace {
             started: Instant::now(),
             cancelling: false,
         };
+        self.doc.run_started = Some(Instant::now());
         self.doc.output_tab = OutputTab::Results;
 
         let mailbox = Mailbox::new();
@@ -3382,6 +3465,28 @@ impl Workspace {
             RunEvent::Finished => {
                 if matches!(self.doc.run, RunState::Running { .. }) {
                     self.doc.run = RunState::Idle;
+                }
+                // A script: the footer shows only its last statement, so say
+                // how much of it ran and how long it all took.
+                let total = self.doc.run_statements.len();
+                if total > 1 {
+                    let ran = self.doc.run_index.min(total);
+                    let ok = matches!(self.doc.run, RunState::Done(_));
+                    let took = self.doc.run_started.map(|t| took(t.elapsed()));
+                    let what = if ok {
+                        format!("Ran {} statements", fmt_count(ran as u64))
+                    } else {
+                        format!(
+                            "Stopped at statement {} of {}",
+                            fmt_count(ran as u64),
+                            fmt_count(total as u64)
+                        )
+                    };
+                    let text = match took {
+                        Some(t) => format!("{what} in {t}."),
+                        None => format!("{what}."),
+                    };
+                    self.info(Level::Info, text);
                 }
                 self.sync_more(cx);
             }
@@ -7110,7 +7215,22 @@ impl Workspace {
                             .iter()
                             .take(3)
                             .map(|s| div().truncate().child(s.clone())),
-                    ),
+                    )
+                    // A long script: say how much more would run.
+                    .when(p.statements.len() > 3, |d| {
+                        let more = p.statements.len() - 3;
+                        d.child(
+                            div()
+                                .debug_selector(|| "danger-more".into())
+                                .font_family(crate::fonts::UI)
+                                .text_color(colors::text_muted())
+                                .child(format!(
+                                    "and {} more statement{}",
+                                    fmt_count(more as u64),
+                                    if more == 1 { "" } else { "s" }
+                                )),
+                        )
+                    }),
             )
             .when_some(p.confirm.as_ref(), |d, input| {
                 d.child(div().w(px(320.)).child(Input::new(input).small()))
@@ -8165,7 +8285,7 @@ impl Render for Workspace {
                                                                                         .editor,
                                                                                 )
                                                                                 .h_full()
-                                                                                .bordered(false),
+                                                                                .bordered(false).on_paste(self.paste_guard(cx)),
                                                                             ),
                                                                     )
                                                                     .child(
