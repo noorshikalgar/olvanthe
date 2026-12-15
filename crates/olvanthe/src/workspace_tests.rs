@@ -698,6 +698,110 @@ fn ssh_host_opens_a_shell_after_trusting_the_key(cx: &mut TestAppContext) {
     );
 }
 
+/// The key-file journey: "SSH hosts +" on the Terminal page, Key file with
+/// a path and no passphrase, save, click the host, trust its key, shell.
+/// No password is asked for. Needs OLV_TEST_SSH (for host, port and user)
+/// and OLV_TEST_SSH_KEY, a private key the server accepts.
+#[gpui::test]
+fn ssh_host_signs_in_with_a_key_file(cx: &mut TestAppContext) {
+    let (Ok(spec), Ok(key)) = (
+        std::env::var("OLV_TEST_SSH"),
+        std::env::var("OLV_TEST_SSH_KEY"),
+    ) else {
+        eprintln!("OLV_TEST_SSH / OLV_TEST_SSH_KEY not set; skipping");
+        return;
+    };
+    let (auth, hostport) = spec.split_once('@').unwrap();
+    let user = auth.split_once(':').map_or(auth, |(u, _)| u);
+    let (host, port) = hostport.split_once(':').unwrap();
+
+    let mut f = setup(cx, Environment::Local);
+    let kh = f._dir.path().join("known_hosts");
+    f.ws.update(&mut f.cx, |w, cx| {
+        w.known_hosts = kh.clone();
+        w.secrets = Arc::new(MemorySecrets::default());
+        w.side_view = super::SideView::Terminal;
+        cx.notify();
+    });
+    click(&mut f, "term-add-host");
+    f.ws.read_with(&f.cx, |w, _| {
+        assert_eq!(
+            w.form.as_ref().expect("form open").engine,
+            olv_core::Engine::Ssh
+        )
+    });
+    let fill =
+        |f: &mut Fixture,
+         pick: fn(&super::ConnectionForm) -> Entity<gpui_kit::component::input::InputState>,
+         text: &str| {
+            let input = f.ws.read_with(&f.cx, |w, _| pick(w.form.as_ref().unwrap()));
+            f.cx.update(|window, cx| {
+                input.update(cx, |s, cx| s.set_value(text.to_owned(), window, cx))
+            });
+            f.cx.run_until_parked();
+        };
+    fill(&mut f, |x| x.name.clone(), "key host");
+    fill(&mut f, |x| x.host.clone(), host);
+    fill(&mut f, |x| x.port.clone(), port);
+    fill(&mut f, |x| x.user.clone(), user);
+    click(&mut f, "auth-key");
+    // A wrong path is said on Save, not later in the terminal.
+    fill(&mut f, |x| x.path.clone(), "~/.ssh/no_such_key");
+    click(&mut f, "form-save");
+    let err =
+        f.ws.read_with(&f.cx, |w, _| w.form.as_ref().and_then(|x| x.error.clone()));
+    assert_eq!(
+        err.as_deref(),
+        Some("There is no key file at ~/.ssh/no_such_key.")
+    );
+    fill(&mut f, |x| x.path.clone(), &key);
+    click(&mut f, "form-save");
+    let id = f.ws.read_with(&f.cx, |w, _| {
+        assert!(w.form.is_none(), "saved and closed");
+        let c = w
+            .store
+            .all()
+            .iter()
+            .find(|c| c.name == "key host")
+            .expect("the host is saved")
+            .clone();
+        assert_eq!(
+            c.ssh_auth,
+            Some(olv_core::SshAuth::Key { path: key.clone() })
+        );
+        c.id
+    });
+    assert!(
+        f.ws.read_with(&f.cx, |w, _| w.secrets.get(id).unwrap().is_none()),
+        "no passphrase saved"
+    );
+
+    click(&mut f, "term-host-key host");
+    let t =
+        f.ws.read_with(&f.cx, |w, _| match w.tabs.get(w.active_tab) {
+            Some(super::MainTab::Terminal(t)) => t.clone(),
+            _ => panic!("no terminal tab in front"),
+        });
+    let wait_text = |f: &mut Fixture, needle: &str| {
+        for _ in 0..800 {
+            f.cx.executor().advance_clock(crate::io::TICK);
+            f.cx.run_until_parked();
+            let text = terminal_text(f, &t);
+            assert!(!text.contains("password:"), "asked for a password:\n{text}");
+            if text.contains(needle) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("never saw {needle:?}; screen:\n{}", terminal_text(f, &t));
+    };
+    wait_text(&mut f, "[y/N]");
+    f.cx.simulate_keystrokes("y enter");
+    wait_text(&mut f, "Connected.");
+    f.cx.simulate_keystrokes("e c h o space k e y - o k enter");
+    wait_text(&mut f, "\nkey-ok\n");
+}
+
 // ---- tunnels (v0.2 gate) ----------------------------------------------------
 // Needs OLV_TEST_SSH and OLV_TEST_TUNNEL_PG=<pg host as seen from the SSH
 // server>, e.g. olv-test-pg on a private Docker network with no published port.
@@ -2970,33 +3074,96 @@ fn deleting_a_workspace_asks_and_goes_home(cx: &mut TestAppContext) {
     f.ws.read_with(&f.cx, |ws, _| assert_eq!(ws.workspaces.all().len(), 1));
 }
 
-/// With a terminal open, switching asks first; Cancel stays put.
+/// A terminal keeps running while another workspace is shown, like a
+/// Windows Terminal tab: switching does not ask, the terminal is not shown
+/// in the other workspace, and it comes back, in front and still alive.
+/// Deleting its workspace closes it, and the question says so.
 #[gpui::test]
-fn switching_with_a_terminal_open_asks_first(cx: &mut TestAppContext) {
+fn terminals_keep_running_across_workspaces(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
     let id =
         f.ws.update(&mut f.cx, |w, _| w.workspaces.create("Other").unwrap().id);
-    let _t = open_cmd(&mut f);
-    f.cx.update(|window, cx| {
-        f.ws.update(cx, |w, cx| w.request_switch_workspace(&id, window, cx))
-    });
-    assert!(on_screen(&mut f, "confirm-dialog"));
-    let msg =
-        f.ws.read_with(&f.cx, |w, _| w.confirm.as_ref().unwrap().message.clone());
-    assert!(msg.contains("closes 1 terminal"), "{msg}");
-    click(&mut f, "confirm-no");
-    assert!(ws_current(&f).is_default(), "Cancel stays");
-    f.cx.update(|window, cx| {
-        f.ws.update(cx, |w, cx| w.request_switch_workspace(&id, window, cx))
-    });
-    click(&mut f, "confirm-yes");
+    let t = open_cmd(&mut f);
+    let wait_echo = |f: &mut Fixture, word: &str| {
+        for _ in 0..600 {
+            f.cx.executor().advance_clock(crate::io::TICK);
+            f.cx.run_until_parked();
+            if terminal_text(f, &t).matches(word).count() >= 2 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("never saw {word}; screen:\n{}", terminal_text(f, &t));
+    };
+    f.cx.simulate_keystrokes("e c h o space b e f o r e enter");
+    wait_echo(&mut f, "before");
+
+    let switch = |f: &mut Fixture, to: &str| {
+        let ws = f.ws.clone();
+        f.cx.update(|window, cx| ws.update(cx, |w, cx| w.request_switch_workspace(to, window, cx)));
+        f.cx.run_until_parked();
+    };
+    switch(&mut f, &id);
+    assert!(
+        !on_screen(&mut f, "confirm-dialog"),
+        "nothing stops, so no question"
+    );
     assert_eq!(ws_current(&f).name, "Other");
     f.ws.read_with(&f.cx, |w, _| {
         assert!(
             !w.tabs
                 .iter()
                 .any(|t| matches!(t, super::MainTab::Terminal(_))),
-            "the terminal closed with the old workspace"
+            "the other workspace's terminal is not shown here"
+        );
+        let note = w.status_note.clone().unwrap_or_default().to_string();
+        assert!(
+            note.contains("1 terminal keeps running in Default"),
+            "{note}"
+        );
+    });
+    // The menu says where it runs.
+    click(&mut f, "workspace-menu");
+    assert!(
+        on_screen(&mut f, "ws-live-0"),
+        "Default shows its running terminal"
+    );
+    f.cx.simulate_keystrokes("escape");
+
+    switch(&mut f, "default");
+    f.ws.read_with(&f.cx, |w, _| {
+        match w.tabs.get(w.active_tab) {
+            Some(super::MainTab::Terminal(v)) => assert_eq!(v, &t, "the same terminal, in front"),
+            _ => panic!("the terminal did not come back in front"),
+        }
+        let note = w.status_note.clone().unwrap_or_default().to_string();
+        assert!(note.contains("1 terminal still running"), "{note}");
+    });
+    assert!(
+        terminal_text(&f, &t).contains("before"),
+        "its screen is kept"
+    );
+    f.cx.simulate_keystrokes("e c h o space a f t e r enter");
+    wait_echo(&mut f, "after");
+
+    // Leave it running in Other, then delete Other from home.
+    switch(&mut f, &id);
+    let t2 = open_cmd(&mut f);
+    switch(&mut f, "default");
+    f.cx.update(|window, cx| {
+        f.ws.update(cx, |w, cx| w.ask_delete_workspace(&id, window, cx))
+    });
+    let msg =
+        f.ws.read_with(&f.cx, |w, _| w.confirm.as_ref().unwrap().message.clone());
+    assert!(msg.contains("its 1 terminal close"), "{msg}");
+    click(&mut f, "confirm-yes");
+    f.ws.read_with(&f.cx, |w, _| {
+        assert!(w.away.is_empty(), "Other's terminal closed with it");
+        assert!(
+            !w.tabs
+                .iter()
+                .any(|x| matches!(x, super::MainTab::Terminal(v) if v == &t2)),
+            "and it never shows up here"
         );
     });
 }
@@ -3886,14 +4053,22 @@ fn terminal_text_is_selected_copied_and_pasted_with_the_mouse(cx: &mut TestAppCo
 
     down(&mut f, b, MouseButton::Right, 1);
     click(&mut f, "paste-yes");
-    let sent = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<olv_term::RemoteInput>| match rx.try_recv() {
+    let sent = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<olv_term::RemoteInput>| match rx
+        .try_recv()
+    {
         Ok(olv_term::RemoteInput::Bytes(b)) => String::from_utf8(b).unwrap(),
         other => panic!("nothing pasted: {other:?}"),
     };
-    assert_eq!(sent(&mut rx), "id from orders\rrow two", "line ends become Enter");
+    assert_eq!(
+        sent(&mut rx),
+        "id from orders\rrow two",
+        "line ends become Enter"
+    );
 
     // One line goes straight in, with no question.
-    f.cx.update(|_, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("ls -la".into())));
+    f.cx.update(|_, cx| {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("ls -la".into()))
+    });
     f.cx.simulate_keystrokes("ctrl-shift-v");
     assert!(!on_screen(&mut f, "paste-ask"));
     assert_eq!(sent(&mut rx), "ls -la");

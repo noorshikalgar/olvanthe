@@ -60,7 +60,7 @@ fn target(config: &ConnectionConfig) -> SshTarget {
 }
 
 /// Expands a leading `~` in a key path.
-fn expand(path: &str) -> PathBuf {
+pub(crate) fn expand(path: &str) -> PathBuf {
     if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
         let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
             .unwrap_or_default();

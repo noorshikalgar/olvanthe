@@ -381,6 +381,12 @@ pub struct Workspace {
     workspaces: olv_core::Workspaces,
     ws_form: Option<workspaces_ui::WorkspaceForm>,
     save_task: Option<Task<()>>,
+    /// Terminals and open tunnels of the other workspaces, still running,
+    /// by workspace id. They come back when their workspace does.
+    away: HashMap<String, workspaces_ui::Away>,
+    /// Re-reads the memory figure; dropped with this workspace's state, so
+    /// a switch never leaves an old reader running.
+    _memory_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -870,6 +876,8 @@ impl Workspace {
             workspaces: olv_core::Workspaces::load(&root),
             ws_form: None,
             save_task: None,
+            away: HashMap::new(),
+            _memory_task: None,
             _subscriptions: Vec::new(),
             side_view: SideView::Connections,
             palette: None,
@@ -938,7 +946,7 @@ impl Workspace {
             },
         ));
         // Memory in the status bar: re-read every 2 s, redraw on a 1 MB change.
-        cx.spawn(async move |this, cx| loop {
+        this._memory_task = Some(cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(std::time::Duration::from_secs(2))
                 .await;
@@ -956,8 +964,7 @@ impl Workspace {
             if alive.is_err() {
                 break;
             }
-        })
-        .detach();
+        }));
         // Quitting saves right away.
         this._subscriptions.push(cx.on_app_quit(|this, cx| {
             this.save_task = None;
@@ -3749,6 +3756,11 @@ impl Workspace {
                                 "Enter the private key file, e.g. ~/.ssh/id_ed25519.",
                             );
                         }
+                        // Said here, not after a host key question in the
+                        // terminal.
+                        if !crate::ssh::expand(&path).is_file() {
+                            return fail(form, &format!("There is no key file at {path}."));
+                        }
                         olv_core::SshAuth::Key { path }
                     }
                 });
@@ -4685,13 +4697,17 @@ impl Workspace {
                         .border_color(colors::accent()),
                 )
                 .child(div().font_weight(FontWeight::SEMIBOLD).child("Olvanthe"))
-                .child(self.render_workspace_button(cx))
+                // Every control here blocks the mouse: under it lies the
+                // title bar's drag area, and on Windows a real click that
+                // reaches the drag area moves the window instead.
+                .child(div().occlude().child(self.render_workspace_button(cx)))
                 .child(div().flex_1())
                 .child(
                     // The command field: one place to find any command.
                     h_flex()
                         .id("command-field")
                         .debug_selector(|| "command-field".into())
+                        .occlude()
                         .absolute()
                         .left(relative(0.5))
                         .ml(px(-220.))
@@ -4714,7 +4730,7 @@ impl Workspace {
                         })),
                 )
                 .child(self.render_layout_toggles(cx))
-                .child({
+                .child(div().occlude().child({
                     // Themes and layouts, the current ones checked; the
                     // shortcut cycles themes without opening it.
                     let ws = cx.entity().downgrade();
@@ -4754,7 +4770,7 @@ impl Workspace {
                             }
                             menu
                         })
-                }),
+                })),
         )
     }
 
@@ -4793,6 +4809,7 @@ impl Workspace {
         h_flex()
             .id("layout-group")
             .debug_selector(|| "layout-group".into())
+            .occlude()
             .mr_1()
             .child(
                 button("layout-left")
@@ -5109,7 +5126,9 @@ impl Workspace {
         };
         let input = |e: &Entity<InputState>| Input::new(e).into_any_element();
         let chip = |id: SharedString, on: bool| {
+            let sel = id.to_string();
             button(id)
+                .debug_selector(move || sel.clone())
                 .small()
                 .when(on, |b| b.primary())
                 .when(!on, |b| b.outline())
