@@ -223,6 +223,9 @@ pub(crate) struct Doc {
     pub(crate) wrap_off: bool,
     /// The one the user picked in this tab, put back after a reconnect.
     namespace_pick: Option<String>,
+    /// Bumped by each schema/database switch, so a tree reload that read
+    /// the old default before the switch does not put it back after.
+    namespace_gen: u64,
     active: Option<Uuid>,
     conn: ConnState,
     tables: Vec<TableRef>,
@@ -1112,6 +1115,7 @@ impl Workspace {
             selected_table: None,
             namespaces: None,
             namespace_pick: None,
+            namespace_gen: 0,
             wrap_off: text.len() > NO_WRAP_ABOVE,
             groups_open: Default::default(),
             pending_generate: None,
@@ -1403,6 +1407,7 @@ impl Workspace {
             return;
         };
         let session = session.clone();
+        let gen = self.doc.namespace_gen;
         let pending = io::spawn(async move {
             let mut s = session.lock().await;
             let cancel = s.cancel_handle();
@@ -1426,7 +1431,18 @@ impl Workspace {
             if let Ok(Ok((tables, columns, ns))) = result {
                 let _ = this.update_in(cx, |this, window, cx| {
                     let _ = this.in_doc(doc_id, |this| {
-                        if ns.is_some() {
+                        if this.doc.namespace_gen != gen {
+                            // A switch happened since this reload began: its
+                            // default is stale, and for MySQL so are its tables
+                            // (the switch reloads those itself).
+                            let database =
+                                this.doc.namespaces.as_ref().is_some_and(|n| {
+                                    n.kind == olv_drivers::NamespaceKind::Database
+                                });
+                            if database {
+                                return;
+                            }
+                        } else if ns.is_some() {
                             this.doc.namespaces = ns;
                         }
                         *this.doc.schema.borrow_mut() = build_schema(&tables, columns);
@@ -3630,7 +3646,11 @@ impl Workspace {
         self.info(Level::Warning, "Connection lost. Reconnecting…");
         self.doc.conn = ConnState::Disconnected;
         self.doc.lost_run = (!rest.is_empty()).then_some(rest);
+        // Manual commit is a guard the user turned on in this tab: a dropped
+        // connection must not quietly turn it back into auto-commit.
+        let mode = self.doc.commit_mode;
         self.connect(id, window, cx);
+        self.doc.commit_mode = mode;
     }
 
     fn run_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5973,6 +5993,7 @@ impl Workspace {
             .is_some_and(|n| n.kind == olv_drivers::NamespaceKind::Database);
         let session = session.clone();
         let doc_id = self.doc.id();
+        self.doc.namespace_gen += 1;
         // A paged read ends with the switch: its rows stay, no more come.
         self.doc.more = false;
         let target = name.clone();
@@ -7491,6 +7512,7 @@ impl Workspace {
                                     }))
                                     .child(
                                         button("run-again")
+                                            .debug_selector(|| "run-again".into())
                                             .small()
                                             .primary()
                                             .icon(icons::reconnect())

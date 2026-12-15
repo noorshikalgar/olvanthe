@@ -926,6 +926,103 @@ fn tabs_on_one_connection_run_independently(cx: &mut TestAppContext) {
     });
 }
 
+/// The connection drops while a manual-commit transaction is open: the app
+/// reconnects and says the server rolled the work back (it must not look
+/// committed), and the row really is not there.
+#[gpui::test]
+fn a_drop_mid_transaction_says_it_was_rolled_back(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let Some(id) = connect_lab_pg(&mut f) else {
+        return;
+    };
+    let t = format!("olv_tx_{}", std::process::id());
+    run_all_confirmed(&mut f, &format!("create table {t} (n int);"));
+    click(&mut f, "commit-mode");
+    f.ws.read_with(&f.cx, |w, _| {
+        assert_eq!(w.doc.commit_mode, CommitMode::Manual)
+    });
+    run_all_confirmed(&mut f, &format!("insert into {t} values (1);"));
+    f.ws.read_with(&f.cx, |w, _| assert!(w.doc.tx_open));
+    set_sql(&mut f, "select pg_backend_pid()");
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "pid", finished);
+    let pid = f.ws.read_with(&f.cx, |w, cx| {
+        w.doc.table.read(cx).delegate().result.rows[0][0].to_string()
+    });
+    let (cfg, secrets) = f.ws.read_with(&f.cx, |w, _| {
+        (w.store.get(id).unwrap().clone(), w.secrets.clone())
+    });
+    crate::runtime::rt().block_on(async {
+        let mut admin = olv_drivers::connect(&cfg, &*secrets).await.unwrap();
+        admin
+            .execute(
+                &format!("select pg_terminate_backend({pid})"),
+                &mut olv_drivers::CollectSink::default(),
+            )
+            .await
+            .unwrap();
+    });
+    set_sql(&mut f, &format!("select count(*) from {t}"));
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "told and reconnected", |w| {
+        w.doc
+            .messages
+            .iter()
+            .any(|m| m.text.contains("rolled it back"))
+            && matches!(w.doc.conn, ConnState::Connected { .. })
+    });
+    f.ws.read_with(&f.cx, |w, _| {
+        assert!(!w.doc.tx_open);
+        assert_eq!(
+            w.doc.commit_mode,
+            CommitMode::Manual,
+            "the reconnect kept the tab's manual commit"
+        );
+    });
+    click(&mut f, "run-again");
+    wait(&mut f, "counted", finished);
+    f.ws.read_with(&f.cx, |w, cx| {
+        assert_eq!(
+            w.doc.table.read(cx).delegate().result.rows[0][0],
+            olv_drivers::Value::Int(0),
+            "the insert did not survive"
+        );
+    });
+    click(&mut f, "commit-mode");
+    run_all_confirmed(&mut f, &format!("drop table {t};"));
+}
+
+/// A statement the role may not run shows the server's own words and its
+/// code (42501), in the Results panel, and the session carries on.
+#[gpui::test]
+fn permission_denied_reads_plainly(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    if connect_lab_pg(&mut f).is_none() {
+        return;
+    }
+    let n = std::process::id();
+    let (t, r) = (format!("olv_perm_{n}"), format!("olv_noperm_{n}"));
+    run_all_confirmed(
+        &mut f,
+        &format!("create table {t} (n int); create role {r} nologin; set role {r};"),
+    );
+    set_sql(&mut f, &format!("select * from {t}"));
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "refused", finished);
+    f.ws.read_with(&f.cx, |w, _| match &w.doc.run {
+        RunState::Failed(e) => {
+            assert_eq!(e.code.as_deref(), Some("42501"));
+            assert!(e.message.contains("permission denied"), "{}", e.message);
+        }
+        _ => panic!("expected a permission error"),
+    });
+    assert!(on_screen(&mut f, "editor"));
+    run_all_confirmed(
+        &mut f,
+        &format!("reset role; drop table {t}; drop role {r};"),
+    );
+}
+
 /// A cancel the user asked for reads "Stopped" in amber, not "Error".
 #[gpui::test]
 fn a_cancelled_query_reads_stopped_not_error(cx: &mut TestAppContext) {
