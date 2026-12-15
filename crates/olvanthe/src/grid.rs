@@ -131,6 +131,7 @@ impl TableDelegate for ResultDelegate {
             .is_some_and(Value::is_null);
         let text = self.result.cell_text(row_ix, col_ix);
         div()
+            .debug_selector(move || format!("cell-{row_ix}-{col_ix}"))
             .w_full()
             .overflow_hidden()
             .text_ellipsis()

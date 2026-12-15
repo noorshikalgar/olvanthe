@@ -89,6 +89,9 @@ icons! {
     generate => "wand-sparkles",
     insert => "text-cursor-input",
     more => "ellipsis",
+    copy_row => "rows-2",
+    copy_column => "columns-3",
+    column_name => "heading",
 }
 
 #[cfg(test)]

@@ -384,6 +384,8 @@ pub struct Workspace {
     /// Terminals and open tunnels of the other workspaces, still running,
     /// by workspace id. They come back when their workspace does.
     away: HashMap<String, workspaces_ui::Away>,
+    /// The right-click menu on a grid cell, where it opened.
+    pub(crate) cell_menu: Option<(Point<Pixels>, Entity<PopupMenu>, Subscription)>,
     /// Re-reads the memory figure; dropped with this workspace's state, so
     /// a switch never leaves an old reader running.
     _memory_task: Option<Task<()>>,
@@ -877,6 +879,7 @@ impl Workspace {
             ws_form: None,
             save_task: None,
             away: HashMap::new(),
+            cell_menu: None,
             _memory_task: None,
             _subscriptions: Vec::new(),
             side_view: SideView::Connections,
@@ -1050,19 +1053,26 @@ impl Workspace {
                     this.save_session_soon(window, cx);
                 }
             }),
-            cx.subscribe_in(&table, window, move |this, _, ev: &TableEvent, _, cx| {
-                if this.doc.id() != id {
-                    return;
-                }
-                match ev {
-                    TableEvent::DoubleClickedCell(r, c) => this.show_value_at(*r, *c, cx),
-                    // The open viewer follows the selection.
-                    TableEvent::SelectCell(r, c) if this.doc.value_panel.is_some() => {
-                        this.show_value_at(*r, *c, cx)
+            cx.subscribe_in(
+                &table,
+                window,
+                move |this, _, ev: &TableEvent, window, cx| {
+                    if this.doc.id() != id {
+                        return;
                     }
-                    _ => {}
-                }
-            }),
+                    match ev {
+                        TableEvent::DoubleClickedCell(r, c) => this.show_value_at(*r, *c, cx),
+                        TableEvent::RightClickedCell(r, c) => {
+                            this.open_cell_menu(*r, *c, window, cx)
+                        }
+                        // The open viewer follows the selection.
+                        TableEvent::SelectCell(r, c) if this.doc.value_panel.is_some() => {
+                            this.show_value_at(*r, *c, cx)
+                        }
+                        _ => {}
+                    }
+                },
+            ),
         ];
         Doc {
             title,
@@ -2016,6 +2026,145 @@ impl Workspace {
         self.info(
             Level::Info,
             format!("Copied row {} ({} values).", r + 1, row.len()),
+        );
+        cx.notify();
+    }
+
+    /// Right-click on a grid cell: selects it and opens a menu of what can be
+    /// copied from there, where the pointer is. (The table's own menu only
+    /// opens on rows while cells are selectable.)
+    pub(crate) fn open_cell_menu(
+        &mut self,
+        r: usize,
+        c: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.doc
+            .table
+            .update(cx, |t, cx| t.set_selected_cell(r, c, cx));
+        let at = window.mouse_position();
+        let ws = cx.entity().downgrade();
+        let table_focus = self.doc.table.focus_handle(cx);
+        let (name, loaded) = {
+            let t = self.doc.table.read(cx);
+            let res = &t.delegate().result;
+            (
+                res.columns
+                    .get(c)
+                    .map(|x| x.name.clone())
+                    .unwrap_or_default(),
+                res.rows.len(),
+            )
+        };
+        // Built after this click is handled, so the press does not take the
+        // focus back from the menu.
+        window.defer(cx, move |window, cx| {
+            let menu_ws = ws.clone();
+            let menu = PopupMenu::build(window, cx, move |menu, _, cx| {
+                let menu = crate::menu_state::track_menu(menu, cx)
+                    .min_w(px(MENU_MIN_W))
+                    .action_context(table_focus.clone());
+                type Act = fn(&mut Workspace, usize, usize, &mut Window, &mut Context<Workspace>);
+                let item = |label: String, icon: Icon, f: Act| {
+                    let ws = menu_ws.clone();
+                    PopupMenuItem::new(label)
+                        .icon(icons::in_menu(icon))
+                        .on_click(move |_, window, cx| {
+                            let _ = ws.update(cx, |this, cx| f(this, r, c, window, cx));
+                        })
+                };
+                menu.item(
+                    item("Copy value".into(), icons::copy(), |this, _, _, w, cx| {
+                        this.copy_cell(&CopyCell, w, cx)
+                    })
+                    .action(Box::new(CopyCell)),
+                )
+                .item(
+                    item("Copy row".into(), icons::copy_row(), |this, _, _, w, cx| {
+                        this.copy_row(&CopyRow, w, cx)
+                    })
+                    .action(Box::new(CopyRow)),
+                )
+                .item(item(
+                    format!("Copy column name \"{}\"", cut_name(&name)),
+                    icons::column_name(),
+                    |this, _, c, _, cx| this.copy_column_name(c, cx),
+                ))
+                .item(item(
+                    match loaded {
+                        1 => "Copy column (1 value)".to_string(),
+                        n => format!("Copy column ({} values)", thousands(n as u64)),
+                    },
+                    icons::copy_column(),
+                    |this, _, c, _, cx| this.copy_column(c, cx),
+                ))
+                .separator()
+                .item(item(
+                    "Open in value viewer".into(),
+                    icons::value(),
+                    |this, r, c, _, cx| this.show_value_at(r, c, cx),
+                ))
+            });
+            menu.focus_handle(cx).focus(window, cx);
+            let sub = window.subscribe(&menu, cx, {
+                let ws = ws.clone();
+                move |_, _: &DismissEvent, _, cx| {
+                    let _ = ws.update(cx, |this, cx| {
+                        this.cell_menu = None;
+                        cx.notify();
+                    });
+                }
+            });
+            let _ = ws.update(cx, |this, cx| {
+                this.cell_menu = Some((at, menu, sub));
+                cx.notify();
+            });
+        });
+    }
+
+    fn copy_column_name(&mut self, c: usize, cx: &mut Context<Self>) {
+        let Some(name) = self
+            .doc
+            .table
+            .read(cx)
+            .delegate()
+            .result
+            .columns
+            .get(c)
+            .map(|x| x.name.clone())
+        else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(name.clone()));
+        self.info(Level::Info, format!("Copied the column name {name}."));
+        cx.notify();
+    }
+
+    /// Every loaded value of one column, one per line (NULL as an empty line),
+    /// e.g. to paste into an `in (…)` list or a spreadsheet column.
+    fn copy_column(&mut self, c: usize, cx: &mut Context<Self>) {
+        let (name, text, n) = {
+            let t = self.doc.table.read(cx);
+            let res = &t.delegate().result;
+            let Some(col) = res.columns.get(c) else {
+                return;
+            };
+            let lines: Vec<String> = res
+                .rows
+                .iter()
+                .map(|row| match row.get(c) {
+                    None | Some(Value::Null) => String::new(),
+                    Some(v) => crate::value_view::copy_text(v, crate::value_view::Mode::Text),
+                })
+                .collect();
+            (col.name.clone(), lines.join("\n"), lines.len())
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let what = if n == 1 { "value" } else { "values" };
+        self.info(
+            Level::Info,
+            format!("Copied {} {what} of {name}.", thousands(n as u64)),
         );
         cx.notify();
     }
@@ -4233,6 +4382,16 @@ fn connection_menu(
                 icons::delete(),
                 Workspace::ask_delete_connection,
             ))
+    }
+}
+
+/// A column name cut for a menu label.
+fn cut_name(name: &str) -> String {
+    const MAX: usize = 32;
+    if name.chars().count() > MAX {
+        format!("{}…", name.chars().take(MAX - 1).collect::<String>())
+    } else {
+        name.to_string()
     }
 }
 
@@ -7821,6 +7980,21 @@ impl Render for Workspace {
             })
             .when_some(self.palette.as_ref(), |d, p| {
                 d.child(self.render_palette(p, window, cx))
+            })
+            .when_some(self.cell_menu.as_ref(), |d, (at, menu, _)| {
+                d.child(
+                    deferred(
+                        anchored()
+                            .position(*at)
+                            .snap_to_window_with_margin(px(8.))
+                            .child(
+                                div()
+                                    .debug_selector(|| "cell-menu".into())
+                                    .child(menu.clone()),
+                            ),
+                    )
+                    .with_priority(1),
+                )
             })
     }
 }

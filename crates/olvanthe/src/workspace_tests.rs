@@ -3960,6 +3960,67 @@ fn copy_a_cell_and_a_row_from_the_grid(cx: &mut TestAppContext) {
     assert_eq!(said(&f), "Nothing copied: the cell is NULL.");
 }
 
+/// Right-click on a grid cell selects it and opens a menu: copy value, row,
+/// column name, the whole column, or open the value viewer. Keys work in it.
+#[gpui::test]
+fn right_click_a_cell_for_its_copy_menu(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    set_sql(
+        &mut f,
+        "select 1 as id, 'a' as name union all select 2, 'b' union all select 3, null;",
+    );
+    click(&mut f, "run");
+    wait(&mut f, "ran", finished);
+    let said = |f: &Fixture| {
+        f.ws.read_with(&f.cx, |w, _| w.doc.messages.last().unwrap().text.clone())
+    };
+    let selected = |f: &Fixture| {
+        f.ws.read_with(&f.cx, |w, cx| w.doc.table.read(cx).selected_cell())
+    };
+
+    right_click(&mut f, "cell-1-1");
+    assert!(on_screen(&mut f, "cell-menu"), "the menu opens on a cell");
+    assert_eq!(selected(&f), Some((1, 1)), "and the cell is selected");
+    // Second to last: Copy column (3 values), NULL as an empty line.
+    f.cx.simulate_keystrokes("up up enter");
+    f.cx.run_until_parked();
+    assert!(!on_screen(&mut f, "cell-menu"), "picking closes it");
+    assert_eq!(clipboard(&mut f).as_deref(), Some("a\nb\n"));
+    assert_eq!(said(&f), "Copied 3 values of name.");
+
+    right_click(&mut f, "cell-0-0");
+    f.cx.simulate_keystrokes("down enter");
+    f.cx.run_until_parked();
+    assert_eq!(clipboard(&mut f).as_deref(), Some("1"), "Copy value");
+
+    right_click(&mut f, "cell-2-1");
+    f.cx.simulate_keystrokes("down down down enter");
+    f.cx.run_until_parked();
+    assert_eq!(
+        clipboard(&mut f).as_deref(),
+        Some("name"),
+        "Copy column name"
+    );
+
+    right_click(&mut f, "cell-1-0");
+    f.cx.simulate_keystrokes("down down enter");
+    f.cx.run_until_parked();
+    assert_eq!(clipboard(&mut f).as_deref(), Some("2\tb"), "Copy row");
+
+    right_click(&mut f, "cell-1-1");
+    f.cx.simulate_keystrokes("up enter");
+    f.cx.run_until_parked();
+    f.ws.read_with(&f.cx, |w, _| {
+        let p = w.doc.value_panel.as_ref().expect("the value viewer opens");
+        assert_eq!((p.row, p.col), (1, 1));
+    });
+
+    right_click(&mut f, "cell-0-1");
+    f.cx.simulate_keystrokes("escape");
+    f.cx.run_until_parked();
+    assert!(!on_screen(&mut f, "cell-menu"), "Esc closes it");
+}
+
 // ---- terminal selection --------------------------------------------------------
 
 /// Double-click selects a word, drag selects across lines, Ctrl+Shift+C
