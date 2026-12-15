@@ -39,9 +39,6 @@ use crate::{colors, demo, icons};
 
 /// Rows kept in the grid for one statement. More stay on the server.
 const FETCH_LIMIT: usize = 200_000;
-/// Rows a read shows first, and per "Fetch next": the rest wait on the
-/// server (where the engine can page) until asked for.
-pub(crate) const PAGE_SIZE: usize = 500;
 /// A paused query left alone this long is closed, so it does not hold a
 /// transaction (and its locks) on the server.
 pub(crate) const PAGE_IDLE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
@@ -336,6 +333,8 @@ pub struct Workspace {
     settings_path: std::path::PathBuf,
     /// Sheet or islands: how the work area sits on the window.
     pub(crate) layout: olv_core::LayoutStyle,
+    /// Rows a read shows first and per "Fetch next" (toolbar picker, saved).
+    pub(crate) page_rows: usize,
     /// The tab strip's scroll, and which tab it last brought into view.
     tab_scroll: ScrollHandle,
     tab_scrolled_to: std::cell::Cell<Option<usize>>,
@@ -855,6 +854,7 @@ impl Workspace {
             term_output: false,
             settings_path: std::path::PathBuf::new(),
             layout: olv_core::LayoutStyle::default(),
+            page_rows: olv_core::DEFAULT_PAGE_ROWS,
             tab_scroll: ScrollHandle::new(),
             tab_scrolled_to: Default::default(),
             tunnel_runs: HashMap::new(),
@@ -910,9 +910,9 @@ impl Workspace {
             .map(|d| d.to_path_buf())
             .unwrap_or_default();
         this.session_path = ws_dir.join("session.toml");
-        this.layout = olv_core::Settings::load(&this.settings_path)
-            .map(|s| s.layout)
-            .unwrap_or_default();
+        let settings = olv_core::Settings::load(&this.settings_path).unwrap_or_default();
+        this.layout = settings.layout;
+        this.page_rows = settings.page_rows();
         this.history = olv_core::History::load(ws_dir.join("history.jsonl"));
 
         // Pick up where the user left off.
@@ -3087,7 +3087,7 @@ impl Workspace {
             t.delegate_mut().on_load_more = Some(std::rc::Rc::new(move |window, cx| {
                 let _ = ws.update(cx, |this, cx| {
                     if this.doc.id() == doc_id {
-                        this.fetch_page(PAGE_SIZE, window, cx);
+                        this.fetch_page(this.page_rows, window, cx);
                     }
                 });
             }));
@@ -3103,6 +3103,7 @@ impl Workspace {
         let mailbox = Mailbox::new();
         let out = mailbox.clone();
         self.doc.run_statements = statements.clone();
+        let page_rows = self.page_rows;
         // The statements run in a spawned task; the UI only reads the mailbox.
         let _ = io::spawn(async move {
             let mut s = session.lock().await;
@@ -3127,7 +3128,7 @@ impl Workspace {
                 // The last statement's rows come a page at a time; earlier
                 // ones (Run all) come whole, since one session pages one.
                 let result = if i == last {
-                    s.execute_paged(&sql, PAGE_SIZE, &mut sink).await
+                    s.execute_paged(&sql, page_rows, &mut sink).await
                 } else {
                     s.execute(&sql, &mut sink).await
                 };
@@ -3418,7 +3419,20 @@ impl Workspace {
     }
 
     fn fetch_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.fetch_page(PAGE_SIZE, window, cx);
+        self.fetch_page(self.page_rows, window, cx);
+    }
+
+    /// The toolbar's rows picker: takes effect on the next read and the
+    /// next "Fetch next"; saved with the other settings.
+    pub(crate) fn set_page_rows(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.page_rows = n;
+        self.save_settings("Rows per page");
+        self.note(
+            format!("Reads show {} rows at a time.", fmt_count(n as u64)),
+            window,
+            cx,
+        );
+        cx.notify();
     }
 
     fn fetch_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5046,6 +5060,7 @@ impl Workspace {
         let settings = olv_core::Settings {
             theme: colors::current(),
             layout: self.layout,
+            page_rows: (self.page_rows != olv_core::DEFAULT_PAGE_ROWS).then_some(self.page_rows),
         };
         if let Err(e) = settings.save(&self.settings_path) {
             self.info(Level::Warning, format!("{what} changed but not saved: {e}"));
@@ -5828,6 +5843,37 @@ impl Workspace {
                         this.toggle_commit_mode(&ToggleCommitMode, w, cx)
                     })),
             )
+            .child({
+                // How many rows a read shows first, and per Fetch next.
+                let ws = cx.entity().downgrade();
+                let now = self.page_rows;
+                button("page-rows")
+                    .debug_selector(|| "page-rows".into())
+                    .ghost()
+                    .small()
+                    .icon(icons::results())
+                    .label(format!("{} rows", fmt_count(now as u64)))
+                    .dropdown_caret(true)
+                    .tooltip("Rows a read shows first, and per Fetch next")
+                    .dropdown_menu(move |menu, _, cx| {
+                        let mut menu = crate::menu_state::track_menu(menu, cx)
+                            .min_w(px(MENU_MIN_W))
+                            .label("Rows per page");
+                        for n in olv_core::PAGE_ROW_CHOICES {
+                            let ws = ws.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(format!("{} rows", fmt_count(n as u64)))
+                                    .checked(n == now)
+                                    .on_click(move |_, window, cx| {
+                                        let _ = ws.update(cx, |this, cx| {
+                                            this.set_page_rows(n, window, cx)
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    })
+            })
             .when(!running, |d| {
                 d.child(
                     button("run-script")
@@ -7432,7 +7478,7 @@ impl Workspace {
                                             .debug_selector(|| "fetch-next".into())
                                             .ghost()
                                             .xsmall()
-                                            .label(format!("Fetch next {}", fmt_count(PAGE_SIZE as u64)))
+                                            .label(format!("Fetch next {}", fmt_count(self.page_rows as u64)))
                                             .tooltip("Load the next rows of this query (scrolling to the end does it too)")
                                             .on_click(cx.listener(|this, _, w, cx| {
                                                 this.fetch_next(w, cx)

@@ -34,6 +34,24 @@ pub struct Settings {
     pub theme: ThemeChoice,
     #[serde(default)]
     pub layout: LayoutStyle,
+    /// Rows a read shows first, and per "Fetch next". Unset = 500.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_rows: Option<usize>,
+}
+
+/// The page sizes offered in the editor toolbar.
+pub const PAGE_ROW_CHOICES: [usize; 4] = [100, 500, 1_000, 5_000];
+
+/// The page size when none is set.
+pub const DEFAULT_PAGE_ROWS: usize = 500;
+
+impl Settings {
+    /// The page size to use: the saved one if it is sane, else 500.
+    pub fn page_rows(&self) -> usize {
+        self.page_rows
+            .filter(|n| (10..=50_000).contains(n))
+            .unwrap_or(DEFAULT_PAGE_ROWS)
+    }
 }
 
 impl Settings {
@@ -83,6 +101,7 @@ mod tests {
         let s = Settings {
             theme: ThemeChoice::Light,
             layout: LayoutStyle::Islands,
+            page_rows: None,
         };
         s.save(&path).unwrap();
         assert_eq!(
@@ -108,5 +127,28 @@ mod tests {
         let s = Settings::load(&path).unwrap();
         assert_eq!(s.theme, ThemeChoice::Dark);
         assert_eq!(s.layout, LayoutStyle::Sheet);
+        assert_eq!(s.page_rows(), DEFAULT_PAGE_ROWS);
+    }
+
+    #[test]
+    fn page_rows_saves_and_odd_values_fall_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        let s = Settings {
+            page_rows: Some(1_000),
+            ..Settings::default()
+        };
+        s.save(&path).unwrap();
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("page_rows = 1000"));
+        assert_eq!(Settings::load(&path).unwrap().page_rows(), 1_000);
+        for odd in [0, 3, 10_000_000] {
+            let s = Settings {
+                page_rows: Some(odd),
+                ..Settings::default()
+            };
+            assert_eq!(s.page_rows(), DEFAULT_PAGE_ROWS, "{odd}");
+        }
     }
 }

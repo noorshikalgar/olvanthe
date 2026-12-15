@@ -3300,21 +3300,21 @@ fn cancel_mid_stream_keeps_the_rows_so_far(cx: &mut TestAppContext) {
     wait(&mut f, "first page", |w| {
         w.doc.more && !matches!(w.doc.run, RunState::Running { .. })
     });
-    assert_eq!(rows(&f), super::PAGE_SIZE);
+    assert_eq!(rows(&f), olv_core::DEFAULT_PAGE_ROWS);
     click(&mut f, "fetch-all");
     for _ in 0..400 {
-        if rows(&f) > super::PAGE_SIZE {
+        if rows(&f) > olv_core::DEFAULT_PAGE_ROWS {
             break;
         }
         f.cx.executor().advance_clock(crate::io::TICK);
         f.cx.run_until_parked();
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(rows(&f) > super::PAGE_SIZE, "rows streamed in");
+    assert!(rows(&f) > olv_core::DEFAULT_PAGE_ROWS, "rows streamed in");
     click(&mut f, "cancel");
     wait(&mut f, "stopped", finished);
     let kept = rows(&f);
-    assert!(kept > super::PAGE_SIZE, "the rows so far stay");
+    assert!(kept > olv_core::DEFAULT_PAGE_ROWS, "the rows so far stay");
     f.ws.read_with(&f.cx, |w, cx| {
         assert!(!w.can_fetch_more(cx), "a cancel ends the query")
     });
@@ -3440,7 +3440,7 @@ fn export_after_cancel_saves_what_is_shown(cx: &mut TestAppContext) {
     });
     click(&mut f, "fetch-all");
     for _ in 0..400 {
-        if rows(&f) > super::PAGE_SIZE {
+        if rows(&f) > olv_core::DEFAULT_PAGE_ROWS {
             break;
         }
         f.cx.executor().advance_clock(crate::io::TICK);
@@ -3604,6 +3604,37 @@ fn idle(w: &Workspace) -> bool {
 /// A read shows its first page and stops there; the footer says more
 /// waits and offers Fetch next / Fetch all; scrolling near the end loads
 /// the next page; Fetch all loads the rest; Export knows it was partial.
+/// The toolbar's rows picker: 100 rows per page, on the next read and on
+/// Fetch next, and it is remembered.
+#[gpui::test]
+fn the_rows_picker_sets_the_page_size(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let _log = use_pager(&mut f);
+    click(&mut f, "page-rows");
+    // Choices: 100, 500, 1,000, 5,000; the first is 100.
+    f.cx.simulate_keystrokes("down enter");
+    f.cx.run_until_parked();
+    f.ws.read_with(&f.cx, |w, _| assert_eq!(w.page_rows, 100));
+    let path = f.ws.read_with(&f.cx, |w, _| w.settings_path.clone());
+    assert_eq!(
+        olv_core::Settings::load(&path).unwrap().page_rows(),
+        100,
+        "saved"
+    );
+
+    set_sql(&mut f, "select n from big;");
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "first page", |w| idle(w) && w.doc.more);
+    assert_eq!(rows(&f), 100);
+    click(&mut f, "fetch-next");
+    wait(
+        &mut f,
+        "second page",
+        |w| matches!(&w.doc.run, RunState::Done(s) if s.rows == 200),
+    );
+    assert_eq!(rows(&f), 200);
+}
+
 #[gpui::test]
 fn reads_come_a_page_at_a_time(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
@@ -3611,7 +3642,7 @@ fn reads_come_a_page_at_a_time(cx: &mut TestAppContext) {
     set_sql(&mut f, "select n from big;");
     f.cx.simulate_keystrokes("ctrl-enter");
     wait(&mut f, "first page", |w| idle(w) && w.doc.more);
-    assert_eq!(rows(&f), super::PAGE_SIZE);
+    assert_eq!(rows(&f), olv_core::DEFAULT_PAGE_ROWS);
     f.ws.read_with(&f.cx, |w, cx| {
         assert!(w.can_fetch_more(cx));
         assert!(w.result_is_partial(), "Export offers all rows too");
@@ -3681,7 +3712,7 @@ fn a_paused_query_is_closed_when_left(cx: &mut TestAppContext) {
     wait(&mut f, "closed", |w| !w.doc.more);
     f.cx.run_until_parked();
     std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(rows(&f), super::PAGE_SIZE, "the rows shown stay");
+    assert_eq!(rows(&f), olv_core::DEFAULT_PAGE_ROWS, "the rows shown stay");
     assert!(log.lock().unwrap().contains(&"close".to_string()));
     f.ws.read_with(&f.cx, |w, cx| {
         assert!(!w.can_fetch_more(cx));
