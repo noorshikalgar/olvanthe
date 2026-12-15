@@ -17,8 +17,8 @@ use olv_drivers::{ColumnInfo, TableDetail, TableKind, TableRef};
 use uuid::Uuid;
 
 use super::{
-    button, colors, connection_menu, engine_short, env_dot, icons, mod_key, small_text, table_key, ts,
-    ConnState, Detail, Level, NewConnection, PaletteClose, PaletteDown, PaletteRun, PaletteUp,
+    button, colors, connection_menu, engine_short, env_dot, icons, mod_key, small_text, table_key,
+    ts, ConnState, Detail, Level, NewConnection, PaletteClose, PaletteDown, PaletteRun, PaletteUp,
     TableKey, Workspace,
 };
 
@@ -709,9 +709,9 @@ impl Workspace {
                             .icon(icons::plus())
                             .label("New connection")
                             .tooltip(format!("New connection ({}+N)", mod_key()))
-                            .on_click(cx.listener(|this, _, w, cx| {
-                                this.open_conn_form(None, w, cx)
-                            })),
+                            .on_click(
+                                cx.listener(|this, _, w, cx| this.open_conn_form(None, w, cx)),
+                            ),
                     ),
             );
         }
@@ -956,10 +956,7 @@ impl Workspace {
                             c.data_type.to_lowercase(),
                             if c.primary_key { ", primary key" } else { "" }
                         );
-                        move |window, cx| {
-                            crate::menu_state::Tip::new(tip.clone())
-                                .build(window, cx)
-                        }
+                        move |window, cx| crate::menu_state::Tip::new(tip.clone()).build(window, cx)
                     })
                     .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                         if ev.click_count() >= 2 {
@@ -967,7 +964,8 @@ impl Workspace {
                         }
                     }))
                     .context_menu(move |menu, _, cx| {
-                        let menu = crate::menu_state::track_menu(menu, cx).min_w(px(super::MENU_MIN_W));
+                        let menu =
+                            crate::menu_state::track_menu(menu, cx).min_w(px(super::MENU_MIN_W));
                         let (a, b) = (ws.clone(), ws.clone());
                         let (x, y) = (n2.clone(), n2.clone());
                         menu.item(
@@ -1085,8 +1083,7 @@ impl Workspace {
                                 .child(fact),
                         )
                         .tooltip(move |window, cx| {
-                            crate::menu_state::Tip::new(tip.clone())
-                                .build(window, cx)
+                            crate::menu_state::Tip::new(tip.clone()).build(window, cx)
                         }),
                 );
             }

@@ -227,7 +227,11 @@ impl PgSession {
     }
 
     /// After a page: pause the query when rows are left, else end it.
-    async fn settle_page(&mut self, result: Result<(), DriverError>, summary: &mut Summary) -> Result<(), DriverError> {
+    async fn settle_page(
+        &mut self,
+        result: Result<(), DriverError>,
+        summary: &mut Summary,
+    ) -> Result<(), DriverError> {
         match result {
             Ok(()) if summary.more && !summary.stopped_early => Ok(()),
             Ok(()) => {
@@ -242,7 +246,6 @@ impl PgSession {
         }
     }
 }
-
 
 #[async_trait]
 impl Session for PgSession {
@@ -405,7 +408,10 @@ impl Session for PgSession {
             "RELEASE SAVEPOINT olv_probe"
         };
         let declare = format!("{open};\nDECLARE {CURSOR} NO SCROLL CURSOR FOR\n");
-        let batch = format!("{declare}{sql}\n;\nFETCH {chunk} FROM {CURSOR}", chunk = page.clamp(1, FETCH_CHUNK));
+        let batch = format!(
+            "{declare}{sql}\n;\nFETCH {chunk} FROM {CURSOR}",
+            chunk = page.clamp(1, FETCH_CHUNK)
+        );
         self.paged = Some(Paged {
             types: Some(types.clone()),
             own_tx,
@@ -655,7 +661,11 @@ fn tables_sql(partitions_known: bool) -> String {
          from pg_class c join pg_namespace n on n.oid = c.relnamespace \
          where c.relkind in ('r', 'p', 'v', 'm', 'f') {RELS} {part} \
          order by 1, 2",
-        part = if partitions_known { "and not c.relispartition" } else { "" },
+        part = if partitions_known {
+            "and not c.relispartition"
+        } else {
+            ""
+        },
     )
 }
 
@@ -670,7 +680,11 @@ fn columns_sql(partitions_known: bool) -> String {
          where a.attnum > 0 and not a.attisdropped \
            and c.relkind in ('r', 'p', 'v', 'm', 'f') {RELS} {part} \
          order by n.nspname, c.relname, a.attnum",
-        part = if partitions_known { "and not c.relispartition" } else { "" },
+        part = if partitions_known {
+            "and not c.relispartition"
+        } else {
+            ""
+        },
     )
 }
 
@@ -924,13 +938,20 @@ mod tests {
 
         // A small result is simply done.
         let mut sink = CollectSink::default();
-        let sum = s.execute_paged("select 1 as a", 500, &mut sink).await.unwrap();
+        let sum = s
+            .execute_paged("select 1 as a", 500, &mut sink)
+            .await
+            .unwrap();
         assert_eq!((sum.rows, sum.more), (1, false));
 
         // A page bigger than one FETCH chunk.
         let mut sink = CollectSink::default();
         let sum = s
-            .execute_paged("select g from generate_series(1, 30000) g", 25_000, &mut sink)
+            .execute_paged(
+                "select g from generate_series(1, 30000) g",
+                25_000,
+                &mut sink,
+            )
             .await
             .unwrap();
         assert_eq!((sum.rows, sum.more), (25_000, true));
@@ -943,7 +964,11 @@ mod tests {
         s.execute("select now() = statement_timestamp()", &mut other)
             .await
             .unwrap();
-        assert_eq!(other.rows[0][0], Value::Bool(true), "no transaction left open");
+        assert_eq!(
+            other.rows[0][0],
+            Value::Bool(true),
+            "no transaction left open"
+        );
 
         // Errors point into the user's statement, not the DECLARE.
         let mut sink = CollectSink::default();
@@ -960,7 +985,10 @@ mod tests {
 
         // Writes and other statements run plainly.
         let mut sink = CollectSink::default();
-        let sum = s.execute_paged("show server_version", 500, &mut sink).await.unwrap();
+        let sum = s
+            .execute_paged("show server_version", 500, &mut sink)
+            .await
+            .unwrap();
         assert!(!sum.more);
 
         // Inside the user's transaction: the transaction stays open.
@@ -994,7 +1022,11 @@ mod tests {
         for delay in [5u64, 40, 120] {
             let mut sink = CollectSink::default();
             let sum = s
-                .execute_paged("select g, repeat('x', 200) from generate_series(1, 5000000) g", 500, &mut sink)
+                .execute_paged(
+                    "select g, repeat('x', 200) from generate_series(1, 5000000) g",
+                    500,
+                    &mut sink,
+                )
                 .await
                 .unwrap();
             assert!(sum.more);

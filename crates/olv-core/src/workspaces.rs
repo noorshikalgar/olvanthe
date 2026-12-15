@@ -213,7 +213,8 @@ impl Workspaces {
     }
 
     fn save(&self) -> Result<(), WorkspaceError> {
-        let text = toml::to_string_pretty(&self.file).map_err(|e| WorkspaceError::Io(e.to_string()))?;
+        let text =
+            toml::to_string_pretty(&self.file).map_err(|e| WorkspaceError::Io(e.to_string()))?;
         fs::create_dir_all(&self.root).map_err(|e| WorkspaceError::Io(e.to_string()))?;
         fs::write(self.root.join("workspaces.toml"), text)
             .map_err(|e| WorkspaceError::Io(e.to_string()))
@@ -242,10 +243,18 @@ mod tests {
         let mut ws = Workspaces::load(dir.path());
         let acme = ws.create("Client Acme").unwrap();
         assert!(ws.dir(&acme.id).is_dir());
-        assert_eq!(ws.create(" client acme ").unwrap_err(), WorkspaceError::NameTaken("client acme".into()));
+        assert_eq!(
+            ws.create(" client acme ").unwrap_err(),
+            WorkspaceError::NameTaken("client acme".into())
+        );
         assert_eq!(ws.create("  ").unwrap_err(), WorkspaceError::EmptyName);
-        assert_eq!(ws.create(&"n".repeat(61)).unwrap_err(), WorkspaceError::NameTooLong);
-        let jp = ws.create(&"日本".repeat(30)).expect("60 characters, not bytes");
+        assert_eq!(
+            ws.create(&"n".repeat(61)).unwrap_err(),
+            WorkspaceError::NameTooLong
+        );
+        let jp = ws
+            .create(&"日本".repeat(30))
+            .expect("60 characters, not bytes");
         ws.remove(&jp.id).unwrap();
 
         let mut store = ConnectionStore::load(ws.connections_path(&acme.id)).unwrap();
@@ -261,7 +270,10 @@ mod tests {
         assert_eq!(ws2.current().name, "Acme");
         assert_eq!(ws2.all()[0].name, "Home");
 
-        assert_eq!(ws.remove(DEFAULT_WORKSPACE).unwrap_err(), WorkspaceError::KeepDefault);
+        assert_eq!(
+            ws.remove(DEFAULT_WORKSPACE).unwrap_err(),
+            WorkspaceError::KeepDefault
+        );
         ws.remove(&acme.id).unwrap();
         assert!(!ws.dir(&acme.id).exists(), "its folder is gone");
         assert!(ws.current().is_default(), "back on the default one");

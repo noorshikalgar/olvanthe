@@ -59,7 +59,10 @@ fn setup(cx: &mut TestAppContext, env: Environment) -> Fixture {
 
 /// Runs the UI until `done` holds, letting the Tokio runtime work in between.
 fn wait(f: &mut Fixture, what: &str, done: impl Fn(&Workspace) -> bool) {
-    for _ in 0..20 {
+    // Real time, not a count: with every test running at once a worker
+    // thread can take a while to get the CPU.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
         // The UI checks Tokio's results on a timer, and test timers run on a
         // fake clock: move it one tick, then let the UI catch up.
         f.cx.executor().advance_clock(crate::io::TICK);
@@ -2859,7 +2862,7 @@ fn layout_buttons_work_over_a_terminal(cx: &mut TestAppContext) {
     click(&mut f, "layout-right");
     f.ws.read_with(&f.cx, |w, _| {
         assert!(!w.show_side, "sidebar hidden from a terminal tab");
-        assert!(!w.show_output, "results hidden from a terminal tab");
+        assert!(w.output_shown(), "results shown under a terminal tab");
         assert!(!w.show_details, "details button is off outside SQL tabs");
     });
 }
@@ -2894,10 +2897,16 @@ fn workspaces_keep_their_own_connections_and_tabs(cx: &mut TestAppContext) {
     assert!(!on_screen(&mut f, "workspace-dialog"), "Enter creates it");
     assert_eq!(ws_current(&f).name, "Client Acme");
     f.ws.read_with(&f.cx, |w, cx| {
-        assert!(w.store.all().is_empty(), "a new workspace has no connections");
+        assert!(
+            w.store.all().is_empty(),
+            "a new workspace has no connections"
+        );
         assert!(w.doc.active.is_none());
         let text = w.doc.editor.read(cx).value().to_string();
-        assert!(!text.contains("'home'"), "the other workspace's tab is not here");
+        assert!(
+            !text.contains("'home'"),
+            "the other workspace's tab is not here"
+        );
     });
     click(&mut f, "tree-new-conn");
     assert!(
@@ -2908,7 +2917,9 @@ fn workspaces_keep_their_own_connections_and_tabs(cx: &mut TestAppContext) {
 
     // Back home: connection and tab are there again.
     f.cx.update(|window, cx| {
-        f.ws.update(cx, |w, cx| w.request_switch_workspace("default", window, cx))
+        f.ws.update(cx, |w, cx| {
+            w.request_switch_workspace("default", window, cx)
+        })
     });
     assert!(ws_current(&f).is_default());
     wait(&mut f, "home connection", |w| !w.doc.tables.is_empty());
@@ -2930,7 +2941,9 @@ fn workspaces_keep_their_own_connections_and_tabs(cx: &mut TestAppContext) {
 
     // Rename the default one.
     f.cx.update(|window, cx| {
-        f.ws.update(cx, |w, cx| w.open_workspace_form(Some("default".into()), window, cx))
+        f.ws.update(cx, |w, cx| {
+            w.open_workspace_form(Some("default".into()), window, cx)
+        })
     });
     f.cx.simulate_keystrokes("ctrl-a");
     f.cx.simulate_input("Home lab");
@@ -2961,13 +2974,15 @@ fn deleting_a_workspace_asks_and_goes_home(cx: &mut TestAppContext) {
 #[gpui::test]
 fn switching_with_a_terminal_open_asks_first(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
-    let id = f.ws.update(&mut f.cx, |w, _| w.workspaces.create("Other").unwrap().id);
+    let id =
+        f.ws.update(&mut f.cx, |w, _| w.workspaces.create("Other").unwrap().id);
     let _t = open_cmd(&mut f);
     f.cx.update(|window, cx| {
         f.ws.update(cx, |w, cx| w.request_switch_workspace(&id, window, cx))
     });
     assert!(on_screen(&mut f, "confirm-dialog"));
-    let msg = f.ws.read_with(&f.cx, |w, _| w.confirm.as_ref().unwrap().message.clone());
+    let msg =
+        f.ws.read_with(&f.cx, |w, _| w.confirm.as_ref().unwrap().message.clone());
     assert!(msg.contains("closes 1 terminal"), "{msg}");
     click(&mut f, "confirm-no");
     assert!(ws_current(&f).is_default(), "Cancel stays");
@@ -2978,7 +2993,9 @@ fn switching_with_a_terminal_open_asks_first(cx: &mut TestAppContext) {
     assert_eq!(ws_current(&f).name, "Other");
     f.ws.read_with(&f.cx, |w, _| {
         assert!(
-            !w.tabs.iter().any(|t| matches!(t, super::MainTab::Terminal(_))),
+            !w.tabs
+                .iter()
+                .any(|t| matches!(t, super::MainTab::Terminal(_))),
             "the terminal closed with the old workspace"
         );
     });
@@ -2990,19 +3007,24 @@ fn switching_with_a_terminal_open_asks_first(cx: &mut TestAppContext) {
 fn switching_during_a_query_asks_and_drops_its_result(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
     wait(&mut f, "tables", |w| !w.doc.tables.is_empty());
-    let id = f.ws.update(&mut f.cx, |w, _| w.workspaces.create("Other").unwrap().id);
+    let id =
+        f.ws.update(&mut f.cx, |w, _| w.workspaces.create("Other").unwrap().id);
     set_sql(
         &mut f,
         "with recursive c(x) as (select 1 union all select x + 1 from c where x < 30000000) select count(*) from c;",
     );
     f.cx.simulate_keystrokes("ctrl-enter");
     f.ws.read_with(&f.cx, |w, _| {
-        assert!(matches!(w.doc.run, RunState::Running { .. }), "the query is running")
+        assert!(
+            matches!(w.doc.run, RunState::Running { .. }),
+            "the query is running"
+        )
     });
     f.cx.update(|window, cx| {
         f.ws.update(cx, |w, cx| w.request_switch_workspace(&id, window, cx))
     });
-    let msg = f.ws.read_with(&f.cx, |w, _| w.confirm.as_ref().unwrap().message.clone());
+    let msg =
+        f.ws.read_with(&f.cx, |w, _| w.confirm.as_ref().unwrap().message.clone());
     assert!(msg.contains("stops 1 running query"), "{msg}");
     click(&mut f, "confirm-yes");
     assert_eq!(ws_current(&f).name, "Other");
@@ -3013,7 +3035,10 @@ fn switching_during_a_query_asks_and_drops_its_result(cx: &mut TestAppContext) {
         std::thread::sleep(Duration::from_millis(20));
     }
     f.ws.read_with(&f.cx, |w, cx| {
-        assert!(matches!(w.doc.run, RunState::Idle), "no result from the old workspace");
+        assert!(
+            matches!(w.doc.run, RunState::Idle),
+            "no result from the old workspace"
+        );
         assert!(w.doc.table.read(cx).delegate().result.rows.is_empty());
     });
 }
@@ -3023,7 +3048,7 @@ fn switching_during_a_query_asks_and_drops_its_result(cx: &mut TestAppContext) {
 #[test]
 fn a_table_list_that_never_comes_gives_up_and_cancels() {
     use olv_drivers::{
-        Capabilities, CancelHandle, ColumnRef, DriverError, ResultSink, Session, Summary,
+        CancelHandle, Capabilities, ColumnRef, DriverError, ResultSink, Session, Summary,
         TableDetail, TableRef,
     };
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -3031,18 +3056,33 @@ fn a_table_list_that_never_comes_gives_up_and_cancels() {
     #[async_trait::async_trait]
     impl Session for Hang {
         fn capabilities(&self) -> Capabilities {
-            Capabilities { transactions: false, cancel: true, explain: false, schemas: true }
+            Capabilities {
+                transactions: false,
+                cancel: true,
+                explain: false,
+                schemas: true,
+            }
         }
-        async fn execute(&mut self, _: &str, _: &mut dyn ResultSink) -> Result<Summary, DriverError> {
+        async fn execute(
+            &mut self,
+            _: &str,
+            _: &mut dyn ResultSink,
+        ) -> Result<Summary, DriverError> {
             std::future::pending().await
         }
         fn cancel_handle(&self) -> CancelHandle {
             let flag = self.0.clone();
             CancelHandle::new(move || flag.store(true, Ordering::SeqCst))
         }
-        async fn begin(&mut self) -> Result<(), DriverError> { Ok(()) }
-        async fn commit(&mut self) -> Result<(), DriverError> { Ok(()) }
-        async fn rollback(&mut self) -> Result<(), DriverError> { Ok(()) }
+        async fn begin(&mut self) -> Result<(), DriverError> {
+            Ok(())
+        }
+        async fn commit(&mut self) -> Result<(), DriverError> {
+            Ok(())
+        }
+        async fn rollback(&mut self) -> Result<(), DriverError> {
+            Ok(())
+        }
         async fn list_tables(&mut self) -> Result<Vec<TableRef>, DriverError> {
             std::future::pending().await
         }
@@ -3052,17 +3092,29 @@ fn a_table_list_that_never_comes_gives_up_and_cancels() {
         async fn list_columns(&mut self) -> Result<Vec<ColumnRef>, DriverError> {
             std::future::pending().await
         }
-        async fn server_version(&mut self) -> Result<String, DriverError> { Ok("x".into()) }
+        async fn server_version(&mut self) -> Result<String, DriverError> {
+            Ok("x".into())
+        }
     }
     let cancelled = Arc::new(AtomicBool::new(false));
     let mut s = Hang(cancelled.clone());
     let cancel = s.cancel_handle();
-    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
-    let got = rt.block_on(super::load_schema(&mut s, &cancel, Duration::from_millis(50)));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let got = rt.block_on(super::load_schema(
+        &mut s,
+        &cancel,
+        Duration::from_millis(50),
+    ));
     let why = got.unwrap_err();
     assert!(why.contains("table list did not arrive"), "{why}");
     assert!(why.contains("VPN or firewall"), "{why}");
-    assert!(cancelled.load(Ordering::SeqCst), "the stuck query is cancelled");
+    assert!(
+        cancelled.load(Ordering::SeqCst),
+        "the stuck query is cancelled"
+    );
 }
 
 /// Rows that streamed in before a cancel stay on screen.
@@ -3075,7 +3127,9 @@ fn cancel_mid_stream_keeps_the_rows_so_far(cx: &mut TestAppContext) {
     );
     // The first page comes and the query pauses; Fetch all streams on.
     click(&mut f, "run");
-    wait(&mut f, "first page", |w| w.doc.more && !matches!(w.doc.run, RunState::Running { .. }));
+    wait(&mut f, "first page", |w| {
+        w.doc.more && !matches!(w.doc.run, RunState::Running { .. })
+    });
     assert_eq!(rows(&f), super::PAGE_SIZE);
     click(&mut f, "fetch-all");
     for _ in 0..400 {
@@ -3091,9 +3145,13 @@ fn cancel_mid_stream_keeps_the_rows_so_far(cx: &mut TestAppContext) {
     wait(&mut f, "stopped", finished);
     let kept = rows(&f);
     assert!(kept > super::PAGE_SIZE, "the rows so far stay");
-    f.ws.read_with(&f.cx, |w, cx| assert!(!w.can_fetch_more(cx), "a cancel ends the query"));
+    f.ws.read_with(&f.cx, |w, cx| {
+        assert!(!w.can_fetch_more(cx), "a cancel ends the query")
+    });
     f.ws.read_with(&f.cx, |w, _| {
-        assert!(matches!(&w.doc.run, RunState::Failed(e) if e.kind == olv_drivers::ErrorKind::Cancelled));
+        assert!(
+            matches!(&w.doc.run, RunState::Failed(e) if e.kind == olv_drivers::ErrorKind::Cancelled)
+        );
     });
 }
 
@@ -3136,14 +3194,20 @@ fn tooltips_stay_quiet_while_a_menu_is_open(cx: &mut TestAppContext) {
     let a = build(&mut f);
     let b = build(&mut f);
     dismiss(&mut f, &a);
-    assert!(menu_open(), "an older menu closing does not clear a newer one");
+    assert!(
+        menu_open(),
+        "an older menu closing does not clear a newer one"
+    );
     dismiss(&mut f, &b);
     assert!(!menu_open());
 
     let c = build(&mut f);
     drop(c);
     f.cx.update(|_, _| {}); // releases happen when effects flush
-    assert!(!menu_open(), "a menu dropped without a dismiss is closed too");
+    assert!(
+        !menu_open(),
+        "a menu dropped without a dismiss is closed too"
+    );
 }
 
 /// Export saves the rows in the grid, from memory: what you see is what
@@ -3155,7 +3219,9 @@ fn export_saves_the_loaded_rows_without_running_again(cx: &mut TestAppContext) {
     set_sql(&mut f, "select id, name from items order by id;");
     f.cx.simulate_keystrokes("ctrl-enter");
     wait(&mut f, "rows", finished);
-    f.ws.read_with(&f.cx, |w, _| assert!(!w.result_is_partial(), "all rows came"));
+    f.ws.read_with(&f.cx, |w, _| {
+        assert!(!w.result_is_partial(), "all rows came")
+    });
     {
         let conn = rusqlite::Connection::open(&f.db).unwrap();
         conn.execute("delete from items where id = 1", []).unwrap();
@@ -3164,7 +3230,9 @@ fn export_saves_the_loaded_rows_without_running_again(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("loaded.csv");
     let path = out.clone();
-    f.ws.update(&mut f.cx, |w, cx| w.start_loaded_export(ExportKind::Csv, path, cx));
+    f.ws.update(&mut f.cx, |w, cx| {
+        w.start_loaded_export(ExportKind::Csv, path, cx)
+    });
     wait(&mut f, "export", export_done);
     assert_eq!(
         std::fs::read_to_string(&out).unwrap(),
@@ -3176,7 +3244,9 @@ fn export_saves_the_loaded_rows_without_running_again(cx: &mut TestAppContext) {
     // JSON and SQL come out the same way as the streamed export.
     let sql_out = dir.path().join("loaded.sql");
     let path = sql_out.clone();
-    f.ws.update(&mut f.cx, |w, cx| w.start_loaded_export(ExportKind::Sql, path, cx));
+    f.ws.update(&mut f.cx, |w, cx| {
+        w.start_loaded_export(ExportKind::Sql, path, cx)
+    });
     wait(&mut f, "sql export", export_done);
     assert!(std::fs::read_to_string(&sql_out)
         .unwrap()
@@ -3195,7 +3265,9 @@ fn export_after_cancel_saves_what_is_shown(cx: &mut TestAppContext) {
         "with recursive c(x) as (select 1 union all select x + 1 from c where x < 2000000000) select x from c;",
     );
     click(&mut f, "run");
-    wait(&mut f, "first page", |w| w.doc.more && !matches!(w.doc.run, RunState::Running { .. }));
+    wait(&mut f, "first page", |w| {
+        w.doc.more && !matches!(w.doc.run, RunState::Running { .. })
+    });
     click(&mut f, "fetch-all");
     for _ in 0..400 {
         if rows(&f) > super::PAGE_SIZE {
@@ -3214,7 +3286,9 @@ fn export_after_cancel_saves_what_is_shown(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("shown.csv");
     let path = out.clone();
-    f.ws.update(&mut f.cx, |w, cx| w.start_loaded_export(ExportKind::Csv, path, cx));
+    f.ws.update(&mut f.cx, |w, cx| {
+        w.start_loaded_export(ExportKind::Csv, path, cx)
+    });
     wait(&mut f, "export", export_done);
     let lines = std::fs::read_to_string(&out).unwrap().lines().count();
     assert_eq!(lines, shown + 1, "header plus exactly the rows shown");
@@ -3253,7 +3327,12 @@ impl Pager {
 #[async_trait::async_trait]
 impl olv_drivers::Session for Pager {
     fn capabilities(&self) -> olv_drivers::Capabilities {
-        olv_drivers::Capabilities { transactions: true, cancel: true, explain: false, schemas: false }
+        olv_drivers::Capabilities {
+            transactions: true,
+            cancel: true,
+            explain: false,
+            schemas: false,
+        }
     }
     async fn execute(
         &mut self,
@@ -3263,7 +3342,10 @@ impl olv_drivers::Session for Pager {
         self.open = false;
         self.log.lock().unwrap().push(format!("execute {sql}"));
         sink.columns(vec![olv_drivers::Column::new("n", "int4")]);
-        Ok(olv_drivers::Summary { rows: 0, ..Default::default() })
+        Ok(olv_drivers::Summary {
+            rows: 0,
+            ..Default::default()
+        })
     }
     async fn execute_paged(
         &mut self,
@@ -3295,10 +3377,18 @@ impl olv_drivers::Session for Pager {
     fn cancel_handle(&self) -> olv_drivers::CancelHandle {
         olv_drivers::CancelHandle::new(|| {})
     }
-    async fn begin(&mut self) -> Result<(), olv_drivers::DriverError> { Ok(()) }
-    async fn commit(&mut self) -> Result<(), olv_drivers::DriverError> { Ok(()) }
-    async fn rollback(&mut self) -> Result<(), olv_drivers::DriverError> { Ok(()) }
-    async fn list_tables(&mut self) -> Result<Vec<olv_drivers::TableRef>, olv_drivers::DriverError> {
+    async fn begin(&mut self) -> Result<(), olv_drivers::DriverError> {
+        Ok(())
+    }
+    async fn commit(&mut self) -> Result<(), olv_drivers::DriverError> {
+        Ok(())
+    }
+    async fn rollback(&mut self) -> Result<(), olv_drivers::DriverError> {
+        Ok(())
+    }
+    async fn list_tables(
+        &mut self,
+    ) -> Result<Vec<olv_drivers::TableRef>, olv_drivers::DriverError> {
         Ok(Vec::new())
     }
     async fn describe_table(
@@ -3307,7 +3397,9 @@ impl olv_drivers::Session for Pager {
     ) -> Result<olv_drivers::TableDetail, olv_drivers::DriverError> {
         Ok(Default::default())
     }
-    async fn list_columns(&mut self) -> Result<Vec<olv_drivers::ColumnRef>, olv_drivers::DriverError> {
+    async fn list_columns(
+        &mut self,
+    ) -> Result<Vec<olv_drivers::ColumnRef>, olv_drivers::DriverError> {
         Ok(Vec::new())
     }
     async fn server_version(&mut self) -> Result<String, olv_drivers::DriverError> {
@@ -3317,9 +3409,16 @@ impl olv_drivers::Session for Pager {
 
 /// Puts a paging server behind the connected tab; returns its call log.
 fn use_pager(f: &mut Fixture) -> Arc<std::sync::Mutex<Vec<String>>> {
-    wait(f, "connected", |w| matches!(w.doc.conn, ConnState::Connected { .. }));
+    wait(f, "connected", |w| {
+        matches!(w.doc.conn, ConnState::Connected { .. })
+    });
     let log = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let pager = Pager { total: 1234, next: 0, open: false, log: log.clone() };
+    let pager = Pager {
+        total: 1234,
+        next: 0,
+        open: false,
+        log: log.clone(),
+    };
     let session = f.ws.read_with(&f.cx, |w, _| match &w.doc.conn {
         ConnState::Connected { session, .. } => session.clone(),
         _ => unreachable!(),
@@ -3346,12 +3445,19 @@ fn reads_come_a_page_at_a_time(cx: &mut TestAppContext) {
     f.ws.read_with(&f.cx, |w, cx| {
         assert!(w.can_fetch_more(cx));
         assert!(w.result_is_partial(), "Export offers all rows too");
-        assert!(w.doc.table.read(cx).delegate().has_more, "scrolling can load more");
+        assert!(
+            w.doc.table.read(cx).delegate().has_more,
+            "scrolling can load more"
+        );
     });
 
     // Fetch next: one more page.
     click(&mut f, "fetch-next");
-    wait(&mut f, "second page", |w| matches!(&w.doc.run, RunState::Done(s) if s.rows == 1000));
+    wait(
+        &mut f,
+        "second page",
+        |w| matches!(&w.doc.run, RunState::Done(s) if s.rows == 1000),
+    );
     assert_eq!(rows(&f), 1000);
 
     // Scrolling near the end asks the grid for more: same as Fetch next.
@@ -3383,7 +3489,10 @@ fn reads_come_a_page_at_a_time(cx: &mut TestAppContext) {
     click(&mut f, "fetch-all");
     wait(&mut f, "all", |w| idle(w) && !w.doc.more);
     assert_eq!(rows(&f), 1234);
-    assert_eq!(log.lock().unwrap().last().unwrap(), &format!("fetch {}", 200_000 - 500));
+    assert_eq!(
+        log.lock().unwrap().last().unwrap(),
+        &format!("fetch {}", 200_000 - 500)
+    );
 }
 
 /// A paused query is closed by itself after ten idle minutes (a new run,
@@ -3397,7 +3506,8 @@ fn a_paused_query_is_closed_when_left(cx: &mut TestAppContext) {
     wait(&mut f, "first page", |w| idle(w) && w.doc.more);
 
     // Ten idle minutes: closed, with a word in Messages.
-    f.cx.executor().advance_clock(super::PAGE_IDLE + Duration::from_secs(1));
+    f.cx.executor()
+        .advance_clock(super::PAGE_IDLE + Duration::from_secs(1));
     wait(&mut f, "closed", |w| !w.doc.more);
     f.cx.run_until_parked();
     std::thread::sleep(Duration::from_millis(50));
@@ -3414,10 +3524,17 @@ fn a_paused_query_is_closed_when_left(cx: &mut TestAppContext) {
     wait(&mut f, "first page", |w| idle(w) && w.doc.more);
     f.cx.executor().advance_clock(super::PAGE_IDLE / 2);
     click(&mut f, "fetch-next");
-    wait(&mut f, "page", |w| matches!(&w.doc.run, RunState::Done(s) if s.rows == 1000));
-    f.cx.executor().advance_clock(super::PAGE_IDLE / 2 + Duration::from_secs(5));
+    wait(
+        &mut f,
+        "page",
+        |w| matches!(&w.doc.run, RunState::Done(s) if s.rows == 1000),
+    );
+    f.cx.executor()
+        .advance_clock(super::PAGE_IDLE / 2 + Duration::from_secs(5));
     f.cx.run_until_parked();
-    f.ws.read_with(&f.cx, |w, _| assert!(w.doc.more, "still open: the clock restarted"));
+    f.ws.read_with(&f.cx, |w, _| {
+        assert!(w.doc.more, "still open: the clock restarted")
+    });
 }
 
 /// The workspace menu scrolls to the one in use only when it would be out
@@ -3429,4 +3546,196 @@ fn workspace_menu_scrolls_only_for_a_hidden_row() {
     assert!(!below_fold(5, 450.), "a short list opens still");
     assert!(below_fold(30, 450.), "row 31 needs the scroll");
     assert!(below_fold(8, 300.), "a small window scrolls sooner");
+}
+
+// ---- database shells --------------------------------------------------------
+
+fn fake_psql(name: &str) -> Option<std::path::PathBuf> {
+    (name == "psql").then(|| "olv-test-no-such-psql".into())
+}
+
+fn open_cli(f: &mut Fixture, id: uuid::Uuid) {
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_cli_for(id, window, cx)));
+}
+
+fn shell_tabs(w: &Workspace) -> Vec<String> {
+    w.term_info
+        .iter()
+        .filter(|(_, i)| matches!(i.origin, super::TermOrigin::Cli(_)))
+        .map(|(_, i)| format!("{}", i.tunnel.is_some()))
+        .collect()
+}
+
+/// A direct connection opens psql at once, with no tunnel.
+#[gpui::test]
+fn db_shell_opens_direct(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let mut db = ConnectionConfig::new("direct pg", olv_core::Engine::Postgres);
+    db.host = Some("db.example".into());
+    let id = db.id;
+    f.ws.update(&mut f.cx, |w, _| {
+        w.find_cli = fake_psql;
+        w.store.upsert(db).unwrap();
+    });
+    open_cli(&mut f, id);
+    f.ws.read_with(&f.cx, |w, cx| {
+        assert_eq!(shell_tabs(w), ["false"]);
+        let Some(super::MainTab::Terminal(t)) = w.tabs.last() else {
+            panic!("no shell tab")
+        };
+        // Named for the database, and the program can't rename it.
+        assert_eq!(t.read(cx).title, "direct pg · psql");
+        assert!(t.read(cx).keep_title);
+    });
+}
+
+/// Through an SSH host the shell waits for the tunnel; when the host can't
+/// be reached it says so and opens nothing (no psql straight at the host).
+#[gpui::test]
+fn db_shell_goes_through_its_ssh_host(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let mut host = ConnectionConfig::ssh("closed bastion", "127.0.0.1", "ops");
+    host.port = Some(1); // nothing listens: refused at once
+    let mut db = ConnectionConfig::new("behind", olv_core::Engine::Postgres);
+    db.host = Some("localhost".into());
+    db.via = Some(host.id);
+    let id = db.id;
+    f.ws.update(&mut f.cx, |w, _| {
+        w.find_cli = fake_psql;
+        w.secrets = Arc::new(MemorySecrets::default());
+        w.store.upsert(host).unwrap();
+        w.store.upsert(db).unwrap();
+    });
+    open_cli(&mut f, id);
+    f.ws.read_with(&f.cx, |w, _| {
+        assert!(shell_tabs(w).is_empty(), "no shell before the tunnel is up");
+        assert!(w
+            .doc
+            .messages
+            .iter()
+            .any(|m| m.text.contains("opening the SSH tunnel via closed bastion")));
+    });
+    for _ in 0..300 {
+        f.cx.executor().advance_clock(crate::io::TICK);
+        f.cx.run_until_parked();
+        if f.ws.read_with(&f.cx, |w, _| w.doc.messages.len() > 1) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    f.ws.read_with(&f.cx, |w, _| {
+        assert!(shell_tabs(w).is_empty(), "nothing opened");
+        let last = &w.doc.messages.last().unwrap().text;
+        assert!(w.doc.messages.len() > 1, "the failure is said");
+        assert!(!last.contains("opening the SSH tunnel"), "{last}");
+    });
+}
+
+/// A connection whose SSH host was deleted says so instead of opening.
+#[gpui::test]
+fn db_shell_without_its_ssh_host_says_so(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let mut db = ConnectionConfig::new("orphan", olv_core::Engine::Postgres);
+    db.via = Some(uuid::Uuid::new_v4());
+    let id = db.id;
+    f.ws.update(&mut f.cx, |w, _| {
+        w.find_cli = fake_psql;
+        w.store.upsert(db).unwrap();
+    });
+    open_cli(&mut f, id);
+    f.ws.read_with(&f.cx, |w, _| {
+        assert!(shell_tabs(w).is_empty());
+        assert!(w
+            .doc
+            .messages
+            .iter()
+            .any(|m| m.text.contains("its SSH host was deleted")));
+    });
+}
+
+/// Times read at a glance: no "107544 ms".
+#[test]
+fn times_are_said_in_the_unit_that_fits() {
+    use super::took;
+    let ms = Duration::from_millis;
+    assert_eq!(took(ms(0)), "0 ms");
+    assert_eq!(took(ms(981)), "981 ms");
+    assert_eq!(took(ms(1_677)), "1.7 s");
+    assert_eq!(took(ms(59_949)), "59.9 s");
+    assert_eq!(took(ms(107_544)), "1 min 47 s");
+    assert_eq!(took(ms(3_599_999)), "59 min 59 s");
+    assert_eq!(took(ms(7_500_000)), "2 h 5 min");
+}
+
+/// A terminal tab gets the full height: the results panel (the SQL tab's)
+/// hides while it is in front, comes back on the layout button, and the SQL
+/// tab keeps its own setting.
+#[gpui::test]
+fn terminal_tab_gets_the_full_height(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let shown = |f: &Fixture| f.ws.read_with(&f.cx, |w, _| w.output_shown());
+    assert!(shown(&f));
+    let _t = open_cmd(&mut f);
+    assert!(!shown(&f), "hidden under a terminal");
+    assert!(!on_screen(&mut f, "hide-output"));
+    click(&mut f, "layout-bottom");
+    assert!(shown(&f), "the layout button brings it back");
+    click(&mut f, "layout-bottom");
+    assert!(!shown(&f));
+    f.ws.update_in(&mut f.cx, |w, window, cx| w.activate_tab(0, window, cx));
+    assert!(shown(&f), "the SQL tab keeps its panel");
+    assert!(show_output(&f));
+}
+
+/// A tall saved results panel in a short window still shows its footer
+/// (rows and time) instead of running off the bottom.
+#[gpui::test]
+fn a_tall_results_panel_fits_a_short_window(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    // Saved in a taller window: as tall as this whole window.
+    let tall = f32::from(f.cx.update(|w, _| w.viewport_size()).height);
+    f.ws.update(&mut f.cx, |w, _| w.output_height = tall);
+    set_sql(&mut f, "select * from items;");
+    click(&mut f, "run");
+    wait(&mut f, "ran", finished);
+    let view = f.cx.update(|w, _| w.viewport_size());
+    let footer = f.cx.debug_bounds("result-footer").expect("footer drawn");
+    assert!(
+        footer.bottom() <= view.height,
+        "footer at {:?}, window {:?}",
+        footer.bottom(),
+        view.height
+    );
+    assert!(f.cx.debug_bounds("editor").unwrap().size.height >= gpui::px(100.));
+    f.ws.read_with(&f.cx, |w, _| {
+        assert_eq!(w.output_height, tall, "saved height kept")
+    });
+}
+
+/// Hidden at start (as saved), then shown: the panel comes back whole, its
+/// footer inside the window.
+#[gpui::test]
+fn results_hidden_at_start_come_back_whole(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let tall = f32::from(f.cx.update(|w, _| w.viewport_size()).height) * 0.6;
+    f.ws.update(&mut f.cx, |w, cx| {
+        w.output_height = tall;
+        w.show_output = false;
+        cx.notify();
+    });
+    f.cx.run_until_parked();
+    set_sql(&mut f, "select * from items;");
+    click(&mut f, "run");
+    wait(&mut f, "ran", finished);
+    click(&mut f, "layout-bottom");
+    f.cx.run_until_parked();
+    let view = f.cx.update(|w, _| w.viewport_size());
+    let footer = f.cx.debug_bounds("result-footer").expect("footer drawn");
+    assert!(
+        footer.bottom() <= view.height,
+        "footer at {:?}, window {:?}",
+        footer.bottom(),
+        view.height
+    );
 }

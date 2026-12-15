@@ -19,6 +19,10 @@ const PAD: f32 = 8.0;
 pub struct TerminalView {
     terminal: Option<Terminal>,
     pub title: String,
+    /// The title says which database a shell is on; the program's own
+    /// title (on Windows the console sets it to the exe path) must not
+    /// replace it.
+    pub keep_title: bool,
     pub exited: Option<Option<i32>>,
     error: Option<String>,
     focus: FocusHandle,
@@ -66,6 +70,7 @@ impl TerminalView {
         Self {
             terminal,
             title,
+            keep_title: false,
             exited: None,
             error,
             focus: cx.focus_handle(),
@@ -102,7 +107,9 @@ impl TerminalView {
         let mut changed = false;
         for ev in term.take_events() {
             match ev {
-                TermEvent::Title(t) if !t.is_empty() => self.title = short_title(&t),
+                TermEvent::Title(t) if !t.is_empty() && !self.keep_title => {
+                    self.title = short_title(&t)
+                }
                 TermEvent::Exited(code) => self.exited = Some(code),
                 _ => {}
             }

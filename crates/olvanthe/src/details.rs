@@ -386,8 +386,7 @@ impl Workspace {
                                 .child(super::short_type(&c.data_type)),
                         )
                         .tooltip(move |window, cx| {
-                            crate::menu_state::Tip::new(tip.clone())
-                                .build(window, cx)
+                            crate::menu_state::Tip::new(tip.clone()).build(window, cx)
                         }),
                 );
             }

@@ -112,7 +112,9 @@ impl MySqlSession {
             return self.main();
         }
         if self.side.is_none() {
-            let c = Conn::new(self.opts.clone()).await.map_err(|e| map_err(&e))?;
+            let c = Conn::new(self.opts.clone())
+                .await
+                .map_err(|e| map_err(&e))?;
             self.side = Some(c);
         }
         Ok(self.side.as_mut().expect("just set"))
@@ -696,14 +698,28 @@ async fn send_page(
                 .collect(),
         );
         sent += 1;
-        if batch.len() == BATCH && tx.send(Msg::Rows(std::mem::take(&mut batch))).await.is_err() {
-            return Ok(PageSent { full: false, gone: true });
+        if batch.len() == BATCH
+            && tx
+                .send(Msg::Rows(std::mem::take(&mut batch)))
+                .await
+                .is_err()
+        {
+            return Ok(PageSent {
+                full: false,
+                gone: true,
+            });
         }
     }
     if !batch.is_empty() && tx.send(Msg::Rows(batch)).await.is_err() {
-        return Ok(PageSent { full: false, gone: true });
+        return Ok(PageSent {
+            full: false,
+            gone: true,
+        });
     }
-    Ok(PageSent { full: sent == n, gone: false })
+    Ok(PageSent {
+        full: sent == n,
+        gone: false,
+    })
 }
 
 /// MySQL cancels from a second connection: `KILL QUERY <id>`.
@@ -1179,12 +1195,18 @@ mod tests {
         };
         let mut s = MySqlSession::connect(&cfg, pass.as_deref()).await.unwrap();
         // Recursive CTEs stop at 1,000 steps by default (MariaDB silently).
-        s.execute("set session cte_max_recursion_depth = 10000000", &mut CollectSink::default())
-            .await
-            .ok(); // MySQL only
-        s.execute("set session max_recursive_iterations = 10000000", &mut CollectSink::default())
-            .await
-            .ok(); // MariaDB only
+        s.execute(
+            "set session cte_max_recursion_depth = 10000000",
+            &mut CollectSink::default(),
+        )
+        .await
+        .ok(); // MySQL only
+        s.execute(
+            "set session max_recursive_iterations = 10000000",
+            &mut CollectSink::default(),
+        )
+        .await
+        .ok(); // MariaDB only
         let before = s.rows("select @@session.net_write_timeout").await.unwrap()[0][0].clone();
         // 1,234 rows from a recursive CTE (MySQL 8+, MariaDB 10.2+).
         let q = "with recursive n(x) as (select 1 union all select x + 1 from n where x < 1234) \
@@ -1192,7 +1214,10 @@ mod tests {
         let mut sink = CollectSink::default();
         let sum = s.execute_paged(q, 500, &mut sink).await.unwrap();
         assert_eq!((sum.rows, sum.more), (500, true));
-        assert!(s.paged.is_some() && s.conn.is_none(), "the connection waits in the task");
+        assert!(
+            s.paged.is_some() && s.conn.is_none(),
+            "the connection waits in the task"
+        );
 
         // The schema tree still works (side connection).
         assert!(s.server_version().await.unwrap().len() > 3);
@@ -1204,7 +1229,10 @@ mod tests {
         assert_eq!((sum.rows, sum.more), (234, false), "a short page ends it");
         assert_eq!(sink.rows.len(), 1234);
         assert_eq!(sink.rows[1233][1], Value::Text("n1234".into()));
-        assert!(s.conn.is_some() && s.side.is_none(), "connection back, side closed");
+        assert!(
+            s.conn.is_some() && s.side.is_none(),
+            "connection back, side closed"
+        );
         let after = s.rows("select @@session.net_write_timeout").await.unwrap()[0][0].clone();
         assert_eq!(before, after, "write timeout put back");
 
@@ -1251,7 +1279,9 @@ mod tests {
             .await
             .unwrap_err();
         assert!(e.message.contains("nope"), "{e:?}");
-        s.execute("select 9", &mut CollectSink::default()).await.unwrap();
+        s.execute("select 9", &mut CollectSink::default())
+            .await
+            .unwrap();
         s.execute("drop table olv_ten", &mut CollectSink::default())
             .await
             .unwrap();

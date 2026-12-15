@@ -7,7 +7,7 @@ use std::time::Instant;
 use async_trait::async_trait;
 use olv_core::ConnectionConfig;
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, InterruptHandle, OpenFlags};
+use rusqlite::{Connection, OpenFlags};
 use tokio::sync::mpsc;
 
 use crate::types::*;
@@ -16,7 +16,10 @@ const BATCH: usize = 500;
 
 pub struct SqliteSession {
     conn: Arc<Mutex<Connection>>,
-    interrupt: Arc<InterruptHandle>,
+    /// Set by Cancel; the statement running (or the next one to start)
+    /// sees it within a thousand steps and stops. SQLite's own interrupt
+    /// is dropped when nothing is running yet, so a quick press was lost.
+    cancel: Arc<std::sync::atomic::AtomicBool>,
     /// The paused paged query: its worker holds the connection and runs
     /// other statements for us until it is closed (the sender dropped).
     paged: Option<std::sync::mpsc::Sender<Cmd>>,
@@ -47,10 +50,16 @@ impl SqliteSession {
             if let Some(sql) = init_sql {
                 conn.execute_batch(&sql).map_err(map_err)?;
             }
-            let interrupt = Arc::new(conn.get_interrupt_handle());
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = cancel.clone();
+            // Used up by the statement it stops.
+            conn.progress_handler(
+                1000,
+                Some(move || flag.swap(false, std::sync::atomic::Ordering::Relaxed)),
+            );
             Ok(Self {
                 conn: Arc::new(Mutex::new(conn)),
-                interrupt,
+                cancel,
                 paged: None,
             })
         })
@@ -91,15 +100,24 @@ fn run_on(conn: &Connection, sql: &str, tx: &mpsc::Sender<Msg>) -> Result<End, D
     let mut stmt = conn.prepare(sql).map_err(map_err)?;
     if stmt.column_count() == 0 {
         let n = stmt.raw_execute().map_err(map_err)?;
-        return Ok(End { affected: Some(n as u64), more: false });
+        return Ok(End {
+            affected: Some(n as u64),
+            more: false,
+        });
     }
     let width = send_columns(&stmt, tx)?;
     let mut rows = stmt.raw_query();
     send_rows(&mut rows, width, usize::MAX, tx)?;
-    Ok(End { affected: None, more: false })
+    Ok(End {
+        affected: None,
+        more: false,
+    })
 }
 
-fn send_columns(stmt: &rusqlite::Statement<'_>, tx: &mpsc::Sender<Msg>) -> Result<usize, DriverError> {
+fn send_columns(
+    stmt: &rusqlite::Statement<'_>,
+    tx: &mpsc::Sender<Msg>,
+) -> Result<usize, DriverError> {
     let columns: Vec<Column> = stmt
         .columns()
         .iter()
@@ -131,7 +149,11 @@ fn send_rows(
         }
         batch.push(out);
         sent += 1;
-        if batch.len() == BATCH && tx.blocking_send(Msg::Rows(std::mem::take(&mut batch))).is_err() {
+        if batch.len() == BATCH
+            && tx
+                .blocking_send(Msg::Rows(std::mem::take(&mut batch)))
+                .is_err()
+        {
             return Ok(false); // receiver gone: stop reading
         }
     }
@@ -170,7 +192,10 @@ fn page_worker(
     loop {
         let sent = send_rows(&mut rows, width, n, &reply);
         let more = matches!(sent, Ok(true));
-        let _ = reply.blocking_send(Msg::End(sent.map(|more| End { affected: None, more })));
+        let _ = reply.blocking_send(Msg::End(sent.map(|more| End {
+            affected: None,
+            more,
+        })));
         if !more {
             return;
         }
@@ -204,7 +229,10 @@ async fn pump(
                 summary.rows += r.len() as u64;
                 if !sink.rows(r) {
                     summary.stopped_early = true;
-                    return Ok(End { affected: None, more: false });
+                    return Ok(End {
+                        affected: None,
+                        more: false,
+                    });
                 }
             }
             Msg::End(end) => return end,
@@ -244,7 +272,12 @@ impl SqliteSession {
     }
 
     /// After a page: keep the worker when rows are left, else end it.
-    fn settle(&mut self, end: Result<End, DriverError>, mut summary: Summary, started: Instant) -> Result<Summary, DriverError> {
+    fn settle(
+        &mut self,
+        end: Result<End, DriverError>,
+        mut summary: Summary,
+        started: Instant,
+    ) -> Result<Summary, DriverError> {
         summary.elapsed = started.elapsed();
         match end {
             Ok(e) if e.more && !summary.stopped_early => {
@@ -338,8 +371,8 @@ impl Session for SqliteSession {
     }
 
     fn cancel_handle(&self) -> CancelHandle {
-        let h = self.interrupt.clone();
-        CancelHandle::new(move || h.interrupt())
+        let flag = self.cancel.clone();
+        CancelHandle::new(move || flag.store(true, std::sync::atomic::Ordering::Relaxed))
     }
 
     async fn begin(&mut self) -> Result<(), DriverError> {
@@ -773,6 +806,39 @@ mod tests {
         assert_eq!(err.kind, ErrorKind::Cancelled);
     }
 
+    /// The app can press Cancel a moment before the worker starts the
+    /// statement; that press must still stop it, and only it.
+    #[tokio::test]
+    async fn a_cancel_just_before_the_start_still_stops_it() {
+        let long =
+            "with recursive n(x) as (select 1 union all select x + 1 from n where x < 2000000000) \
+                    select count(*) from n";
+        let mut s = SqliteSession::memory().await.unwrap();
+        s.cancel_handle().cancel();
+        for paged in [false, true] {
+            if paged {
+                s.cancel_handle().cancel();
+            }
+            let run = async {
+                if paged {
+                    s.execute_paged(long, 500, &mut CollectSink::default())
+                        .await
+                } else {
+                    s.execute(long, &mut CollectSink::default()).await
+                }
+            };
+            let err = tokio::time::timeout(std::time::Duration::from_secs(10), run)
+                .await
+                .expect("the cancel was lost: the query ran on")
+                .unwrap_err();
+            assert_eq!(err.kind, ErrorKind::Cancelled);
+        }
+        // Used up: the next statement runs.
+        let mut sink = CollectSink::default();
+        s.execute("select 1", &mut sink).await.unwrap();
+        assert_eq!(sink.rows.len(), 1);
+    }
+
     /// Paging keeps the statement open between pages; the schema tree and
     /// details still work meanwhile; the end, another statement or a close
     /// frees the connection.
@@ -789,7 +855,11 @@ mod tests {
 
         // Other questions while it waits go through the worker.
         assert_eq!(s.list_tables().await.unwrap().len(), 1);
-        let t = TableRef { schema: None, name: "orders".into(), kind: TableKind::Table };
+        let t = TableRef {
+            schema: None,
+            name: "orders".into(),
+            kind: TableKind::Table,
+        };
         assert_eq!(s.describe_table(&t).await.unwrap().columns.len(), 4);
         assert!(!s.list_columns().await.unwrap().is_empty());
 
@@ -814,12 +884,21 @@ mod tests {
 
         // Another statement closes a paused one and gets the connection.
         let mut sink = CollectSink::default();
-        assert!(s.execute_paged("select * from orders", 100, &mut sink).await.unwrap().more);
+        assert!(
+            s.execute_paged("select * from orders", 100, &mut sink)
+                .await
+                .unwrap()
+                .more
+        );
         let mut other = CollectSink::default();
-        s.execute("delete from orders where id > 1100", &mut other).await.unwrap();
+        s.execute("delete from orders where id > 1100", &mut other)
+            .await
+            .unwrap();
         assert!(s.fetch_more(10, &mut sink).await.is_err());
         let mut other = CollectSink::default();
-        s.execute("select count(*) from orders", &mut other).await.unwrap();
+        s.execute("select count(*) from orders", &mut other)
+            .await
+            .unwrap();
         assert_eq!(other.rows[0][0], Value::Int(1100));
 
         // Errors keep their place.

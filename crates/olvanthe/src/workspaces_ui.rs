@@ -300,7 +300,12 @@ impl Workspace {
     /// Saves this workspace's tabs, then loads the other one's connections,
     /// tunnels, tabs and history in place of these. Refused while a
     /// transaction is open, as disconnecting is.
-    pub(crate) fn switch_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn switch_workspace(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(busy) = std::iter::once(&self.doc)
             .chain(&self.parked)
             .find(|d| d.tx_open)
@@ -341,7 +346,12 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(crate) fn ask_delete_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn ask_delete_workspace(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(w) = self.workspaces.get(id) else {
             return;
         };
@@ -351,7 +361,9 @@ impl Workspace {
         let n = self.workspaces.connection_count(id);
         let what = match n {
             0 => "Its tunnels, saved tabs and history".to_string(),
-            1 => "Its 1 connection (and its saved password), tunnels, saved tabs and history".into(),
+            1 => {
+                "Its 1 connection (and its saved password), tunnels, saved tabs and history".into()
+            }
             n => format!(
                 "Its {n} connections (and their saved passwords), tunnels, saved tabs and history"
             ),
@@ -375,7 +387,12 @@ impl Workspace {
         );
     }
 
-    pub(crate) fn delete_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn delete_workspace(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(w) = self.workspaces.get(id) else {
             return;
         };
@@ -488,7 +505,10 @@ impl Workspace {
 fn short(name: &str) -> String {
     const MAX: usize = 28;
     if name.chars().count() > MAX {
-        format!("{}…", name.chars().take(MAX - 1).collect::<String>().trim_end())
+        format!(
+            "{}…",
+            name.chars().take(MAX - 1).collect::<String>().trim_end()
+        )
     } else {
         name.to_string()
     }

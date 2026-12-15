@@ -76,7 +76,10 @@ enum RunState {
     Idle,
     /// `cancelling` once Cancel is pressed: a remote server can take a few
     /// seconds to stop (Postgres cancels over a second connection).
-    Running { started: Instant, cancelling: bool },
+    Running {
+        started: Instant,
+        cancelling: bool,
+    },
     Done(Summary),
     Failed(DriverError),
 }
@@ -326,6 +329,9 @@ pub struct Workspace {
     /// Show every connection's history, not only the active one's.
     history_all: bool,
     show_output: bool,
+    /// The results panel under a terminal tab: hidden unless asked for, so
+    /// the shell gets the full height. Not saved.
+    term_output: bool,
     /// `settings.toml`, next to `connections.toml`.
     settings_path: std::path::PathBuf,
     /// Sheet or islands: how the work area sits on the window.
@@ -363,6 +369,8 @@ pub struct Workspace {
     ssh_pool: crate::ssh::SshPool,
     /// Where host keys are checked and saved.
     known_hosts: std::path::PathBuf,
+    /// Looks a command-line client up (tests pass their own).
+    find_cli: fn(&str) -> Option<std::path::PathBuf>,
     active_tab: usize,
     /// Briefly outlines a connection row after "show me" from the status bar.
     reveal: Option<Uuid>,
@@ -553,6 +561,9 @@ pub(crate) enum TermOrigin {
 pub(crate) struct TermInfo {
     pub(crate) origin: TermOrigin,
     pub(crate) pinned: bool,
+    /// A database shell through an SSH host keeps its port forward open
+    /// while the tab is.
+    pub(crate) tunnel: Option<Arc<olv_ssh::LocalForward>>,
 }
 
 /// Every command the palette offers, in the order shown when nothing is
@@ -831,6 +842,7 @@ impl Workspace {
             form: None,
             show_side: true,
             show_output: true,
+            term_output: false,
             settings_path: std::path::PathBuf::new(),
             layout: olv_core::LayoutStyle::default(),
             tab_scroll: ScrollHandle::new(),
@@ -874,6 +886,7 @@ impl Workspace {
             history_all: false,
             ssh_pool: crate::ssh::SshPool::default(),
             known_hosts: crate::ssh::default_known_hosts(),
+            find_cli: cli::find_on_path,
             active_tab: 0,
         };
         this.settings_path = root.join("settings.toml");
@@ -1611,8 +1624,9 @@ impl Workspace {
                         this.info(
                             Level::Info,
                             format!(
-                                "Exported {} rows to {file} in {secs:.1} s.",
-                                thousands(rows)
+                                "Exported {} rows to {file} in {}.",
+                                thousands(rows),
+                                took(std::time::Duration::from_secs_f64(secs))
                             ),
                         );
                     }
@@ -1710,11 +1724,12 @@ impl Workspace {
         let progress = olv_grid::export::Progress::default();
         let (p, dest) = (progress.clone(), path.clone());
         let pending = io::spawn(async move {
-            olv_grid::export::save_rows(&dest, format, columns, rows, &p)
-                .map_err(|e| match e.kind() {
+            olv_grid::export::save_rows(&dest, format, columns, rows, &p).map_err(|e| {
+                match e.kind() {
                     std::io::ErrorKind::Interrupted => DriverError::cancelled(),
                     _ => DriverError::query(format!("Writing the file failed: {e}")),
-                })
+                }
+            })
         });
         self.watch_export(path, progress, pending, cx);
     }
@@ -1751,8 +1766,9 @@ impl Workspace {
                         .child(icons::ok_mark().size(px(12.))),
                 )
                 .child(format!(
-                    "Exported {file} · {} rows · {secs:.1} s",
-                    thousands(*rows)
+                    "Exported {file} · {} rows · {}",
+                    thousands(*rows),
+                    took(std::time::Duration::from_secs_f64(*secs))
                 ))
                 .child(
                     button("export-reveal")
@@ -2431,7 +2447,7 @@ impl Workspace {
                         if r == 1 { "row" } else { "rows" }
                     ));
                 }
-                facts.push(format!("{} ms", e.ms));
+                facts.push(took(std::time::Duration::from_millis(e.ms)));
             } else {
                 facts.push("Failed".into());
             }
@@ -3135,7 +3151,9 @@ impl Workspace {
     /// Lets scrolling near the end ask for the next page, when there is one.
     fn sync_more(&mut self, cx: &mut Context<Self>) {
         let on = self.can_fetch_more(cx);
-        self.doc.table.update(cx, |t, _| t.delegate_mut().has_more = on);
+        self.doc
+            .table
+            .update(cx, |t, _| t.delegate_mut().has_more = on);
     }
 
     /// Loads up to `n` more rows of the paused query into the grid (never
@@ -3151,7 +3169,9 @@ impl Workspace {
         let loaded = self.doc.table.read(cx).delegate().result.rows.len();
         let n = n.min(FETCH_LIMIT - loaded);
         let doc_id = self.doc.id();
-        self.doc.table.update(cx, |t, _| t.delegate_mut().has_more = false);
+        self.doc
+            .table
+            .update(cx, |t, _| t.delegate_mut().has_more = false);
         self.doc.run = RunState::Running {
             started: Instant::now(),
             cancelling: false,
@@ -3213,7 +3233,9 @@ impl Workspace {
         if let RunState::Done(s) = &mut self.doc.run {
             s.more = false;
         }
-        self.doc.table.update(cx, |t, _| t.delegate_mut().has_more = false);
+        self.doc
+            .table
+            .update(cx, |t, _| t.delegate_mut().has_more = false);
         if let ConnState::Connected { session, .. } = &self.doc.conn {
             let session = session.clone();
             let _ = io::spawn(async move { session.lock().await.close_paged().await });
@@ -3304,7 +3326,9 @@ impl Workspace {
         // closes it first either way).
         self.doc.more = false;
         self.doc.page_at = None;
-        self.doc.table.update(cx, |t, _| t.delegate_mut().has_more = false);
+        self.doc
+            .table
+            .update(cx, |t, _| t.delegate_mut().has_more = false);
         let pending = io::spawn(async move {
             let mut s = session.lock().await;
             if commit {
@@ -3727,9 +3751,7 @@ impl Workspace {
                 .unwrap_or_default();
             if self.is_open(id) {
                 self.reconnect_id(id, window, cx);
-            } else if self.doc.active == Some(id)
-                && matches!(self.doc.conn, ConnState::Failed(_))
-            {
+            } else if self.doc.active == Some(id) && matches!(self.doc.conn, ConnState::Failed(_)) {
                 // It failed before the edit; the edit is likely the fix.
                 self.connect(id, window, cx);
             }
@@ -3762,7 +3784,7 @@ impl Workspace {
         let known_hosts = self.known_hosts.clone();
         let pending = io::spawn(async move {
             let started = Instant::now();
-            let done = |what: String| format!("{what} · {} ms", started.elapsed().as_millis());
+            let done = |what: String| format!("{what} · {}", took(started.elapsed()));
             if config.engine == Engine::Ssh {
                 // Signs in only; nothing is kept for later.
                 crate::ssh::session_for(
@@ -4280,10 +4302,22 @@ pub fn install_tooltip_timing(cx: &mut App) {
 }
 
 fn summary_line(s: &Summary) -> String {
-    let ms = s.elapsed.as_secs_f64() * 1000.0;
+    let took = took(s.elapsed);
     match s.rows_affected {
-        Some(n) if s.rows == 0 => format!("{} affected · {ms:.0} ms", rows_word(n)),
-        _ => format!("{} · {ms:.0} ms", rows_word(s.rows)),
+        Some(n) if s.rows == 0 => format!("{} affected · {took}", rows_word(n)),
+        _ => format!("{} · {took}", rows_word(s.rows)),
+    }
+}
+
+/// How long something took, in the unit a person reads at a glance:
+/// "640 ms", "7.8 s", "1 min 48 s", "2 h 5 min".
+pub(crate) fn took(d: std::time::Duration) -> String {
+    let ms = d.as_millis();
+    match ms {
+        0..1_000 => format!("{ms} ms"),
+        1_000..60_000 => format!("{:.1} s", ms as f64 / 1000.0),
+        60_000..3_600_000 => format!("{} min {} s", ms / 60_000, ms % 60_000 / 1000),
+        _ => format!("{} h {} min", ms / 3_600_000, ms % 3_600_000 / 60_000),
     }
 }
 
@@ -4292,7 +4326,9 @@ fn summary_line(s: &Summary) -> String {
 /// `timestamptz`. Tooltips keep the full name.
 fn short_type(t: &str) -> String {
     let mut s = t.to_lowercase().replace("character varying", "varchar");
-    s = s.replace("bit varying", "varbit").replace("double precision", "float8");
+    s = s
+        .replace("bit varying", "varbit")
+        .replace("double precision", "float8");
     if s.starts_with("character") {
         s = s.replacen("character", "char", 1);
     }
@@ -4661,7 +4697,7 @@ impl Workspace {
     fn render_layout_toggles(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let m = mod_key();
         let side_on = self.show_side && !self.focus_mode;
-        let out_on = self.show_output;
+        let out_on = self.output_shown();
         let details_ok = self.front_is_query();
         let details_on = self.show_details && details_ok;
         let side_tip = if self.focus_mode {
@@ -4671,10 +4707,11 @@ impl Workspace {
         } else {
             format!("Show the sidebar ({m}+B)")
         };
-        let out_tip = if out_on {
-            format!("Hide results, messages and log ({m}+J)")
-        } else {
-            format!("Show results, messages and log ({m}+J)")
+        let out_tip = match (out_on, self.front_is_terminal()) {
+            (true, _) => format!("Hide results, messages and log ({m}+J)"),
+            (false, false) => format!("Show results, messages and log ({m}+J)"),
+            // Ctrl+J belongs to the shell there.
+            (false, true) => "Show the SQL tab's results, messages and log".to_string(),
         };
         let details_tip = if !details_ok {
             "Table details: open a SQL tab first".to_string()
@@ -4699,9 +4736,9 @@ impl Workspace {
                     .rounded(px(5.))
                     .child(layout_glyph(PanelEdge::Left, side_on, true))
                     .tooltip(side_tip)
-                    .on_click(cx.listener(|this, _, w, cx| {
-                        this.toggle_side(&ToggleSidePanel, w, cx)
-                    })),
+                    .on_click(
+                        cx.listener(|this, _, w, cx| this.toggle_side(&ToggleSidePanel, w, cx)),
+                    ),
             )
             .child(
                 button("layout-bottom")
@@ -4714,9 +4751,9 @@ impl Workspace {
                     .rounded(px(5.))
                     .child(layout_glyph(PanelEdge::Bottom, out_on, true))
                     .tooltip(out_tip)
-                    .on_click(cx.listener(|this, _, w, cx| {
-                        this.toggle_output(&ToggleOutputPanel, w, cx)
-                    })),
+                    .on_click(
+                        cx.listener(|this, _, w, cx| this.toggle_output(&ToggleOutputPanel, w, cx)),
+                    ),
             )
             .child(
                 button("layout-right")
@@ -5308,8 +5345,7 @@ impl Workspace {
                             .child(icon.size(px(14.)).flex_shrink_0())
                             .child(div().truncate().child(text.clone()))
                             .tooltip(move |window, cx| {
-                                crate::menu_state::Tip::new(text.clone())
-                                    .build(window, cx)
+                                crate::menu_state::Tip::new(text.clone()).build(window, cx)
                             })
                     }),
             )
@@ -5565,13 +5601,21 @@ impl Workspace {
                 )
             })
             .when(running, |d| {
-                let cancelling = matches!(self.doc.run, RunState::Running { cancelling: true, .. });
+                let cancelling = matches!(
+                    self.doc.run,
+                    RunState::Running {
+                        cancelling: true,
+                        ..
+                    }
+                );
                 d.child(
                     button("cancel")
                         .debug_selector(|| "cancel".into())
                         .danger()
                         .small()
-                        .when(cancelling, |b| b.icon(icons::spinner()).label("Cancelling…"))
+                        .when(cancelling, |b| {
+                            b.icon(icons::spinner()).label("Cancelling…")
+                        })
                         .when(!cancelling, |b| b.icon(icons::stop()).label("Cancel"))
                         .off(cancelling)
                         .tooltip(if cancelling {
@@ -5951,6 +5995,7 @@ impl Workspace {
             TermInfo {
                 origin: TermOrigin::Shell,
                 pinned: false,
+                tunnel: None,
             },
         );
         self.tabs.push(MainTab::Terminal(view));
@@ -6289,6 +6334,30 @@ impl Workspace {
         matches!(self.tabs.get(self.active_tab), Some(MainTab::Query(_)))
     }
 
+    fn front_is_terminal(&self) -> bool {
+        matches!(self.tabs.get(self.active_tab), Some(MainTab::Terminal(_)))
+    }
+
+    /// The results panel's height for this window: the saved height, but
+    /// never so tall that the editor is crushed or the panel's footer
+    /// falls off the bottom. The saved height is kept for a taller window.
+    fn output_fit(&self, window: &Window) -> f32 {
+        // Title bar, tab bar, toolbar, the editor's least and its status
+        // line, the window's status bar.
+        const ABOVE_AND_BELOW: f32 = 36. + 40. + 40. + 120. + 26. + 36.;
+        let room = f32::from(window.viewport_size().height) - ABOVE_AND_BELOW;
+        self.output_height.min(room.max(120.))
+    }
+
+    /// Whether the results panel is drawn for the tab in front.
+    pub(crate) fn output_shown(&self) -> bool {
+        if self.front_is_terminal() {
+            self.term_output
+        } else {
+            self.show_output
+        }
+    }
+
     /// Opens a shell on a saved SSH host in a new terminal tab. Prompts
     /// (host key, password) happen inside the tab.
     pub fn open_ssh_terminal(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
@@ -6305,6 +6374,7 @@ impl Workspace {
             TermInfo {
                 origin: TermOrigin::Ssh(id),
                 pinned: false,
+                tunnel: None,
             },
         );
         self.tabs.push(MainTab::Terminal(view));
@@ -6332,22 +6402,93 @@ impl Workspace {
             return self.open_ssh_terminal(id, window, cx);
         }
         let password = self.secrets.get(id).ok().flatten();
-        match cli::command_for(&config, password.as_deref(), cli::find_on_path) {
-            Ok((title, opts)) => {
-                self.open_terminal(title, opts, window, cx);
-                if let Some(MainTab::Terminal(t)) = self.tabs.last() {
-                    if let Some(info) = self.term_info.get_mut(&t.entity_id()) {
-                        info.origin = TermOrigin::Cli(id);
-                    }
-                }
+        // Checked first, so a missing psql is said at once, not after the
+        // tunnel is up.
+        let find = self.find_cli;
+        let direct = match cli::command_for(&config, password.as_deref(), find) {
+            Ok(cmd) => cmd,
+            Err(e) => return self.say_in_messages(Level::Warning, e.to_string(), cx),
+        };
+        // A file database has no host to tunnel to.
+        let via = config
+            .via
+            .filter(|_| config.engine != Engine::Sqlite)
+            .map(|h| self.store.get(h).cloned());
+        let host = match via {
+            None => return self.open_cli_tab(id, direct, None, window, cx),
+            Some(None) => {
+                let text = format!(
+                    "{}: its SSH host was deleted. Edit the connection.",
+                    config.name
+                );
+                return self.say_in_messages(Level::Error, text, cx);
             }
-            Err(e) => {
-                self.info(Level::Warning, e.to_string());
-                self.doc.output_tab = OutputTab::Messages;
-                self.show_output = true;
-                cx.notify();
+            Some(Some(host)) => host,
+        };
+        self.info(
+            Level::Info,
+            format!("{}: opening the SSH tunnel via {}…", config.name, host.name),
+        );
+        cx.notify();
+        let (secrets, pool, known_hosts) = (
+            self.secrets.clone(),
+            self.ssh_pool.clone(),
+            self.known_hosts.clone(),
+        );
+        let pending = io::spawn(async move {
+            let (target, tunnel) =
+                open_target(&config, Some(&host), &*secrets, &pool, &known_hosts).await?;
+            let cmd = cli::command_for(&target, password.as_deref(), find)
+                .map_err(|e| DriverError::connect(e.to_string()))?;
+            let route = format!(
+                "{}: {} runs through SSH host {} (local port {}).",
+                config.name,
+                cli::client_name(config.engine).unwrap_or("the shell"),
+                host.name,
+                target.port.unwrap_or_default()
+            );
+            Ok::<_, DriverError>((cmd, tunnel.map(|t| t.forward), route))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            let result = pending.wait(&executor).await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(Ok((cmd, tunnel, route))) => {
+                    this.info(Level::Info, route);
+                    this.open_cli_tab(id, cmd, tunnel, window, cx);
+                }
+                Ok(Err(e)) => this.say_in_messages(Level::Error, e.to_string(), cx),
+                Err(e) => this.say_in_messages(Level::Error, e.to_string(), cx),
+            });
+        })
+        .detach();
+    }
+
+    fn open_cli_tab(
+        &mut self,
+        id: Uuid,
+        (title, opts): (String, olv_term::SpawnOptions),
+        tunnel: Option<Arc<olv_ssh::LocalForward>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_terminal(title, opts, window, cx);
+        if let Some(MainTab::Terminal(t)) = self.tabs.last() {
+            t.clone().update(cx, |t, _| t.keep_title = true);
+            if let Some(info) = self.term_info.get_mut(&t.entity_id()) {
+                info.origin = TermOrigin::Cli(id);
+                info.tunnel = tunnel;
             }
         }
+    }
+
+    fn say_in_messages(&mut self, level: Level, text: String, cx: &mut Context<Self>) {
+        self.info(level, text);
+        self.doc.output_tab = OutputTab::Messages;
+        self.show_output = true;
+        // Said from over a terminal, it must still be seen.
+        self.term_output |= self.front_is_terminal();
+        cx.notify();
     }
 
     /// "Open SQL editor" on a connection: always a new tab, on it.
@@ -6636,9 +6777,7 @@ impl Workspace {
                     menu = menu.label(format!("The {} loaded", rows_word(loaded)));
                     menu = group(menu, ExportScope::Loaded);
                     if partial {
-                        menu = menu
-                            .separator()
-                            .label("All rows: runs the query again");
+                        menu = menu.separator().label("All rows: runs the query again");
                         menu = group(menu, ExportScope::Rerun);
                     }
                     menu
@@ -6892,22 +7031,27 @@ impl Workspace {
         let fetch_buttons = self.can_fetch_more(cx);
         // Icon + value pairs (design rules), not a dot-separated string.
         let footer: Vec<(Icon, String)> = match &self.doc.run {
-            RunState::Running { started, cancelling } => vec![
+            RunState::Running {
+                started,
+                cancelling,
+            } => vec![
                 (
                     icons::spinner(),
-                    if *cancelling { "Cancelling…" } else { "Running" }.into(),
+                    if *cancelling {
+                        "Cancelling…"
+                    } else {
+                        "Running"
+                    }
+                    .into(),
                 ),
-                (
-                    icons::history(),
-                    format!("{:.1} s", started.elapsed().as_secs_f32()),
-                ),
+                (icons::history(), took(started.elapsed())),
                 (
                     icons::results(),
                     format!("{} so far", rows_word(rows_shown)),
                 ),
             ],
             RunState::Done(s) => {
-                let ms = format!("{:.0} ms", s.elapsed.as_secs_f64() * 1000.0);
+                let ms = took(s.elapsed);
                 let mut pairs = match s.rows_affected {
                     Some(n) if s.rows == 0 => {
                         vec![(icons::commit(), format!("{} affected", rows_word(n)))]
@@ -7002,6 +7146,7 @@ impl Workspace {
             .when(!footer.is_empty(), |d| {
                 d.child(
                     h_flex()
+                        .debug_selector(|| "result-footer".into())
                         .h(px(26.))
                         .flex_shrink_0()
                         .px_3()
@@ -7240,8 +7385,7 @@ impl Workspace {
                         .child(icons::error().size(px(13.)).flex_shrink_0())
                         .child(div().truncate().child(reason.clone()))
                         .tooltip(move |window, cx| {
-                            crate::menu_state::Tip::new(reason.clone())
-                                .build(window, cx)
+                            crate::menu_state::Tip::new(reason.clone()).build(window, cx)
                         }),
                 )
             })
@@ -7254,8 +7398,7 @@ impl Workspace {
                         .text_color(colors::text_soft())
                         .child(short)
                         .tooltip(move |window, cx| {
-                            crate::menu_state::Tip::new(full.clone())
-                                .build(window, cx)
+                            crate::menu_state::Tip::new(full.clone()).build(window, cx)
                         }),
                 )
                 .child(
@@ -7272,8 +7415,7 @@ impl Workspace {
                         .text_color(colors::text_muted())
                         .child(crate::memory::human(bytes))
                         .tooltip(|window, cx| {
-                            crate::menu_state::Tip::new("Memory used by Olvanthe")
-                                .build(window, cx)
+                            crate::menu_state::Tip::new("Memory used by Olvanthe").build(window, cx)
                         }),
                 )
             })
@@ -7311,8 +7453,12 @@ impl Workspace {
     }
 
     fn toggle_output(&mut self, _: &ToggleOutputPanel, _: &mut Window, cx: &mut Context<Self>) {
-        self.show_output = !self.show_output;
-        self.save_session(cx);
+        if self.front_is_terminal() {
+            self.term_output = !self.term_output;
+        } else {
+            self.show_output = !self.show_output;
+            self.save_session(cx);
+        }
         cx.notify();
     }
 
@@ -7468,17 +7614,27 @@ impl Render for Workspace {
                                 )
                                 .child(
                                     resizable_panel().child(
-                                        self.frame_sheet(self.with_details(
-                                            v_flex()
-                                                .size_full()
-                                                .min_w_0()
-                                                .child(self.render_tab_bar(cx))
-                                                .when(query_active, |d| {
-                                                    d.child(self.render_toolbar(cx))
-                                                })
-                                                .child(
-                                                    // Drag the divider; Ctrl+J hides the output panel.
-                                                    v_resizable("editor-split")
+                                        self.frame_sheet(
+                                            self.with_details(
+                                                v_flex()
+                                                    .size_full()
+                                                    .min_w_0()
+                                                    .child(self.render_tab_bar(cx))
+                                                    .when(query_active, |d| {
+                                                        d.child(self.render_toolbar(cx))
+                                                    })
+                                                    .child(
+                                                        // Drag the divider; Ctrl+J hides the output panel.
+                                                        // Its own id while the panel is hidden:
+                                                        // the split's remembered sizes go, and
+                                                        // showing the panel lays it out afresh.
+                                                        // Kept, they pushed the panel past the
+                                                        // window's bottom edge.
+                                                        v_resizable(if self.output_shown() {
+                                                            "editor-split"
+                                                        } else {
+                                                            "editor-solo"
+                                                        })
                                                         .on_resize({
                                                             let ws = cx.entity().downgrade();
                                                             move |state, _, cx| {
@@ -7542,22 +7698,25 @@ impl Render for Workspace {
                                                         )
                                                         .child(
                                                             resizable_panel()
-                                                                .visible(self.show_output)
-                                                                .size(px(self.output_height))
+                                                                .visible(self.output_shown())
+                                                                .size(px(self.output_fit(window)))
                                                                 .size_range(px(120.)..px(900.))
                                                                 .fixed()
                                                                 .child(self.render_output(cx)),
                                                         ),
-                                                ),
-                                            cx,
-                                        )),
+                                                    ),
+                                                cx,
+                                            ),
+                                        ),
                                     ),
                                 ),
                         ),
                     ),
             )
             .child(self.render_status_bar(cx))
-            .when(self.focus_mode && self.show_side, |d| d.child(self.render_peek(window, cx)))
+            .when(self.focus_mode && self.show_side, |d| {
+                d.child(self.render_peek(window, cx))
+            })
             .when_some(self.form.as_ref(), |d, f| {
                 d.child(self.render_conn_dialog(f, cx))
             })

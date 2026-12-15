@@ -29,11 +29,18 @@ pub fn track_menu(menu: PopupMenu, cx: &mut Context<PopupMenu>) -> PopupMenu {
     });
     OPEN.with(|o| o.set(id));
     // A newer menu may have replaced this one; only clear our own mark.
-    let clear = move || OPEN.with(|o| if o.get() == id { o.set(0) });
+    let clear = move || {
+        OPEN.with(|o| {
+            if o.get() == id {
+                o.set(0)
+            }
+        })
+    };
     // Not `subscribe_self`: its closure holds the menu strongly, so the
     // menu would never be freed.
     let me = cx.entity();
-    cx.subscribe(&me, move |_, _, _: &DismissEvent, _| clear()).detach();
+    cx.subscribe(&me, move |_, _, _: &DismissEvent, _| clear())
+        .detach();
     cx.on_release(move |_, _| clear()).detach();
     menu
 }

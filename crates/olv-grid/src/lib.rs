@@ -149,7 +149,11 @@ mod tests {
         assert_eq!(rs.cell_text(1, 1), "NULL");
         assert_eq!(rs.cell_text(9, 9), "");
         let crlf = Value::Text("a\r\nb\rc".into());
-        assert_eq!(display_text(&crlf), "a↵b↵c", "a Windows line break is one mark");
+        assert_eq!(
+            display_text(&crlf),
+            "a↵b↵c",
+            "a Windows line break is one mark"
+        );
     }
 
     #[test]

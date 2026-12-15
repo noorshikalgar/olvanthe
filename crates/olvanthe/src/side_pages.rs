@@ -195,10 +195,8 @@ impl Workspace {
             )
             .debug_selector(|| "term-local".into())
             .tooltip(move |window, cx| {
-                crate::menu_state::Tip::new(format!(
-                    "New local terminal ({m}+Shift+`)"
-                ))
-                .build(window, cx)
+                crate::menu_state::Tip::new(format!("New local terminal ({m}+Shift+`)"))
+                    .build(window, cx)
             })
             .on_click(cx.listener(|this, _, w, cx| this.new_terminal(&NewTerminal, w, cx))),
         );
@@ -277,10 +275,8 @@ impl Workspace {
                     false,
                 )
                 .tooltip(move |window, cx| {
-                    crate::menu_state::Tip::new(format!(
-                        "Open {cli} on this connection, signed in"
-                    ))
-                    .build(window, cx)
+                    crate::menu_state::Tip::new(format!("Open {cli} on this connection, signed in"))
+                        .build(window, cx)
                 })
                 .on_click(cx.listener(move |this, _, w, cx| this.open_cli_for(id, w, cx))),
             );
@@ -1004,16 +1000,18 @@ impl Workspace {
                             .child(e)
                     }))
                     .context_menu(move |menu, _, cx| {
-                        let menu = crate::menu_state::track_menu(menu, cx).min_w(px(super::MENU_MIN_W));
+                        let menu =
+                            crate::menu_state::track_menu(menu, cx).min_w(px(super::MENU_MIN_W));
                         let (a, b) = (ws.clone(), ws.clone());
-                        let mut menu =
-                            menu.item(PopupMenuItem::new("Edit…").icon(icons::in_menu(icons::edit())).on_click(
-                                move |_, window, cx| {
+                        let mut menu = menu.item(
+                            PopupMenuItem::new("Edit…")
+                                .icon(icons::in_menu(icons::edit()))
+                                .on_click(move |_, window, cx| {
                                     let _ = a.update(cx, |this, cx| {
                                         this.open_tunnel_form(Some(id), window, cx)
                                     });
-                                },
-                            ));
+                                }),
+                        );
                         if let Some(addr) = menu_addr.clone() {
                             menu = menu.item(
                                 PopupMenuItem::new("Copy address")

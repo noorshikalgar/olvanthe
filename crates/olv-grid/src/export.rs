@@ -207,8 +207,11 @@ pub fn save_rows(
     let part = std::path::PathBuf::from(part);
     let result = (|| {
         let file = std::fs::File::create(&part)?;
-        let mut sink =
-            ExportSink::new(io::BufWriter::with_capacity(1 << 20, file), format, progress.clone());
+        let mut sink = ExportSink::new(
+            io::BufWriter::with_capacity(1 << 20, file),
+            format,
+            progress.clone(),
+        );
         sink.columns(columns);
         let mut rows = rows.into_iter();
         loop {
