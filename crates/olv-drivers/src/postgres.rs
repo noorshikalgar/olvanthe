@@ -50,6 +50,11 @@ impl PgSession {
         let (client, mut connection) = pg.connect(NoTls).await.map_err(|e| {
             let mut err = map_err(&e);
             err.kind = ErrorKind::Connect;
+            if password.is_none() && err.message.contains("password missing") {
+                err.message = "the server asks for a password and none is saved. \
+                     Add it with Edit connection"
+                    .into();
+            }
             err
         })?;
 
@@ -210,23 +215,25 @@ impl Session for PgSession {
         self.simple("ROLLBACK").await
     }
 
+    // Read from pg_catalog, not information_schema: those views check
+    // privileges row by row and take minutes on a server with thousands of
+    // tables. Partitions are left out; their parent stands for them.
     async fn list_tables(&mut self) -> Result<Vec<TableRef>, DriverError> {
-        let rows = self
-            .client
-            .query(
-                "select table_schema, table_name, table_type from information_schema.tables \
-                 where table_schema not in ('pg_catalog', 'information_schema') \
-                 and table_schema not like 'pg_toast%' order by 1, 2",
-                &[],
-            )
-            .await
-            .map_err(|e| map_err(&e))?;
+        let rows = match self.client.query(&tables_sql(true), &[]).await {
+            Ok(rows) => rows,
+            // Before PostgreSQL 10 there is no relispartition.
+            Err(_) => self
+                .client
+                .query(&tables_sql(false), &[])
+                .await
+                .map_err(|e| map_err(&e))?,
+        };
         Ok(rows
             .iter()
             .map(|r| TableRef {
                 schema: Some(r.get::<_, String>(0)),
                 name: r.get(1),
-                kind: if r.get::<_, String>(2) == "VIEW" {
+                kind: if r.get::<_, bool>(2) {
                     TableKind::View
                 } else {
                     TableKind::Table
@@ -236,18 +243,14 @@ impl Session for PgSession {
     }
 
     async fn list_columns(&mut self) -> Result<Vec<ColumnRef>, DriverError> {
-        let rows = self
-            .client
-            .query(
-                "select table_schema, table_name, column_name, data_type \
-                 from information_schema.columns \
-                 where table_schema not in ('pg_catalog', 'information_schema') \
-                 and table_schema not like 'pg_toast%' \
-                 order by table_schema, table_name, ordinal_position",
-                &[],
-            )
-            .await
-            .map_err(|e| map_err(&e))?;
+        let rows = match self.client.query(&columns_sql(true), &[]).await {
+            Ok(rows) => rows,
+            Err(_) => self
+                .client
+                .query(&columns_sql(false), &[])
+                .await
+                .map_err(|e| map_err(&e))?,
+        };
         Ok(rows
             .iter()
             .map(|r| ColumnRef {
@@ -369,6 +372,35 @@ impl Session for PgSession {
         ))
     }
 }
+
+/// Tables, views and foreign tables outside the system schemas.
+fn tables_sql(partitions_known: bool) -> String {
+    format!(
+        "select n.nspname::text, c.relname::text, c.relkind in ('v', 'm') \
+         from pg_class c join pg_namespace n on n.oid = c.relnamespace \
+         where c.relkind in ('r', 'p', 'v', 'm', 'f') {RELS} {part} \
+         order by 1, 2",
+        part = if partitions_known { "and not c.relispartition" } else { "" },
+    )
+}
+
+/// Every column of those tables, in table order, with its plain type name.
+fn columns_sql(partitions_known: bool) -> String {
+    format!(
+        "select n.nspname::text, c.relname::text, a.attname::text, \
+           format_type(a.atttypid, null) \
+         from pg_attribute a \
+         join pg_class c on c.oid = a.attrelid \
+         join pg_namespace n on n.oid = c.relnamespace \
+         where a.attnum > 0 and not a.attisdropped \
+           and c.relkind in ('r', 'p', 'v', 'm', 'f') {RELS} {part} \
+         order by n.nspname, c.relname, a.attnum",
+        part = if partitions_known { "and not c.relispartition" } else { "" },
+    )
+}
+
+const RELS: &str = "and n.nspname not in ('pg_catalog', 'information_schema') \
+     and n.nspname not like 'pg\\_toast%' and n.nspname not like 'pg\\_temp%'";
 
 fn to_value(text: Option<&str>, type_name: Option<&String>) -> Value {
     let Some(s) = text else { return Value::Null };

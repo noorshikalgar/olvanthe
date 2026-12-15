@@ -425,6 +425,41 @@ pub fn word_end(sql: &str, at: usize) -> usize {
     at + len
 }
 
+/// How long the tree may take to load before connecting goes on without it.
+const SCHEMA_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Tables and columns for the tree and autocomplete. Never waits forever: a
+/// server (or a network path) that does not answer in time gives a reason
+/// instead of an endless "Connecting…", and the stuck query is cancelled.
+async fn load_schema(
+    session: &mut dyn olv_drivers::Session,
+    cancel: &olv_drivers::CancelHandle,
+    wait: std::time::Duration,
+) -> Result<(Vec<TableRef>, Vec<olv_drivers::ColumnRef>), String> {
+    let tables = match tokio::time::timeout(wait, session.list_tables()).await {
+        Ok(Ok(t)) => t,
+        Ok(Err(e)) => return Err(format!("the table list failed: {}", e.message)),
+        Err(_) => {
+            cancel.cancel();
+            return Err(format!(
+                "signed in, but the table list did not arrive in {} s. Small replies get \
+                 through and big ones do not, which is usually a VPN or firewall dropping \
+                 large packets",
+                wait.as_secs()
+            ));
+        }
+    };
+    // Columns only feed autocomplete: missing them keeps the tree.
+    let columns = match tokio::time::timeout(wait, session.list_columns()).await {
+        Ok(c) => c.unwrap_or_default(),
+        Err(_) => {
+            cancel.cancel();
+            Vec::new()
+        }
+    };
+    Ok((tables, columns))
+}
+
 /// Groups columns under their tables for autocomplete.
 fn build_schema(
     tables: &[TableRef],
@@ -1212,9 +1247,10 @@ impl Workspace {
             };
             let version = session.server_version().await.unwrap_or_default();
             let role = session.whoami().await.ok().flatten();
-            let tables = session.list_tables().await.unwrap_or_default();
-            let columns = session.list_columns().await.unwrap_or_default();
             let cancel = session.cancel_handle();
+            let (tables, columns) = load_schema(&mut *session, &cancel, SCHEMA_WAIT)
+                .await
+                .map_err(DriverError::connect)?;
             Ok::<_, DriverError>((session, version, role, tables, columns, cancel, tunnel))
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -1263,14 +1299,22 @@ impl Workspace {
         let session = session.clone();
         let pending = io::spawn(async move {
             let mut s = session.lock().await;
-            let tables = s.list_tables().await?;
-            // Columns only feed autocomplete: a failure there keeps the tree.
-            let columns = s.list_columns().await.unwrap_or_default();
-            Ok::<_, olv_drivers::DriverError>((tables, columns))
+            let cancel = s.cancel_handle();
+            load_schema(&mut **s, &cancel, SCHEMA_WAIT).await
         });
         cx.spawn_in(window, async move |this, cx| {
             let executor = cx.background_executor().clone();
-            if let Ok(Ok((tables, columns))) = pending.wait(&executor).await {
+            let result = pending.wait(&executor).await;
+            if let Ok(Err(why)) = &result {
+                let why = why.clone();
+                let _ = this.update(cx, |this, cx| {
+                    let _ = this.in_doc(doc_id, |this| {
+                        this.info(Level::Warning, format!("Tables not refreshed: {why}."));
+                        cx.notify();
+                    });
+                });
+            }
+            if let Ok(Ok((tables, columns))) = result {
                 let _ = this.update_in(cx, |this, window, cx| {
                     let _ = this.in_doc(doc_id, |this| {
                         *this.doc.schema.borrow_mut() = build_schema(&tables, columns);
@@ -3393,6 +3437,11 @@ impl Workspace {
                 .unwrap_or_default();
             if self.is_open(id) {
                 self.reconnect_id(id, window, cx);
+            } else if self.doc.active == Some(id)
+                && matches!(self.doc.conn, ConnState::Failed(_))
+            {
+                // It failed before the edit; the edit is likely the fix.
+                self.connect(id, window, cx);
             }
             self.info(Level::Info, format!("Saved {name}."));
             cx.notify();

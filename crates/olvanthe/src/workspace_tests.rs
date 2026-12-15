@@ -3017,3 +3017,50 @@ fn switching_during_a_query_asks_and_drops_its_result(cx: &mut TestAppContext) {
         assert!(w.doc.table.read(cx).delegate().result.rows.is_empty());
     });
 }
+
+/// A server that signs in but never sends the table list (seen for real:
+/// a VPN dropping big replies) must not leave "Connecting…" up forever.
+#[test]
+fn a_table_list_that_never_comes_gives_up_and_cancels() {
+    use olv_drivers::{
+        Capabilities, CancelHandle, ColumnRef, DriverError, ResultSink, Session, Summary,
+        TableDetail, TableRef,
+    };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    struct Hang(Arc<AtomicBool>);
+    #[async_trait::async_trait]
+    impl Session for Hang {
+        fn capabilities(&self) -> Capabilities {
+            Capabilities { transactions: false, cancel: true, explain: false, schemas: true }
+        }
+        async fn execute(&mut self, _: &str, _: &mut dyn ResultSink) -> Result<Summary, DriverError> {
+            std::future::pending().await
+        }
+        fn cancel_handle(&self) -> CancelHandle {
+            let flag = self.0.clone();
+            CancelHandle::new(move || flag.store(true, Ordering::SeqCst))
+        }
+        async fn begin(&mut self) -> Result<(), DriverError> { Ok(()) }
+        async fn commit(&mut self) -> Result<(), DriverError> { Ok(()) }
+        async fn rollback(&mut self) -> Result<(), DriverError> { Ok(()) }
+        async fn list_tables(&mut self) -> Result<Vec<TableRef>, DriverError> {
+            std::future::pending().await
+        }
+        async fn describe_table(&mut self, _: &TableRef) -> Result<TableDetail, DriverError> {
+            std::future::pending().await
+        }
+        async fn list_columns(&mut self) -> Result<Vec<ColumnRef>, DriverError> {
+            std::future::pending().await
+        }
+        async fn server_version(&mut self) -> Result<String, DriverError> { Ok("x".into()) }
+    }
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut s = Hang(cancelled.clone());
+    let cancel = s.cancel_handle();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+    let got = rt.block_on(super::load_schema(&mut s, &cancel, Duration::from_millis(50)));
+    let why = got.unwrap_err();
+    assert!(why.contains("table list did not arrive"), "{why}");
+    assert!(why.contains("VPN or firewall"), "{why}");
+    assert!(cancelled.load(Ordering::SeqCst), "the stuck query is cancelled");
+}
