@@ -463,6 +463,7 @@ impl Session for SqliteSession {
                 nullable: r[2] == Value::Int(0) && !key,
                 default: (!r[3].is_null()).then(|| r[3].to_string()),
                 primary_key: key,
+                comment: None,
             });
         }
 

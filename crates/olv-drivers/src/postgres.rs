@@ -621,7 +621,8 @@ impl Session for PgSession {
         let columns = q(
             "select a.attname::text, format_type(a.atttypid, a.atttypmod), \
                not a.attnotnull, pg_get_expr(d.adbin, d.adrelid), \
-               coalesce(a.attnum = any(pk.indkey), false) \
+               coalesce(a.attnum = any(pk.indkey), false), \
+               col_description(c.oid, a.attnum) \
              from pg_attribute a \
              join pg_class c on c.oid = a.attrelid \
              join pg_namespace n on n.oid = c.relnamespace \
@@ -661,7 +662,38 @@ impl Session for PgSession {
         .await
         .map_err(|e| map_err(&e))?;
 
+        let checks = q(
+            "select con.conname::text, pg_get_constraintdef(con.oid, true) \
+             from pg_constraint con \
+             join pg_class c on c.oid = con.conrelid \
+             join pg_namespace n on n.oid = c.relnamespace \
+             where con.contype = 'c' and n.nspname = $1 and c.relname = $2 \
+             order by con.conname",
+        )
+        .await
+        .map_err(|e| map_err(&e))?;
+
+        let comment = q("select obj_description(c.oid, 'pg_class') \
+             from pg_class c join pg_namespace n on n.oid = c.relnamespace \
+             where n.nspname = $1 and c.relname = $2")
+        .await
+        .map_err(|e| map_err(&e))?
+        .first()
+        .and_then(|r| r.get::<_, Option<String>>(0));
+
         Ok(TableDetail {
+            comment,
+            checks: checks
+                .iter()
+                .map(|r| CheckInfo {
+                    name: r.get(0),
+                    // "CHECK ((amount > 0))" → "(amount > 0)"
+                    expr: {
+                        let def: String = r.get(1);
+                        def.strip_prefix("CHECK ").map(str::to_owned).unwrap_or(def)
+                    },
+                })
+                .collect(),
             columns: columns
                 .iter()
                 .map(|r| ColumnInfo {
@@ -670,6 +702,7 @@ impl Session for PgSession {
                     nullable: r.get(2),
                     default: r.get(3),
                     primary_key: r.get(4),
+                    comment: r.get(5),
                 })
                 .collect(),
             indexes: indexes
@@ -926,6 +959,44 @@ mod tests {
         assert!(e.message.contains("did not answer"), "{}", e.message);
         assert!(t.elapsed() < Duration::from_secs(5));
         hold.abort();
+    }
+
+    /// CHECK constraints and comments show in the table's detail.
+    #[tokio::test]
+    async fn describes_checks_and_comments() {
+        let Some((cfg, pass)) = config() else { return };
+        let mut s = PgSession::connect(&cfg, pass.as_deref()).await.unwrap();
+        let t = format!("olv_chk_{}", std::process::id());
+        let mut sink = CollectSink::default();
+        for sql in [
+            format!("drop table if exists {t}"),
+            format!(
+                "create table {t} (id int primary key, amount numeric \
+                 constraint amount_positive check (amount > 0))"
+            ),
+            format!("comment on table {t} is 'Money in'"),
+            format!("comment on column {t}.amount is 'In rupees'"),
+        ] {
+            s.execute(&sql, &mut sink).await.unwrap();
+        }
+        let d = s
+            .describe_table(&TableRef {
+                schema: Some("public".into()),
+                name: t.clone(),
+                kind: TableKind::Table,
+            })
+            .await
+            .unwrap();
+        s.execute(&format!("drop table {t}"), &mut sink)
+            .await
+            .unwrap();
+        assert_eq!(d.comment.as_deref(), Some("Money in"));
+        assert_eq!(d.checks.len(), 1);
+        assert_eq!(d.checks[0].name, "amount_positive");
+        assert_eq!(d.checks[0].expr, "(amount > 0::numeric)");
+        let amount = d.columns.iter().find(|c| c.name == "amount").unwrap();
+        assert_eq!(amount.comment.as_deref(), Some("In rupees"));
+        assert_eq!(d.columns[0].comment, None);
     }
 
     /// A wrong password says so, as a connect error, without the password.

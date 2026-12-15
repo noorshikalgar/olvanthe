@@ -454,7 +454,8 @@ impl Session for MySqlSession {
 
         for r in self
             .bound(
-                "select column_name, column_type, is_nullable, column_default, column_key \
+                "select column_name, column_type, is_nullable, column_default, column_key, \
+                        column_comment \
                  from information_schema.columns where table_schema = ? and table_name = ? \
                  order by ordinal_position",
                 key.clone(),
@@ -468,7 +469,45 @@ impl Session for MySqlSession {
                 // MariaDB prints a NULL default as the word NULL.
                 default: r[3].clone().filter(|d| d != "NULL"),
                 primary_key: r[4].as_deref() == Some("PRI"),
+                comment: r[5].clone().filter(|c| !c.is_empty()),
             });
+        }
+
+        // Views say "VIEW" here; only a real comment counts.
+        detail.comment = self
+            .bound(
+                "select table_comment from information_schema.tables \
+                 where table_schema = ? and table_name = ? and table_type <> 'VIEW'",
+                key.clone(),
+            )
+            .await?
+            .into_iter()
+            .next()
+            .and_then(|r| r.into_iter().next().flatten())
+            .filter(|c| !c.is_empty());
+
+        // CHECK_CONSTRAINTS: MySQL 8.0.16+, MariaDB 10.2+. Older servers
+        // have none to show.
+        if let Ok(rows) = self
+            .bound(
+                "select cc.constraint_name, cc.check_clause \
+                 from information_schema.check_constraints cc \
+                 join information_schema.table_constraints tc \
+                   on tc.constraint_schema = cc.constraint_schema \
+                  and tc.constraint_name = cc.constraint_name \
+                  and tc.constraint_type = 'CHECK' \
+                 where tc.table_schema = ? and tc.table_name = ? \
+                 order by cc.constraint_name",
+                key.clone(),
+            )
+            .await
+        {
+            for r in rows {
+                detail.checks.push(CheckInfo {
+                    name: r[0].clone().unwrap_or_default(),
+                    expr: r[1].clone().unwrap_or_default(),
+                });
+            }
         }
 
         for r in self
@@ -1285,6 +1324,57 @@ mod tests {
         assert!(tables
             .iter()
             .all(|t| t.schema.as_deref() == Some(other.as_str())));
+    }
+
+    /// CHECK constraints and comments show in the table's detail.
+    async fn checks_and_comments(var: &str) {
+        let Some((cfg, pass)) = config(var) else {
+            return;
+        };
+        let mut s = MySqlSession::connect(&cfg, pass.as_deref()).await.unwrap();
+        let t = format!("olv_chk_{}", std::process::id());
+        let mut sink = CollectSink::default();
+        s.execute(&format!("drop table if exists {t}"), &mut sink)
+            .await
+            .unwrap();
+        s.execute(
+            &format!(
+                "create table {t} (id int primary key, \
+                 amount decimal(10,2) comment 'In rupees', \
+                 constraint amount_positive check (amount > 0)) comment = 'Money in'"
+            ),
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        let d = s
+            .describe_table(&TableRef {
+                schema: cfg.database.clone(),
+                name: t.clone(),
+                kind: TableKind::Table,
+            })
+            .await
+            .unwrap();
+        s.execute(&format!("drop table {t}"), &mut sink)
+            .await
+            .unwrap();
+        assert_eq!(d.comment.as_deref(), Some("Money in"));
+        assert_eq!(d.checks.len(), 1, "{:?}", d.checks);
+        assert_eq!(d.checks[0].name, "amount_positive");
+        assert!(d.checks[0].expr.contains("amount") && d.checks[0].expr.contains('0'));
+        let amount = d.columns.iter().find(|c| c.name == "amount").unwrap();
+        assert_eq!(amount.comment.as_deref(), Some("In rupees"));
+        assert_eq!(d.columns[0].comment, None);
+    }
+
+    #[tokio::test]
+    async fn mysql_describes_checks_and_comments() {
+        checks_and_comments("OLV_TEST_MYSQL").await;
+    }
+
+    #[tokio::test]
+    async fn mariadb_describes_checks_and_comments() {
+        checks_and_comments("OLV_TEST_MARIADB").await;
     }
 
     /// A wrong password says so, as a connect error, without the password.

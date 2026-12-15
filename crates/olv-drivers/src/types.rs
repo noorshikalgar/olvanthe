@@ -193,6 +193,17 @@ pub struct TableDetail {
     pub columns: Vec<ColumnInfo>,
     pub indexes: Vec<IndexInfo>,
     pub foreign_keys: Vec<ForeignKey>,
+    /// CHECK constraints (none on SQLite: its catalog does not list them).
+    pub checks: Vec<CheckInfo>,
+    /// `COMMENT ON TABLE` / MySQL's table comment.
+    pub comment: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckInfo {
+    pub name: String,
+    /// The condition as the server prints it, e.g. `(amount > 0)`.
+    pub expr: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,6 +214,7 @@ pub struct ColumnInfo {
     /// The default as the server prints it, e.g. `nextval('s'::regclass)`.
     pub default: Option<String>,
     pub primary_key: bool,
+    pub comment: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

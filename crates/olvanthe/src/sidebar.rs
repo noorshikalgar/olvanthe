@@ -958,12 +958,15 @@ impl Workspace {
                             .child(super::short_type(&c.data_type)),
                     )
                     .tooltip({
-                        let tip = format!(
+                        let mut tip = format!(
                             "{} {}{}  ·  double-click to insert",
                             c.name,
                             c.data_type.to_lowercase(),
                             if c.primary_key { ", primary key" } else { "" }
                         );
+                        if let Some(note) = &c.comment {
+                            tip.push_str(&format!("\n{note}"));
+                        }
                         move |window, cx| crate::menu_state::Tip::new(tip.clone()).build(window, cx)
                     })
                     .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
@@ -1024,6 +1027,7 @@ impl Workspace {
         for (gid, label, count) in [
             ("idx", "Indexes", d.indexes.len()),
             ("fk", "Foreign keys", d.foreign_keys.len()),
+            ("chk", "Checks", d.checks.len()),
         ] {
             if count == 0 {
                 continue;
@@ -1057,6 +1061,11 @@ impl Workspace {
                         };
                         (i.name.clone(), format!("({}){kind}", i.columns.join(", ")))
                     })
+                    .collect()
+            } else if gid == "chk" {
+                d.checks
+                    .iter()
+                    .map(|k| (k.name.clone(), k.expr.clone()))
                     .collect()
             } else {
                 d.foreign_keys

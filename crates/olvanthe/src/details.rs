@@ -279,7 +279,18 @@ impl Workspace {
                     })),
             );
 
-        let mut body = v_flex().pb_4().child(tiles).child(actions);
+        // The table's comment, in full: it is what the table is for.
+        let about = d.comment.clone().map(|c| {
+            div()
+                .id("details-comment")
+                .debug_selector(|| "details-comment".into())
+                .px_4()
+                .pb_2()
+                .text_size(px(ts::BODY))
+                .text_color(colors::text_muted())
+                .child(c)
+        });
+        let mut body = v_flex().pb_4().children(about).child(tiles).child(actions);
 
         // Columns.
         let open = |id: &str| !self.details_closed.contains(id);
@@ -320,7 +331,7 @@ impl Workspace {
                 if let Some(def) = &c.default {
                     facts.push(format!("default {def}"));
                 }
-                let tip = format!(
+                let mut tip = format!(
                     "{} {}{}",
                     c.name,
                     c.data_type.to_lowercase(),
@@ -330,6 +341,12 @@ impl Workspace {
                         format!(", {}", facts.join(", "))
                     }
                 );
+                // A column's comment says what it holds: first in the row,
+                // in full in the tooltip.
+                if let Some(note) = &c.comment {
+                    tip.push_str(&format!("\n{note}"));
+                    facts.insert(0, note.clone());
+                }
                 body = body.child(
                     h_flex()
                         .id(SharedString::from(format!("dcol-{}", c.name)))
@@ -425,6 +442,32 @@ impl Workspace {
                                     .font_family(crate::fonts::mono())
                                     .text_color(colors::text_muted())
                                     .child(i.columns.join(", ")),
+                            ),
+                    );
+                }
+            }
+        }
+
+        // Checks: name, then the condition in full.
+        if !d.checks.is_empty() {
+            body = body.child(self.section_head("chk", "Checks", d.checks.len(), cx));
+            if open("chk") {
+                for k in &d.checks {
+                    body = body.child(
+                        v_flex()
+                            .px_4()
+                            .py_1()
+                            .debug_selector({
+                                let s = format!("dchk-{}", k.name);
+                                move || s.clone()
+                            })
+                            .child(div().min_w_0().truncate().child(k.name.clone()))
+                            .child(
+                                div()
+                                    .text_size(px(ts::SMALL))
+                                    .font_family(crate::fonts::mono())
+                                    .text_color(colors::text_muted())
+                                    .child(k.expr.clone()),
                             ),
                     );
                 }

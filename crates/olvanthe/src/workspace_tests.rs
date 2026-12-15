@@ -737,6 +737,76 @@ fn a_hanging_connect_does_not_trap_the_tab(cx: &mut TestAppContext) {
     assert_eq!(rows(&f), 3);
 }
 
+/// A table's comment and CHECK constraints show in the details panel, and
+/// Checks is a group under the table in the tree.
+#[gpui::test]
+fn checks_and_comments_show_in_the_explorer(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    if connect_lab_pg(&mut f).is_none() {
+        return;
+    }
+    let t = format!("olv_ui_chk_{}", std::process::id());
+    run_all_confirmed(
+        &mut f,
+        &format!(
+            "drop table if exists {t}; \
+             create table {t} (id int primary key, amount numeric \
+               constraint amount_positive check (amount > 0)); \
+             comment on table {t} is 'Money in'; \
+             comment on column {t}.amount is 'In rupees';"
+        ),
+    );
+    let name = t.clone();
+    wait(&mut f, "tree has it", move |w| {
+        w.doc.tables.iter().any(|x| x.name == name)
+    });
+    click(&mut f, Box::leak(format!("tbl-{t}").into_boxed_str()));
+    let q = t.clone();
+    wait(&mut f, "described", move |w| {
+        w.doc
+            .expanded
+            .iter()
+            .any(|((_, n), d)| *n == q && matches!(d, super::Detail::Ready(_)))
+    });
+    assert!(on_screen(&mut f, "details-comment"));
+    assert!(on_screen(&mut f, "dchk-amount_positive"));
+    let q = t.clone();
+    let group = f.ws.read_with(&f.cx, move |w, _| {
+        w.doc.expanded.iter().any(|((_, n), d)| {
+            *n == q
+                && matches!(d, super::Detail::Ready(d) if d.checks.len() == 1
+                && d.comment.as_deref() == Some("Money in")
+                && d.columns.iter().any(|c| c.comment.as_deref() == Some("In rupees")))
+        })
+    });
+    assert!(group, "the detail carries the check and both comments");
+    click(&mut f, Box::leak(format!("tbl-open-{t}").into_boxed_str()));
+    assert!(
+        on_screen(&mut f, Box::leak(format!("chk-{t}").into_boxed_str())),
+        "Checks group in the tree"
+    );
+
+    run_all_confirmed(&mut f, &format!("drop table {t};"));
+}
+
+/// Runs every statement of `sql`, says yes to the risky-statement banner
+/// when it asks, and waits for this run (not an earlier one) to end.
+fn run_all_confirmed(f: &mut Fixture, sql: &str) {
+    let before = f.ws.read_with(&f.cx, |w, _| w.doc.log.len());
+    set_sql(f, sql);
+    f.cx.simulate_keystrokes("ctrl-shift-enter");
+    f.cx.run_until_parked();
+    if f.ws.read_with(&f.cx, |w, _| w.doc.pending.is_some()) {
+        f.cx.simulate_keystrokes("enter");
+    }
+    wait(f, "the run ended", move |w| {
+        w.doc.log.len() > before && !matches!(w.doc.run, RunState::Running { .. })
+    });
+    f.ws.read_with(&f.cx, |w, _| {
+        assert!(matches!(w.doc.run, RunState::Done(_)), "{sql} failed");
+    });
+}
+
 /// A cancel the user asked for reads "Stopped" in amber, not "Error".
 #[gpui::test]
 fn a_cancelled_query_reads_stopped_not_error(cx: &mut TestAppContext) {
@@ -800,9 +870,7 @@ fn schema_pick_journey(f: &mut Fixture) {
         );
     });
 
-    set_sql(f, &format!("drop schema {schema} cascade;"));
-    click(f, "run");
-    wait(f, "dropped", finished);
+    run_all_confirmed(f, &format!("drop schema {schema} cascade;"));
 }
 
 // ---- SSH hosts (needs OLV_TEST_SSH=user:pass@host:port) ---------------------
@@ -2931,6 +2999,7 @@ fn generated_statements_name_every_column() {
         nullable: !pk,
         default: None,
         primary_key: pk,
+        comment: None,
     };
     let cols = [col("id", "INTEGER", true), col("Label", "text", false)];
     let q = |n: &str| olv_sql::quote_ident(n, olv_sql::QuoteStyle::Double);
