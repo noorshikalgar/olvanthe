@@ -4088,7 +4088,7 @@ fn layout_glyph(edge: PanelEdge, on: bool, enabled: bool) -> Div {
         .border_color(ink)
         .overflow_hidden();
     let body = div().flex_1();
-    div().w(px(16.)).h(px(13.)).child(match edge {
+    div().flex_none().w(px(16.)).h(px(13.)).child(match edge {
         PanelEdge::Left => frame
             .flex_row()
             .child(part.w(px(4.)).h_full())
@@ -4276,25 +4276,20 @@ impl Workspace {
         } else {
             format!("Show table details ({m}+I)")
         };
-        // One segmented control, framed like the command field beside it.
+        // One tight group: no gap between the three, a wider gap after.
         h_flex()
             .id("layout-group")
             .debug_selector(|| "layout-group".into())
-            .h(px(28.))
-            .p(px(2.))
-            .gap(px(2.))
-            .rounded(px(8.))
-            .bg(colors::bg_base())
-            .border_1()
-            .border_color(colors::border())
+            .mr_1()
             .child(
                 button("layout-left")
                     .debug_selector(|| "layout-left".into())
                     .ghost()
                     .small()
-                    .h(px(22.))
-                    .w(px(30.))
-                    .rounded(px(6.))
+                    .h(px(24.))
+                    .w(px(26.))
+                    .px_0()
+                    .rounded(px(5.))
                     .child(layout_glyph(PanelEdge::Left, side_on, true))
                     .tooltip(side_tip)
                     .on_click(cx.listener(|this, _, w, cx| {
@@ -4306,9 +4301,10 @@ impl Workspace {
                     .debug_selector(|| "layout-bottom".into())
                     .ghost()
                     .small()
-                    .h(px(22.))
-                    .w(px(30.))
-                    .rounded(px(6.))
+                    .h(px(24.))
+                    .w(px(26.))
+                    .px_0()
+                    .rounded(px(5.))
                     .child(layout_glyph(PanelEdge::Bottom, out_on, true))
                     .tooltip(out_tip)
                     .on_click(cx.listener(|this, _, w, cx| {
@@ -4320,9 +4316,10 @@ impl Workspace {
                     .debug_selector(|| "layout-right".into())
                     .ghost()
                     .small()
-                    .h(px(22.))
-                    .w(px(30.))
-                    .rounded(px(6.))
+                    .h(px(24.))
+                    .w(px(26.))
+                    .px_0()
+                    .rounded(px(5.))
                     .child(layout_glyph(PanelEdge::Right, details_on, details_ok))
                     .tooltip(details_tip)
                     .off(!details_ok)
