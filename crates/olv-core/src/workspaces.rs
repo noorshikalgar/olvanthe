@@ -17,6 +17,8 @@ use crate::{ConnectionStore, StoreError};
 /// The id of the workspace that lives in the data folder itself.
 pub const DEFAULT_WORKSPACE: &str = "default";
 const DEFAULT_NAME: &str = "Default workspace";
+/// Longest name allowed, in characters: it has to fit the top bar.
+pub const NAME_MAX: usize = 60;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceEntry {
@@ -34,6 +36,8 @@ impl WorkspaceEntry {
 pub enum WorkspaceError {
     #[error("Give the workspace a name.")]
     EmptyName,
+    #[error("Keep the name to {NAME_MAX} characters or fewer.")]
+    NameTooLong,
     #[error("There is already a workspace called \"{0}\".")]
     NameTaken(String),
     #[error("The default workspace cannot be deleted.")]
@@ -133,6 +137,9 @@ impl Workspaces {
         let name = name.trim();
         if name.is_empty() {
             return Err(WorkspaceError::EmptyName);
+        }
+        if name.chars().count() > NAME_MAX {
+            return Err(WorkspaceError::NameTooLong);
         }
         let taken = self
             .all()
@@ -237,6 +244,9 @@ mod tests {
         assert!(ws.dir(&acme.id).is_dir());
         assert_eq!(ws.create(" client acme ").unwrap_err(), WorkspaceError::NameTaken("client acme".into()));
         assert_eq!(ws.create("  ").unwrap_err(), WorkspaceError::EmptyName);
+        assert_eq!(ws.create(&"n".repeat(61)).unwrap_err(), WorkspaceError::NameTooLong);
+        let jp = ws.create(&"日本".repeat(30)).expect("60 characters, not bytes");
+        ws.remove(&jp.id).unwrap();
 
         let mut store = ConnectionStore::load(ws.connections_path(&acme.id)).unwrap();
         store.upsert(ConnectionConfig::sqlite("a", "a.db")).unwrap();
@@ -256,6 +266,19 @@ mod tests {
         assert!(!ws.dir(&acme.id).exists(), "its folder is gone");
         assert!(ws.current().is_default(), "back on the default one");
         assert_eq!(Workspaces::load(dir.path()).all().len(), 1);
+    }
+
+    /// There is no cap on how many: each is a folder and a line in the list.
+    #[test]
+    fn many_workspaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ws = Workspaces::load(dir.path());
+        for i in 0..100 {
+            ws.create(&format!("Client {i:03}")).unwrap();
+        }
+        let back = Workspaces::load(dir.path());
+        assert_eq!(back.all().len(), 101);
+        assert_eq!(back.all()[100].name, "Client 099", "kept in the order made");
     }
 
     #[test]

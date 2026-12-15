@@ -102,17 +102,16 @@ impl ResultSet {
     }
 }
 
-/// One-line display text for a value.
+/// One-line display text for a value. A line break shows as "↵" so text
+/// that had several lines does not pass for one; a tab is a space.
 pub fn display_text(v: &Value) -> String {
-    let s = v.to_string();
+    let s = v.to_string().replace("\r\n", "\n");
     let one_line: String = s
         .chars()
-        .map(|c| {
-            if c == '\n' || c == '\r' || c == '\t' {
-                ' '
-            } else {
-                c
-            }
+        .map(|c| match c {
+            '\n' | '\r' => '↵',
+            '\t' => ' ',
+            c => c,
         })
         .collect();
     if one_line.chars().count() > CELL_DISPLAY_CHARS {
@@ -146,9 +145,11 @@ mod tests {
     #[test]
     fn cell_text_is_one_line() {
         let rs = sample();
-        assert_eq!(rs.cell_text(0, 1), "hello world line 2");
+        assert_eq!(rs.cell_text(0, 1), "hello world↵line 2");
         assert_eq!(rs.cell_text(1, 1), "NULL");
         assert_eq!(rs.cell_text(9, 9), "");
+        let crlf = Value::Text("a\r\nb\rc".into());
+        assert_eq!(display_text(&crlf), "a↵b↵c", "a Windows line break is one mark");
     }
 
     #[test]

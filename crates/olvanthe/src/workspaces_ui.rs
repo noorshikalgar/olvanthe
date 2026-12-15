@@ -41,12 +41,27 @@ impl Workspace {
                     .text_size(px(ts::BODY))
                     .text_color(colors::text_muted())
                     .child("/")
-                    .child(div().text_color(colors::text_soft()).child(current.name.clone()))
+                    // Long names are cut so the command field keeps its place.
+                    .child(
+                        div()
+                            .max_w(px(220.))
+                            .truncate()
+                            .text_color(colors::text_soft())
+                            .child(current.name.clone()),
+                    )
                     .child(icons::chevron_down().size(px(12.))),
             )
-            .tooltip("Switch workspace: its own connections, tunnels, tabs and history")
+            .tooltip(format!(
+                "{} \u{b7} switch workspace (each has its own connections, tunnels, tabs and history)",
+                current.name
+            ))
             .dropdown_menu(move |menu, _, _| {
-                let mut menu = menu.min_w(px(MENU_MIN_W + 60.)).label("Switch workspace");
+                // Scrolls past half the window, however many there are.
+                let mut menu = menu
+                    .min_w(px(MENU_MIN_W + 60.))
+                    .max_w(px(420.))
+                    .scrollable(true)
+                    .label("Switch workspace");
                 // Read fresh when opened, so counts are current.
                 let list = Workspaces::load(&root);
                 let now = list.current().id;
@@ -60,7 +75,14 @@ impl Workspace {
                             h_flex()
                                 .w_full()
                                 .gap_4()
-                                .child(div().flex_1().child(name.clone()))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .max_w(px(230.))
+                                        .truncate()
+                                        .child(name.clone()),
+                                )
                                 .child(
                                     div()
                                         .text_size(px(ts::SMALL))
@@ -82,6 +104,9 @@ impl Workspace {
                                 )
                         })
                         .icon(icons::in_menu(icons::workspace()))
+                        // Lets the menu open scrolled to the one in use; our
+                        // own icon takes the kit's check slot, the tick is ours.
+                        .checked(on)
                         .on_click(move |_, window, cx| {
                             let id = id.clone();
                             let _ = ws.update(cx, |this, cx| {
@@ -104,7 +129,7 @@ impl Workspace {
                             }),
                     )
                     .item(
-                        PopupMenuItem::new(format!("Rename \"{}\"…", current.name))
+                        PopupMenuItem::new(format!("Rename \"{}\"…", short(&current.name)))
                             .icon(icons::in_menu(icons::edit()))
                             .on_click(move |_, window, cx| {
                                 let id = rid.clone();
@@ -115,7 +140,7 @@ impl Workspace {
                     );
                 if !current.is_default() {
                     menu = menu.item(
-                        PopupMenuItem::new(format!("Delete \"{}\"…", current.name))
+                        PopupMenuItem::new(format!("Delete \"{}\"…", short(&current.name)))
                             .icon(icons::in_menu(icons::delete()))
                             .on_click(move |_, window, cx| {
                                 let id = did.clone();
@@ -205,7 +230,21 @@ impl Workspace {
             .filter(|t| matches!(t, MainTab::Terminal(_)))
             .count();
         let tunnels = self.tunnel_runs.len();
+        let queries = std::iter::once(&self.doc)
+            .chain(&self.parked)
+            .filter(|d| matches!(d.run, super::RunState::Running { .. }))
+            .count();
         let mut parts = Vec::new();
+        if queries > 0 {
+            parts.push(if queries == 1 {
+                "stops 1 running query".to_string()
+            } else {
+                format!("stops {queries} running queries")
+            });
+        }
+        if self.export_job.is_some() {
+            parts.push("stops the export".to_string());
+        }
         if terms > 0 {
             parts.push(if terms == 1 {
                 "closes 1 terminal".to_string()
@@ -435,5 +474,15 @@ impl Workspace {
                         ),
                 ),
         )
+    }
+}
+
+/// A name cut for a menu label.
+fn short(name: &str) -> String {
+    const MAX: usize = 28;
+    if name.chars().count() > MAX {
+        format!("{}…", name.chars().take(MAX - 1).collect::<String>().trim_end())
+    } else {
+        name.to_string()
     }
 }

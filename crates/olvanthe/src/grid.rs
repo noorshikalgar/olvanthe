@@ -51,6 +51,17 @@ impl ResultDelegate {
 /// for sizing columns from their text.
 pub const MONO_ADVANCE: f32 = 7.8;
 
+/// A first column at most this wide (an id, a code) stays pinned on the left
+/// while the rest scroll sideways, so a row is still known on column 30.
+pub const PIN_FIRST_MAX: f32 = 160.;
+
+/// Double-click on a column edge fits it to its text up to this many
+/// characters (the automatic width stops at 48); longer values stay cut,
+/// with the whole value in the Value panel.
+const FIT_MAX_CHARS: usize = 160;
+/// Rows read when fitting a column by double-click.
+const FIT_ROWS: usize = 2_000;
+
 impl TableDelegate for ResultDelegate {
     fn columns_count(&self, _: &App) -> usize {
         self.result.columns.len()
@@ -63,7 +74,10 @@ impl TableDelegate for ResultDelegate {
     fn column(&self, col_ix: usize, _: &App) -> Column {
         let c = &self.result.columns[col_ix];
         let width = self.widths.get(col_ix).copied().unwrap_or(120.);
-        let col = Column::new(format!("c{col_ix}"), c.name.clone()).width(px(width));
+        let mut col = Column::new(format!("c{col_ix}"), c.name.clone()).width(px(width));
+        if col_ix == 0 && width <= PIN_FIRST_MAX && self.result.columns.len() > 1 {
+            col = col.fixed_left();
+        }
         if c.numeric {
             col.text_right()
         } else {
@@ -117,6 +131,30 @@ impl TableDelegate for ResultDelegate {
             .child(c.name.clone())
     }
 
+    /// Double-click on a column's edge: as wide as its longest value (first
+    /// rows, up to FIT_MAX_CHARS) or its name, whichever is wider.
+    fn fit_column(
+        &mut self,
+        col_ix: usize,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> Option<Pixels> {
+        let header = self.result.columns.get(col_ix)?.name.chars().count() + 2;
+        let longest = self
+            .result
+            .rows
+            .iter()
+            .take(FIT_ROWS)
+            .map(|r| {
+                r.get(col_ix)
+                    .map_or(0, |v| olv_grid::display_text(v).chars().count())
+            })
+            .max()
+            .unwrap_or(0);
+        let chars = header.max(longest).clamp(4, FIT_MAX_CHARS);
+        Some(px(chars as f32 * MONO_ADVANCE))
+    }
+
     fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<SharedString> {
         Some(self.result.cell_text(row_ix, col_ix).into())
     }
@@ -130,7 +168,7 @@ mod tests {
 
     use std::time::{Duration, Instant};
 
-    use gpui_kit::component::table::{DataTable, TableState};
+    use gpui_kit::component::table::{DataTable, TableDelegate as _, TableState};
     use gpui_kit::component::Sizable;
     use gpui_kit::{
         size, App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render,
@@ -229,5 +267,49 @@ mod tests {
             p95 < Duration::from_millis(16),
             "p95 frame {p95:?} is over budget"
         );
+    }
+    /// 40 columns of long text: automatic widths stop at 48 characters, a
+    /// narrow id column is pinned, and double-clicking an edge fits the full
+    /// text (up to 160 characters).
+    #[gpui::test]
+    fn wide_results_pin_the_id_and_fit_on_request(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut d = ResultDelegate::default();
+        let mut cols = vec![Column::new("id", "int8")];
+        cols.extend((1..40).map(|i| Column::new(format!("text_{i}"), "text")));
+        d.reset(cols);
+        let rows = (0..50)
+            .map(|r| {
+                let mut v = vec![Value::Int(r)];
+                v.extend((1..40).map(|_| Value::Text("y".repeat(120))));
+                v
+            })
+            .collect();
+        d.push_rows(rows);
+        let window = cx.add_window(|window, cx| GridView {
+            table: cx.new(|cx| TableState::new(d, window, cx)),
+        });
+        cx.run_until_parked();
+        let table = window.update(cx, |v, _, _| v.table.clone()).unwrap();
+        cx.update_window(window.into(), |_, window, cx: &mut App| {
+            table.update(cx, |t, cx| {
+                let auto = t.col_width(1).unwrap();
+                assert!(
+                    (f32::from(auto) - (48. * super::MONO_ADVANCE + 24.)).abs() < 0.5,
+                    "automatic width stops at 48 chars: {auto:?}"
+                );
+                let id = t.delegate().column(0, cx);
+                assert!(id.fixed.is_some(), "a narrow first column is pinned");
+                let text = t.delegate().column(1, cx);
+                assert!(text.fixed.is_none());
+                assert!(t.fit_col(1, window, cx), "the grid answers a fit");
+                let fitted = t.col_width(1).unwrap();
+                assert!(
+                    f32::from(fitted) > 120. * super::MONO_ADVANCE,
+                    "fitted to all 120 chars: {fitted:?}"
+                );
+            });
+        })
+        .unwrap();
     }
 }

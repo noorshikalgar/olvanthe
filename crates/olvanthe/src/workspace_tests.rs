@@ -2983,3 +2983,37 @@ fn switching_with_a_terminal_open_asks_first(cx: &mut TestAppContext) {
         );
     });
 }
+
+/// Switching while a query runs says it stops it; the late result never
+/// lands in the other workspace.
+#[gpui::test]
+fn switching_during_a_query_asks_and_drops_its_result(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    wait(&mut f, "tables", |w| !w.doc.tables.is_empty());
+    let id = f.ws.update(&mut f.cx, |w, _| w.workspaces.create("Other").unwrap().id);
+    set_sql(
+        &mut f,
+        "with recursive c(x) as (select 1 union all select x + 1 from c where x < 30000000) select count(*) from c;",
+    );
+    f.cx.simulate_keystrokes("ctrl-enter");
+    f.ws.read_with(&f.cx, |w, _| {
+        assert!(matches!(w.doc.run, RunState::Running { .. }), "the query is running")
+    });
+    f.cx.update(|window, cx| {
+        f.ws.update(cx, |w, cx| w.request_switch_workspace(&id, window, cx))
+    });
+    let msg = f.ws.read_with(&f.cx, |w, _| w.confirm.as_ref().unwrap().message.clone());
+    assert!(msg.contains("stops 1 running query"), "{msg}");
+    click(&mut f, "confirm-yes");
+    assert_eq!(ws_current(&f).name, "Other");
+    // Give the old query time to finish (or not); nothing may arrive here.
+    for _ in 0..50 {
+        f.cx.executor().advance_clock(crate::io::TICK);
+        f.cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    f.ws.read_with(&f.cx, |w, cx| {
+        assert!(matches!(w.doc.run, RunState::Idle), "no result from the old workspace");
+        assert!(w.doc.table.read(cx).delegate().result.rows.is_empty());
+    });
+}
