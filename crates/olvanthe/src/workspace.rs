@@ -7992,6 +7992,7 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::startup::first_frame();
         let active_terminal = match self.tabs.get(self.active_tab) {
             Some(MainTab::Terminal(t)) => Some(t.clone()),
             _ => None,

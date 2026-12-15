@@ -16,6 +16,7 @@ mod memory;
 mod menu_state;
 mod runtime;
 mod ssh;
+mod startup;
 mod terminal_view;
 mod value_view;
 mod workspace;
@@ -24,6 +25,7 @@ use gpui_kit::*;
 use olv_core::Settings;
 
 fn main() {
+    startup::mark_start();
     runtime::init();
     let settings = olv_core::config_dir()
         .and_then(|dir| Settings::load(&dir.join("settings.toml")))
