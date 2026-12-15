@@ -7,6 +7,13 @@ fn lucide(name: &str) -> Icon {
     Icon::empty().path(format!("icons/{name}.svg"))
 }
 
+/// A menu item's icon: muted like the design's text-3, with room before
+/// the label (the kit leaves only 4 px).
+pub fn in_menu(icon: Icon) -> Icon {
+    use gpui_kit::{px, Styled};
+    icon.text_color(crate::colors::text_muted()).mr(px(4.))
+}
+
 macro_rules! icons {
     ($($fn_name:ident => $file:literal),* $(,)?) => {
         $(pub fn $fn_name() -> Icon { lucide($file) })*

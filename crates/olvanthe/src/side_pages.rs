@@ -731,6 +731,7 @@ impl Workspace {
                     ),
             )
             .dropdown_menu(move |mut menu, _, _| {
+                menu = menu.min_w(px(super::MENU_MIN_W));
                 for (id, name) in hosts.clone() {
                     let ws = ws.clone();
                     menu = menu.item(
@@ -1003,9 +1004,10 @@ impl Workspace {
                             .child(e)
                     }))
                     .context_menu(move |menu, _, _| {
+                        let menu = menu.min_w(px(super::MENU_MIN_W));
                         let (a, b) = (ws.clone(), ws.clone());
                         let mut menu =
-                            menu.item(PopupMenuItem::new("Edit…").icon(icons::edit()).on_click(
+                            menu.item(PopupMenuItem::new("Edit…").icon(icons::in_menu(icons::edit())).on_click(
                                 move |_, window, cx| {
                                     let _ = a.update(cx, |this, cx| {
                                         this.open_tunnel_form(Some(id), window, cx)
@@ -1015,7 +1017,7 @@ impl Workspace {
                         if let Some(addr) = menu_addr.clone() {
                             menu = menu.item(
                                 PopupMenuItem::new("Copy address")
-                                    .icon(icons::copy())
+                                    .icon(icons::in_menu(icons::copy()))
                                     .on_click(move |_, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
                                             addr.clone(),
@@ -1025,7 +1027,7 @@ impl Workspace {
                         }
                         menu.separator().item(
                             PopupMenuItem::new("Delete…")
-                                .icon(icons::delete())
+                                .icon(icons::in_menu(icons::delete()))
                                 .on_click(move |_, window, cx| {
                                     let _ = b.update(cx, |this, cx| {
                                         this.ask_delete_tunnel(id, window, cx)

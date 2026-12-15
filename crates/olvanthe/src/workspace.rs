@@ -3700,10 +3700,11 @@ fn connection_menu(
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     type Handler = fn(&mut Workspace, Uuid, &mut Window, &mut Context<Workspace>);
     move |menu, _, _| {
+        let menu = menu.min_w(px(MENU_MIN_W));
         let item = |label: &'static str, icon: Icon, action: Box<dyn Action>, f: Handler| {
             let ws = ws.clone();
             PopupMenuItem::new(label)
-                .icon(icon)
+                .icon(icons::in_menu(icon))
                 .action(action)
                 .on_click(move |_, window, cx| {
                     let _ = ws.update(cx, |this, cx| f(this, id, window, cx));
@@ -3712,7 +3713,7 @@ fn connection_menu(
         let plain = |label: &'static str, icon: Icon, f: Handler| {
             let ws = ws.clone();
             PopupMenuItem::new(label)
-                .icon(icon)
+                .icon(icons::in_menu(icon))
                 .on_click(move |_, window, cx| {
                     let _ = ws.update(cx, |this, cx| f(this, id, window, cx));
                 })
@@ -3776,11 +3777,12 @@ fn history_menu(
     can_run: bool,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     move |menu, _, _| {
+        let menu = menu.min_w(px(MENU_MIN_W));
         type Act = fn(&mut Workspace, Uuid, String, &mut Window, &mut Context<Workspace>);
         let item = |label: &'static str, icon: Icon, f: Act| {
             let (ws, sql) = (ws.clone(), sql.clone());
             PopupMenuItem::new(label)
-                .icon(icon)
+                .icon(icons::in_menu(icon))
                 .on_click(move |_, window, cx| {
                     let _ = ws.update(cx, |this, cx| f(this, ran_on, sql.clone(), window, cx));
                 })
@@ -3819,6 +3821,7 @@ fn tab_menu(
     last_closed: Option<String>,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
     move |menu, _, _| {
+        let menu = menu.min_w(px(MENU_MIN_W));
         let on = |f: fn(&mut Workspace, Option<EntityId>, &mut Window, &mut Context<Workspace>)| {
             let ws = ws.clone();
             move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
@@ -3844,7 +3847,7 @@ fn tab_menu(
                 .separator()
                 .item(
                     PopupMenuItem::new("Close")
-                        .icon(icons::close())
+                        .icon(icons::in_menu(icons::close()))
                         .action(Box::new(CloseTab))
                         .on_click(on(|this, tab, window, cx| {
                             if let Some(ix) = tab.and_then(|id| this.tab_index(id)) {
@@ -3855,14 +3858,14 @@ fn tab_menu(
         }
         menu.item(
             PopupMenuItem::new("Close others")
-                .icon(icons::close_others())
+                .icon(icons::in_menu(icons::close_others()))
                 .on_click(on(|this, tab, window, cx| {
                     this.close_other_tabs(tab, window, cx)
                 })),
         )
         .item(
             PopupMenuItem::new("Close to the right")
-                .icon(icons::close_right())
+                .icon(icons::in_menu(icons::close_right()))
                 .on_click(on(|this, tab, window, cx| {
                     this.close_tabs_to_right(tab, window, cx)
                 })),
@@ -4107,6 +4110,10 @@ fn layout_glyph(edge: PanelEdge, on: bool, enabled: bool) -> Div {
     })
 }
 
+/// Menus are at least this wide, so short ones do not look cramped and
+/// the shortcut column has room (VISUAL.md: menus ~240).
+pub(crate) const MENU_MIN_W: f32 = 220.;
+
 /// `disabled` that also puts the arrow back: a button that does nothing
 /// must not look clickable.
 pub(crate) trait ButtonOff {
@@ -4214,6 +4221,7 @@ impl Workspace {
                         .icon(if light { icons::sun() } else { icons::moon() })
                         .tooltip(format!("Theme and layout ({m}+K {m}+T cycles themes)"))
                         .dropdown_menu(move |mut menu, _, _| {
+                            menu = menu.min_w(px(MENU_MIN_W));
                             menu = menu.label("Theme");
                             for t in colors::THEMES {
                                 let ws = ws.clone();
@@ -5011,6 +5019,7 @@ impl Workspace {
             )
             .tooltip("The connection this tab runs on")
             .dropdown_menu(move |mut menu, _, _| {
+                menu = menu.min_w(px(MENU_MIN_W));
                 for (id, name, env) in choices.clone() {
                     let ws = ws.clone();
                     menu = menu.item(
@@ -5024,7 +5033,7 @@ impl Workspace {
                 let ws = ws.clone();
                 menu.separator().item(
                     PopupMenuItem::new("New connection…")
-                        .icon(icons::plus())
+                        .icon(icons::in_menu(icons::plus()))
                         .action(Box::new(NewConnection))
                         .on_click(move |_, window, cx| {
                             let _ = ws
@@ -5368,6 +5377,7 @@ impl Workspace {
                     .icon(icons::chevron_down())
                     .tooltip(format!("All {count} open tabs"))
                     .dropdown_menu(move |mut menu, _, _| {
+                        menu = menu.min_w(px(MENU_MIN_W));
                         for (group, list) in groups.clone() {
                             menu = menu.label(group);
                             for (ix, label, active) in list {
@@ -5395,10 +5405,11 @@ impl Workspace {
                 .icon(icons::plus())
                 .tooltip("New tab")
                 .dropdown_menu(move |menu, _, _| {
+                    let menu = menu.min_w(px(MENU_MIN_W));
                     let (a, b) = (ws.clone(), ws.clone());
                     menu.item(
                         PopupMenuItem::new("New SQL editor")
-                            .icon(icons::sql_file())
+                            .icon(icons::in_menu(icons::sql_file()))
                             .action(Box::new(NewSqlEditor))
                             .on_click(move |_, window, cx| {
                                 let _ = a.update(cx, |this, cx| {
@@ -5408,7 +5419,7 @@ impl Workspace {
                     )
                     .item(
                         PopupMenuItem::new("New terminal")
-                            .icon(icons::terminal())
+                            .icon(icons::in_menu(icons::terminal()))
                             .action(Box::new(NewTerminal))
                             .on_click(move |_, window, cx| {
                                 let _ = b.update(cx, |this, cx| {
@@ -6193,6 +6204,7 @@ impl Workspace {
                 .label("Export")
                 .tooltip("Save every row to a file: runs the query again on a second connection")
                 .dropdown_menu(move |mut menu, _, _| {
+                    menu = menu.min_w(px(MENU_MIN_W));
                     for (label, kind) in [
                         ("CSV", ExportKind::Csv),
                         ("JSON", ExportKind::Json),

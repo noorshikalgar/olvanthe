@@ -595,11 +595,12 @@ impl Workspace {
         let ws = cx.entity().downgrade();
         let is_view = t.kind == TableKind::View;
         move |menu, window, cx| {
+            let menu = menu.min_w(px(super::MENU_MIN_W));
             type Act = fn(&mut Workspace, &TableRef, &mut Window, &mut Context<Workspace>);
             let item = |label: &'static str, icon: gpui_kit::component::Icon, f: Act| {
                 let (ws, t) = (ws.clone(), t.clone());
                 PopupMenuItem::new(label)
-                    .icon(icon)
+                    .icon(icons::in_menu(icon))
                     .on_click(move |_, window, cx| {
                         let _ = ws.update(cx, |this, cx| f(this, &t, window, cx));
                     })
@@ -631,11 +632,12 @@ impl Workspace {
                 |this, t, w, cx| this.table_in_new_tab(t, w, cx),
             ))
             .submenu_with_icon(
-                Some(icons::generate()),
+                Some(icons::in_menu(icons::generate())),
                 "Generate SQL",
                 window,
                 cx,
                 move |m, _, _| {
+                    let m = m.min_w(px(super::MENU_MIN_W));
                     let m = m.item(PopupMenuItem::new("SELECT").on_click(g1.clone()));
                     if is_view {
                         return m;
@@ -942,11 +944,12 @@ impl Workspace {
                         }
                     }))
                     .context_menu(move |menu, _, _| {
+                        let menu = menu.min_w(px(super::MENU_MIN_W));
                         let (a, b) = (ws.clone(), ws.clone());
                         let (x, y) = (n2.clone(), n2.clone());
                         menu.item(
                             PopupMenuItem::new("Insert at cursor")
-                                .icon(icons::insert())
+                                .icon(icons::in_menu(icons::insert()))
                                 .on_click(move |_, window, cx| {
                                     let _ = a.update(cx, |this, cx| {
                                         this.insert_at_caret(&x, window, cx)
@@ -955,7 +958,7 @@ impl Workspace {
                         )
                         .item(
                             PopupMenuItem::new("Copy name")
-                                .icon(icons::copy())
+                                .icon(icons::in_menu(icons::copy()))
                                 .on_click(move |_, _, cx| {
                                     let _ = b.update(cx, |this, cx| this.copy_text(y.clone(), cx));
                                 }),

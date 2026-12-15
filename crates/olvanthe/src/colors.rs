@@ -176,6 +176,10 @@ pub fn apply_to_theme(theme: &mut Theme) {
     c.button_secondary_hover = bg_selected().into();
     c.button_secondary_foreground = text().into();
     c.muted = bg_panel().into();
+    // Hover and keyboard highlight in menus and lists: one step lighter than
+    // the menu (darker in Daylight), never the kit's own near-black.
+    c.accent = bg_selected().into();
+    c.accent_foreground = text().into();
     // The SQL editor takes its background from the highlight theme.
     let mut highlight = (*theme.highlight_theme).clone();
     highlight.style.editor_background = Some(bg_base().into());
