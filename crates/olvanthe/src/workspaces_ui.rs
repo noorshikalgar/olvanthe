@@ -1,0 +1,439 @@
+//! Workspaces in the app: the top bar menu (switch, new, rename, delete)
+//! and its dialog. A workspace is its own set of connections, tunnels, open
+//! tabs and history (olv_core::Workspaces); switching rebuilds the window's
+//! state from that workspace's folder.
+
+use gpui_kit::component::button::ButtonVariants;
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_kit::component::{h_flex, Sizable};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+use olv_core::{ConnectionStore, Workspaces};
+
+use super::{
+    button, colors, dialog_box, dialog_field, dialog_footer, dialog_header, dialog_scrim, icons,
+    ts, ConfirmAction, ConnDialogClose, ConnDialogSubmit, Level, MainTab, Workspace, MENU_MIN_W,
+};
+
+/// New workspace, or renaming one (by id).
+pub(crate) struct WorkspaceForm {
+    pub(crate) rename: Option<String>,
+    pub(crate) name: Entity<InputState>,
+    pub(crate) error: Option<String>,
+    focus: FocusHandle,
+    before: Option<FocusHandle>,
+}
+
+impl Workspace {
+    /// "/ Client Acme ⌄" in the top bar: opens the workspace menu.
+    pub(super) fn render_workspace_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.workspaces.current();
+        let root = self.workspaces.root().to_path_buf();
+        let ws = cx.entity().downgrade();
+        button("workspace-menu")
+            .debug_selector(|| "workspace-menu".into())
+            .ghost()
+            .small()
+            .child(
+                h_flex()
+                    .gap_1p5()
+                    .text_size(px(ts::BODY))
+                    .text_color(colors::text_muted())
+                    .child("/")
+                    .child(div().text_color(colors::text_soft()).child(current.name.clone()))
+                    .child(icons::chevron_down().size(px(12.))),
+            )
+            .tooltip("Switch workspace: its own connections, tunnels, tabs and history")
+            .dropdown_menu(move |menu, _, _| {
+                let mut menu = menu.min_w(px(MENU_MIN_W + 60.)).label("Switch workspace");
+                // Read fresh when opened, so counts are current.
+                let list = Workspaces::load(&root);
+                let now = list.current().id;
+                for w in list.all() {
+                    let count = list.connection_count(&w.id);
+                    let (name, id) = (w.name.clone(), w.id.clone());
+                    let on = w.id == now;
+                    let ws = ws.clone();
+                    menu = menu.item(
+                        PopupMenuItem::element(move |_, _| {
+                            h_flex()
+                                .w_full()
+                                .gap_4()
+                                .child(div().flex_1().child(name.clone()))
+                                .child(
+                                    div()
+                                        .text_size(px(ts::SMALL))
+                                        .text_color(colors::text_muted())
+                                        .child(match count {
+                                            1 => "1 connection".to_string(),
+                                            n => format!("{n} connections"),
+                                        }),
+                                )
+                                // The one in use: an accent tick, after the count.
+                                .child(
+                                    div().w(px(14.)).flex_none().when(on, |d| {
+                                        d.child(
+                                            icons::ok_check()
+                                                .size(px(14.))
+                                                .text_color(colors::accent()),
+                                        )
+                                    }),
+                                )
+                        })
+                        .icon(icons::in_menu(icons::workspace()))
+                        .on_click(move |_, window, cx| {
+                            let id = id.clone();
+                            let _ = ws.update(cx, |this, cx| {
+                                this.request_switch_workspace(&id, window, cx)
+                            });
+                        }),
+                    );
+                }
+                let current = list.current();
+                let (w1, w2, w3) = (ws.clone(), ws.clone(), ws.clone());
+                let (rid, did) = (current.id.clone(), current.id.clone());
+                menu = menu
+                    .separator()
+                    .item(
+                        PopupMenuItem::new("New workspace…")
+                            .icon(icons::in_menu(icons::plus()))
+                            .on_click(move |_, window, cx| {
+                                let _ =
+                                    w1.update(cx, |this, cx| this.open_workspace_form(None, window, cx));
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(format!("Rename \"{}\"…", current.name))
+                            .icon(icons::in_menu(icons::edit()))
+                            .on_click(move |_, window, cx| {
+                                let id = rid.clone();
+                                let _ = w2.update(cx, |this, cx| {
+                                    this.open_workspace_form(Some(id), window, cx)
+                                });
+                            }),
+                    );
+                if !current.is_default() {
+                    menu = menu.item(
+                        PopupMenuItem::new(format!("Delete \"{}\"…", current.name))
+                            .icon(icons::in_menu(icons::delete()))
+                            .on_click(move |_, window, cx| {
+                                let id = did.clone();
+                                let _ = w3.update(cx, |this, cx| {
+                                    this.ask_delete_workspace(&id, window, cx)
+                                });
+                            }),
+                    );
+                }
+                menu
+            })
+    }
+
+    pub(crate) fn open_workspace_form(
+        &mut self,
+        rename: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let before = window.focused(cx);
+        let value = rename
+            .as_deref()
+            .and_then(|id| self.workspaces.get(id))
+            .map(|w| w.name)
+            .unwrap_or_default();
+        let name = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Client Acme")
+                .default_value(value)
+        });
+        name.update(cx, |i, cx| i.focus(window, cx));
+        self.ws_form = Some(WorkspaceForm {
+            rename,
+            name,
+            error: None,
+            focus: cx.focus_handle(),
+            before,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn close_workspace_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(f) = self.ws_form.take() {
+            if let Some(h) = f.before {
+                h.focus(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Creates (then switches to) or renames, keeping the dialog open with
+    /// the reason when the name will not do.
+    pub(crate) fn save_workspace_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(f) = &self.ws_form else { return };
+        let name = f.name.read(cx).value().to_string();
+        let rename = f.rename.clone();
+        let result = match &rename {
+            Some(id) => self.workspaces.rename(id, &name).map(|_| None),
+            None => self.workspaces.create(&name).map(Some),
+        };
+        match result {
+            Err(e) => {
+                if let Some(f) = &mut self.ws_form {
+                    f.error = Some(e.to_string());
+                }
+                cx.notify();
+            }
+            Ok(made) => {
+                self.ws_form = None;
+                match made {
+                    Some(w) => self.request_switch_workspace(&w.id, window, cx),
+                    None => {
+                        self.note("Workspace renamed", window, cx);
+                        self.focus_editor_now(window, cx);
+                    }
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    /// What a switch would close, in words; `None` when nothing is running.
+    fn running_summary(&self) -> Option<String> {
+        let terms = self
+            .tabs
+            .iter()
+            .filter(|t| matches!(t, MainTab::Terminal(_)))
+            .count();
+        let tunnels = self.tunnel_runs.len();
+        let mut parts = Vec::new();
+        if terms > 0 {
+            parts.push(if terms == 1 {
+                "closes 1 terminal".to_string()
+            } else {
+                format!("closes {terms} terminals")
+            });
+        }
+        if tunnels > 0 {
+            parts.push(if tunnels == 1 {
+                "stops 1 tunnel".to_string()
+            } else {
+                format!("stops {tunnels} tunnels")
+            });
+        }
+        (!parts.is_empty()).then(|| parts.join(" and "))
+    }
+
+    /// Switches now, or first asks when terminals or tunnels would close.
+    pub(crate) fn request_switch_workspace(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if id == self.workspaces.current().id {
+            return;
+        }
+        let Some(to) = self.workspaces.get(id) else {
+            return;
+        };
+        match self.running_summary() {
+            Some(what) => self.ask(
+                format!("Switch to \"{}\"?", to.name),
+                format!(
+                    "Switching {what}. SQL tabs are kept and come back when you return to this workspace."
+                ),
+                "Switch",
+                ConfirmAction::SwitchWorkspace(id.to_string()),
+                window,
+                cx,
+            ),
+            None => self.switch_workspace(id, window, cx),
+        }
+    }
+
+    /// Saves this workspace's tabs, then loads the other one's connections,
+    /// tunnels, tabs and history in place of these. Refused while a
+    /// transaction is open, as disconnecting is.
+    pub(crate) fn switch_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(busy) = std::iter::once(&self.doc)
+            .chain(&self.parked)
+            .find(|d| d.tx_open)
+        {
+            let title = busy.title.clone();
+            self.info(
+                Level::Warning,
+                format!("Commit or roll back the open transaction in {title} before switching workspace."),
+            );
+            self.doc.output_tab = super::OutputTab::Messages;
+            cx.notify();
+            return;
+        }
+        let Some(to) = self.workspaces.get(id) else {
+            return;
+        };
+        let store = match ConnectionStore::load(self.workspaces.connections_path(id)) {
+            Ok(s) => s,
+            Err(e) => {
+                self.info(Level::Error, format!("Could not open {}: {e}", to.name));
+                cx.notify();
+                return;
+            }
+        };
+        if let Err(e) = self.workspaces.set_current(id) {
+            self.info(Level::Error, format!("Could not switch workspace: {e}"));
+            cx.notify();
+            return;
+        }
+        self.save_session(cx);
+        let root = self.workspaces.root().to_path_buf();
+        let fresh = Self::with_store_at(store, self.secrets.clone(), root, window, cx);
+        // Everything of the old workspace (connections, terminals, tunnels,
+        // tasks) is dropped with it.
+        *self = fresh;
+        self.note(format!("Switched to {}", to.name), window, cx);
+        self.focus_editor_now(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn ask_delete_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(w) = self.workspaces.get(id) else {
+            return;
+        };
+        if w.is_default() {
+            return;
+        }
+        let n = self.workspaces.connection_count(id);
+        let what = match n {
+            0 => "Its tunnels, saved tabs and history".to_string(),
+            1 => "Its 1 connection (and its saved password), tunnels, saved tabs and history".into(),
+            n => format!(
+                "Its {n} connections (and their saved passwords), tunnels, saved tabs and history"
+            ),
+        };
+        let back = self.workspaces.all()[0].name.clone();
+        let current = self.workspaces.current().id == id;
+        self.ask(
+            format!("Delete workspace \"{}\"?", w.name),
+            format!(
+                "{what} are deleted.{} It cannot be undone.",
+                if current {
+                    format!(" You go back to \"{back}\".")
+                } else {
+                    String::new()
+                }
+            ),
+            "Delete",
+            ConfirmAction::DeleteWorkspace(id.to_string()),
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn delete_workspace(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(w) = self.workspaces.get(id) else {
+            return;
+        };
+        if self.workspaces.current().id == id {
+            let home = self.workspaces.all()[0].id.clone();
+            self.switch_workspace(&home, window, cx);
+            if self.workspaces.current().id == id {
+                return; // the switch was refused (open transaction)
+            }
+        }
+        // Passwords live in the OS keychain by connection id: forget them too.
+        if let Ok(store) = ConnectionStore::load(self.workspaces.connections_path(id)) {
+            for c in store.all() {
+                let _ = self.secrets.delete(c.id);
+            }
+        }
+        match self.workspaces.remove(id) {
+            Ok(()) => self.note(format!("Deleted workspace {}", w.name), window, cx),
+            Err(e) => self.info(Level::Error, format!("Could not delete {}: {e}", w.name)),
+        }
+        cx.notify();
+    }
+
+    fn focus_editor_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.doc.editor.update(cx, |e, cx| e.focus(window, cx));
+    }
+
+    pub(super) fn render_workspace_dialog(
+        &self,
+        f: &WorkspaceForm,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let new = f.rename.is_none();
+        dialog_scrim("workspace-scrim").child(
+            dialog_box("workspace-dialog", 440.)
+                .key_context("WorkspaceDialog")
+                .track_focus(&f.focus)
+                .on_action(
+                    cx.listener(|this, _: &ConnDialogClose, w, cx| this.close_workspace_form(w, cx)),
+                )
+                .on_action(
+                    cx.listener(|this, _: &ConnDialogSubmit, w, cx| this.save_workspace_form(w, cx)),
+                )
+                .child(dialog_header(
+                    if new { "New workspace" } else { "Rename workspace" },
+                    "workspace-close",
+                    cx.listener(|this, _, w, cx| this.close_workspace_form(w, cx)),
+                ))
+                .child(
+                    div()
+                        .p_4()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(dialog_field("Name", Input::new(&f.name).into_any_element()))
+                        .when(new, |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(ts::SMALL))
+                                    .text_color(colors::text_muted())
+                                    .child(
+                                        "A workspace has its own connections, tunnels, tabs and history. Theme and layout stay the same.",
+                                    ),
+                            )
+                        }),
+                )
+                .child(
+                    dialog_footer()
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap_1p5()
+                                .text_size(px(ts::SMALL))
+                                .text_color(colors::error_text())
+                                .when_some(f.error.clone(), |d, e| {
+                                    d.debug_selector(|| "workspace-error".into())
+                                        .child(icons::error().size(px(14.)).flex_shrink_0())
+                                        .child(div().min_w_0().child(e))
+                                }),
+                        )
+                        .child(
+                            button("workspace-cancel")
+                                .debug_selector(|| "workspace-cancel".into())
+                                .small()
+                                .ghost()
+                                .label("Cancel")
+                                .tooltip("Close (Esc)")
+                                .on_click(
+                                    cx.listener(|this, _, w, cx| this.close_workspace_form(w, cx)),
+                                ),
+                        )
+                        .child(
+                            button("workspace-save")
+                                .debug_selector(|| "workspace-save".into())
+                                .small()
+                                .primary()
+                                .label(if new { "Create and switch" } else { "Rename" })
+                                .tooltip("Enter")
+                                .on_click(
+                                    cx.listener(|this, _, w, cx| this.save_workspace_form(w, cx)),
+                                ),
+                        ),
+                ),
+        )
+    }
+}

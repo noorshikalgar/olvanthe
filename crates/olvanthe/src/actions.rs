@@ -135,6 +135,8 @@ pub fn bind_keys(cx: &mut App) {
         "TunnelDialog",
         "TunnelDialog > Input",
         "ConfirmDialog",
+        "WorkspaceDialog",
+        "WorkspaceDialog > Input",
     ] {
         cx.bind_keys([
             KeyBinding::new("enter", ConnDialogSubmit, Some(ctx)),

@@ -17,7 +17,7 @@ use olv_drivers::{ColumnInfo, TableDetail, TableKind, TableRef};
 use uuid::Uuid;
 
 use super::{
-    colors, connection_menu, engine_short, env_dot, icons, mod_key, small_text, table_key, ts,
+    button, colors, connection_menu, engine_short, env_dot, icons, mod_key, small_text, table_key, ts,
     ConnState, Detail, Level, NewConnection, PaletteClose, PaletteDown, PaletteRun, PaletteUp,
     TableKey, Workspace,
 };
@@ -692,6 +692,29 @@ impl Workspace {
 
     fn render_tree(&self, cx: &mut Context<Self>) -> Div {
         let mut tree = v_flex().px_2().pb_3().text_size(px(ts::BODY));
+        // A workspace with no databases yet: say so and offer to add one.
+        if !self.store.all().iter().any(|c| c.engine != Engine::Ssh) {
+            return tree.child(
+                v_flex()
+                    .px_2()
+                    .py_2()
+                    .gap_3()
+                    .items_start()
+                    .child(small_text("No databases in this workspace yet."))
+                    .child(
+                        button("tree-new-conn")
+                            .debug_selector(|| "tree-new-conn".into())
+                            .small()
+                            .outline()
+                            .icon(icons::plus())
+                            .label("New connection")
+                            .tooltip(format!("New connection ({}+N)", mod_key()))
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.open_conn_form(None, w, cx)
+                            })),
+                    ),
+            );
+        }
         if !matches!(self.doc.conn, ConnState::Connected { .. }) {
             let msg = match (&self.doc.conn, self.active_config()) {
                 (_, None) => "Pick a connection above to see its tables.",

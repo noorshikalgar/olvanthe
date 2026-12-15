@@ -7,6 +7,7 @@ mod session;
 mod settings;
 mod store;
 mod tunnel;
+mod workspaces;
 
 pub use connection::{CommitMode, ConnectionConfig, Engine, Environment, SshAuth};
 pub use history::{History, HistoryEntry};
@@ -15,3 +16,4 @@ pub use session::{SavedTab, SessionState};
 pub use settings::{LayoutStyle, Settings, ThemeChoice};
 pub use store::{config_dir, ConnectionStore, StoreError};
 pub use tunnel::TunnelConfig;
+pub use workspaces::{WorkspaceEntry, WorkspaceError, Workspaces, DEFAULT_WORKSPACE};

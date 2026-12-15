@@ -2863,3 +2863,123 @@ fn layout_buttons_work_over_a_terminal(cx: &mut TestAppContext) {
         assert!(!w.show_details, "details button is off outside SQL tabs");
     });
 }
+
+// ---- workspaces ---------------------------------------------------------------
+
+fn ws_current(f: &Fixture) -> olv_core::WorkspaceEntry {
+    f.ws.read_with(&f.cx, |w, _| w.workspaces.current())
+}
+
+fn new_workspace(f: &mut Fixture, name: &'static str) {
+    f.cx.update(|window, cx| {
+        f.ws.update(cx, |w, cx| w.open_workspace_form(None, window, cx))
+    });
+    assert!(on_screen(f, "workspace-dialog"));
+    f.cx.simulate_input(name);
+    f.cx.simulate_keystrokes("enter");
+    f.cx.run_until_parked();
+}
+
+/// A new workspace starts empty and becomes current; the old one keeps its
+/// connections and tabs and gets them back on return.
+#[gpui::test]
+fn workspaces_keep_their_own_connections_and_tabs(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    wait(&mut f, "tables", |w| !w.doc.tables.is_empty());
+    set_sql(&mut f, "select 'home';");
+    assert!(on_screen(&mut f, "workspace-menu"));
+    assert!(ws_current(&f).is_default());
+
+    new_workspace(&mut f, "Client Acme");
+    assert!(!on_screen(&mut f, "workspace-dialog"), "Enter creates it");
+    assert_eq!(ws_current(&f).name, "Client Acme");
+    f.ws.read_with(&f.cx, |w, cx| {
+        assert!(w.store.all().is_empty(), "a new workspace has no connections");
+        assert!(w.doc.active.is_none());
+        let text = w.doc.editor.read(cx).value().to_string();
+        assert!(!text.contains("'home'"), "the other workspace's tab is not here");
+    });
+    click(&mut f, "tree-new-conn");
+    assert!(
+        f.ws.read_with(&f.cx, |w, _| w.form.is_some()),
+        "an empty workspace offers New connection"
+    );
+    f.cx.simulate_keystrokes("escape");
+
+    // Back home: connection and tab are there again.
+    f.cx.update(|window, cx| {
+        f.ws.update(cx, |w, cx| w.request_switch_workspace("default", window, cx))
+    });
+    assert!(ws_current(&f).is_default());
+    wait(&mut f, "home connection", |w| !w.doc.tables.is_empty());
+    f.ws.read_with(&f.cx, |w, cx| {
+        assert_eq!(w.store.all().len(), 1);
+        let text = w.doc.editor.read(cx).value().to_string();
+        assert!(text.contains("'home'"), "the tab came back: {text}");
+    });
+
+    // The same name again is refused with a reason.
+    f.cx.update(|window, cx| {
+        f.ws.update(cx, |w, cx| w.open_workspace_form(None, window, cx))
+    });
+    f.cx.simulate_input("client acme");
+    f.cx.simulate_keystrokes("enter");
+    assert!(on_screen(&mut f, "workspace-error"));
+    f.cx.simulate_keystrokes("escape");
+    assert!(!on_screen(&mut f, "workspace-dialog"));
+
+    // Rename the default one.
+    f.cx.update(|window, cx| {
+        f.ws.update(cx, |w, cx| w.open_workspace_form(Some("default".into()), window, cx))
+    });
+    f.cx.simulate_keystrokes("ctrl-a");
+    f.cx.simulate_input("Home lab");
+    click(&mut f, "workspace-save");
+    assert_eq!(ws_current(&f).name, "Home lab");
+}
+
+/// Deleting the current workspace asks, goes back to the default one and
+/// removes its folder.
+#[gpui::test]
+fn deleting_a_workspace_asks_and_goes_home(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    new_workspace(&mut f, "Scratch");
+    let w = ws_current(&f);
+    let dir = f.ws.read_with(&f.cx, |ws, _| ws.workspaces.dir(&w.id));
+    assert!(dir.is_dir());
+    f.cx.update(|window, cx| {
+        f.ws.update(cx, |ws, cx| ws.ask_delete_workspace(&w.id, window, cx))
+    });
+    assert!(on_screen(&mut f, "confirm-dialog"));
+    click(&mut f, "confirm-yes");
+    assert!(ws_current(&f).is_default());
+    assert!(!dir.exists(), "its folder is deleted");
+    f.ws.read_with(&f.cx, |ws, _| assert_eq!(ws.workspaces.all().len(), 1));
+}
+
+/// With a terminal open, switching asks first; Cancel stays put.
+#[gpui::test]
+fn switching_with_a_terminal_open_asks_first(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let id = f.ws.update(&mut f.cx, |w, _| w.workspaces.create("Other").unwrap().id);
+    let _t = open_cmd(&mut f);
+    f.cx.update(|window, cx| {
+        f.ws.update(cx, |w, cx| w.request_switch_workspace(&id, window, cx))
+    });
+    assert!(on_screen(&mut f, "confirm-dialog"));
+    let msg = f.ws.read_with(&f.cx, |w, _| w.confirm.as_ref().unwrap().message.clone());
+    assert!(msg.contains("closes 1 terminal"), "{msg}");
+    click(&mut f, "confirm-no");
+    assert!(ws_current(&f).is_default(), "Cancel stays");
+    f.cx.update(|window, cx| {
+        f.ws.update(cx, |w, cx| w.request_switch_workspace(&id, window, cx))
+    });
+    click(&mut f, "confirm-yes");
+    assert_eq!(ws_current(&f).name, "Other");
+    f.ws.read_with(&f.cx, |w, _| {
+        assert!(
+            !w.tabs.iter().any(|t| matches!(t, super::MainTab::Terminal(_))),
+            "the terminal closed with the old workspace"
+        );
+    });
+}

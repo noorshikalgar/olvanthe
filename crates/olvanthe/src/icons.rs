@@ -78,6 +78,8 @@ icons! {
     delete => "trash",
     arrow_right => "arrow-right",
     switcher => "chevrons-up-down",
+    workspace => "layers",
+    ok_check => "check",
     generate => "wand-sparkles",
     insert => "text-cursor-input",
     more => "ellipsis",

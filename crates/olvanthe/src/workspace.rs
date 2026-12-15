@@ -168,10 +168,13 @@ pub(crate) struct ConfirmDialog {
     before: Option<FocusHandle>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum ConfirmAction {
     DeleteConnection(Uuid),
     DeleteTunnel(Uuid),
+    /// Not destructive: asked only because terminals or tunnels would close.
+    SwitchWorkspace(String),
+    DeleteWorkspace(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -350,6 +353,9 @@ pub struct Workspace {
     reveal_task: Option<Task<()>>,
     /// `session.toml`: restored at start, saved as the user works.
     session_path: std::path::PathBuf,
+    /// The workspace list; this window shows its current one.
+    workspaces: olv_core::Workspaces,
+    ws_form: Option<workspaces_ui::WorkspaceForm>,
     save_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -685,7 +691,11 @@ fn dirs_home() -> Option<std::path::PathBuf> {
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut messages = Vec::new();
-        let mut store = match ConnectionStore::load_default() {
+        let root = olv_core::config_dir().unwrap_or_else(|_| std::env::temp_dir());
+        let current = olv_core::Workspaces::load(&root).current();
+        let mut store = match ConnectionStore::load(
+            olv_core::Workspaces::load(&root).connections_path(&current.id),
+        ) {
             Ok(s) => s,
             Err(e) => {
                 messages.push(Message {
@@ -696,19 +706,42 @@ impl Workspace {
                     .expect("temp store")
             }
         };
-        if let Some(dir) = store.path().parent().map(|p| p.to_path_buf()) {
-            demo::ensure(&mut store, &dir);
+        // The demo database only seeds the default workspace; a new one
+        // starts empty.
+        if current.is_default() {
+            if let Some(dir) = store.path().parent().map(|p| p.to_path_buf()) {
+                demo::ensure(&mut store, &dir);
+            }
         }
-        let mut this = Self::with_store(store, Arc::new(KeyringSecrets), window, cx);
+        let mut this = Self::with_store_at(store, Arc::new(KeyringSecrets), root, window, cx);
         this.doc.messages.extend(messages);
         this
     }
 
     /// Builds the workspace over a given store and secret store, and opens
     /// the first connection. Tests pass a temporary store here.
+    #[cfg(test)]
     pub fn with_store(
         store: ConnectionStore,
         secrets: Arc<dyn SecretStore>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let root = store
+            .path()
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_default();
+        Self::with_store_at(store, secrets, root, window, cx)
+    }
+
+    /// As `with_store`, with the app data folder given: settings and the
+    /// workspace list live there, while the store's own folder holds this
+    /// workspace's session and history.
+    pub(crate) fn with_store_at(
+        store: ConnectionStore,
+        secrets: Arc<dyn SecretStore>,
+        root: std::path::PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -761,6 +794,8 @@ impl Workspace {
             reveal: None,
             reveal_task: None,
             session_path: std::path::PathBuf::new(),
+            workspaces: olv_core::Workspaces::load(&root),
+            ws_form: None,
             save_task: None,
             _subscriptions: Vec::new(),
             side_view: SideView::Connections,
@@ -782,17 +817,18 @@ impl Workspace {
             known_hosts: crate::ssh::default_known_hosts(),
             active_tab: 0,
         };
-        this.settings_path = this
+        this.settings_path = root.join("settings.toml");
+        let ws_dir = this
             .store
             .path()
             .parent()
-            .map(|d| d.join("settings.toml"))
-            .unwrap_or_else(|| "settings.toml".into());
-        this.session_path = this.settings_path.with_file_name("session.toml");
+            .map(|d| d.to_path_buf())
+            .unwrap_or_default();
+        this.session_path = ws_dir.join("session.toml");
         this.layout = olv_core::Settings::load(&this.settings_path)
             .map(|s| s.layout)
             .unwrap_or_default();
-        this.history = olv_core::History::load(this.settings_path.with_file_name("history.jsonl"));
+        this.history = olv_core::History::load(ws_dir.join("history.jsonl"));
 
         // Pick up where the user left off.
         let saved = olv_core::SessionState::load(&this.session_path);
@@ -3536,13 +3572,15 @@ impl Workspace {
     }
 
     pub(crate) fn confirm_yes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(action) = self.confirm.as_ref().map(|c| c.action) else {
+        let Some(action) = self.confirm.as_ref().map(|c| c.action.clone()) else {
             return;
         };
         self.close_confirm(window, cx);
         match action {
             ConfirmAction::DeleteConnection(id) => self.delete_connection(id, cx),
             ConfirmAction::DeleteTunnel(id) => self.delete_tunnel(id, cx),
+            ConfirmAction::SwitchWorkspace(id) => self.switch_workspace(&id, window, cx),
+            ConfirmAction::DeleteWorkspace(id) => self.delete_workspace(&id, window, cx),
         }
     }
 
@@ -3611,7 +3649,10 @@ impl Workspace {
                             button("confirm-yes")
                                 .debug_selector(|| "confirm-yes".into())
                                 .small()
-                                .danger()
+                                .map(|b| match c.action {
+                                    ConfirmAction::SwitchWorkspace(_) => b.primary(),
+                                    _ => b.danger(),
+                                })
                                 .label(c.yes)
                                 .tooltip(format!("{} (Enter)", c.yes))
                                 .on_click(cx.listener(|this, _, w, cx| this.confirm_yes(w, cx))),
@@ -4177,11 +4218,7 @@ impl Workspace {
                         .border_color(colors::accent()),
                 )
                 .child(div().font_weight(FontWeight::SEMIBOLD).child("Olvanthe"))
-                .child(
-                    div()
-                        .text_color(colors::text_muted())
-                        .child("/ Default workspace"),
-                )
+                .child(self.render_workspace_button(cx))
                 .child(div().flex_1())
                 .child(
                     // The command field: one place to find any command.
@@ -7083,6 +7120,9 @@ impl Render for Workspace {
             .when_some(self.form.as_ref(), |d, f| {
                 d.child(self.render_conn_dialog(f, cx))
             })
+            .when_some(self.ws_form.as_ref(), |d, f| {
+                d.child(self.render_workspace_dialog(f, cx))
+            })
             .when_some(self.tunnel_form.as_ref(), |d, f| {
                 d.child(self.render_tunnel_dialog(f, cx))
             })
@@ -7103,6 +7143,9 @@ mod sidebar;
 
 #[path = "details.rs"]
 mod details;
+
+#[path = "workspaces_ui.rs"]
+mod workspaces_ui;
 
 #[cfg(test)]
 #[path = "workspace_tests.rs"]
