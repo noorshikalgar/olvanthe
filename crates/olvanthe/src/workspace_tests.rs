@@ -3073,23 +3073,25 @@ fn cancel_mid_stream_keeps_the_rows_so_far(cx: &mut TestAppContext) {
         &mut f,
         "with recursive c(x) as (select 1 union all select x + 1 from c where x < 2000000000) select x from c;",
     );
+    // The first page comes and the query pauses; Fetch all streams on.
     click(&mut f, "run");
-    wait(&mut f, "some rows", |w| {
-        matches!(w.doc.run, RunState::Running { .. })
-    });
-    for _ in 0..200 {
-        if rows(&f) > 0 {
+    wait(&mut f, "first page", |w| w.doc.more && !matches!(w.doc.run, RunState::Running { .. }));
+    assert_eq!(rows(&f), super::PAGE_SIZE);
+    click(&mut f, "fetch-all");
+    for _ in 0..400 {
+        if rows(&f) > super::PAGE_SIZE {
             break;
         }
         f.cx.executor().advance_clock(crate::io::TICK);
         f.cx.run_until_parked();
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(rows(&f) > 0, "rows streamed in");
+    assert!(rows(&f) > super::PAGE_SIZE, "rows streamed in");
     click(&mut f, "cancel");
     wait(&mut f, "stopped", finished);
     let kept = rows(&f);
-    assert!(kept > 0, "the rows so far stay");
+    assert!(kept > super::PAGE_SIZE, "the rows so far stay");
+    f.ws.read_with(&f.cx, |w, cx| assert!(!w.can_fetch_more(cx), "a cancel ends the query"));
     f.ws.read_with(&f.cx, |w, _| {
         assert!(matches!(&w.doc.run, RunState::Failed(e) if e.kind == olv_drivers::ErrorKind::Cancelled));
     });
@@ -3193,8 +3195,10 @@ fn export_after_cancel_saves_what_is_shown(cx: &mut TestAppContext) {
         "with recursive c(x) as (select 1 union all select x + 1 from c where x < 2000000000) select x from c;",
     );
     click(&mut f, "run");
-    for _ in 0..200 {
-        if rows(&f) > 0 {
+    wait(&mut f, "first page", |w| w.doc.more && !matches!(w.doc.run, RunState::Running { .. }));
+    click(&mut f, "fetch-all");
+    for _ in 0..400 {
+        if rows(&f) > super::PAGE_SIZE {
             break;
         }
         f.cx.executor().advance_clock(crate::io::TICK);

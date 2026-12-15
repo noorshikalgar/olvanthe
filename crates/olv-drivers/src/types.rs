@@ -266,6 +266,17 @@ impl DriverError {
     }
 }
 
+/// Statements that can be paged: plain reads that return rows.
+pub(crate) fn pageable(sql: &str) -> bool {
+    let first = sql
+        .trim_start()
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(first.as_str(), "select" | "with" | "values" | "table") && olv_sql::is_read_only(sql)
+}
+
 /// A live connection. One statement runs at a time.
 #[async_trait]
 pub trait Session: Send {

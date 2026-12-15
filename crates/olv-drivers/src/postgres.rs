@@ -243,16 +243,6 @@ impl PgSession {
     }
 }
 
-/// Statements a cursor can page: plain reads that return rows.
-fn pageable(sql: &str) -> bool {
-    let first = sql
-        .trim_start()
-        .split(|c: char| !c.is_ascii_alphabetic())
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    matches!(first.as_str(), "select" | "with" | "values" | "table") && olv_sql::is_read_only(sql)
-}
 
 #[async_trait]
 impl Session for PgSession {

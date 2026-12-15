@@ -11,6 +11,7 @@ use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts, OptsBuilder};
 use olv_core::ConnectionConfig;
 use tokio::runtime::Handle;
+use tokio::sync::mpsc;
 
 use crate::types::*;
 
@@ -19,10 +20,44 @@ const BATCH: usize = 500;
 const BINARY_CHARSET: u16 = 63;
 
 pub struct MySqlSession {
-    conn: Conn,
+    /// `None` while a paged query holds the connection in its task.
+    conn: Option<Conn>,
+    /// The connection id, for KILL QUERY.
+    id: u32,
     /// Kept to open the side connection that cancels a running query.
     opts: Opts,
     runtime: Handle,
+    paged: Option<Paged>,
+    /// A second connection for the schema tree while a query is paused.
+    side: Option<Conn>,
+}
+
+/// A paged query: the session's connection, moved into a task that reads
+/// the result a page at a time and hands the connection back when done.
+struct Paged {
+    cmds: mpsc::Sender<Cmd>,
+    task: tokio::task::JoinHandle<Conn>,
+}
+
+enum Cmd {
+    More(usize, mpsc::Sender<Msg>),
+    Close,
+}
+
+enum Msg {
+    Columns(Vec<Column>),
+    Rows(Vec<Vec<Value>>),
+    /// The end of a page: whether more may be left.
+    End(Result<bool, DriverError>),
+}
+
+/// MySQL drops a result the client stops reading for `net_write_timeout`
+/// seconds (60 by default). While paused it is raised to this, longer than
+/// the app's idle close, and put back after.
+const PAUSE_WRITE_TIMEOUT: u32 = 1200;
+
+fn lost() -> DriverError {
+    DriverError::connect("The connection was lost while a query was paused.")
 }
 
 impl MySqlSession {
@@ -48,9 +83,12 @@ impl MySqlSession {
                 err
             })?;
         let mut session = Self {
-            conn,
+            id: conn.id(),
+            conn: Some(conn),
             opts,
             runtime: Handle::current(),
+            paged: None,
+            side: None,
         };
         if config.is_read_only() {
             // Enforced by the server, not just the UI (MySQL 5.6.5+, MariaDB 10.0+).
@@ -62,8 +100,26 @@ impl MySqlSession {
         Ok(session)
     }
 
+    /// The session's own connection (not available while paged).
+    fn main(&mut self) -> Result<&mut Conn, DriverError> {
+        self.conn.as_mut().ok_or_else(lost)
+    }
+
+    /// Where catalog questions go: the session's connection, or a side one
+    /// while a paused query holds it.
+    async fn catalog(&mut self) -> Result<&mut Conn, DriverError> {
+        if self.conn.is_some() {
+            return self.main();
+        }
+        if self.side.is_none() {
+            let c = Conn::new(self.opts.clone()).await.map_err(|e| map_err(&e))?;
+            self.side = Some(c);
+        }
+        Ok(self.side.as_mut().expect("just set"))
+    }
+
     async fn simple(&mut self, sql: &str) -> Result<(), DriverError> {
-        self.conn
+        self.main()?
             .query_drop(sql)
             .await
             .map_err(|e| map_err_at(&e, sql))
@@ -76,7 +132,8 @@ impl MySqlSession {
         params: (String, String),
     ) -> Result<Vec<Vec<Option<String>>>, DriverError> {
         let rows: Vec<mysql_async::Row> = self
-            .conn
+            .catalog()
+            .await?
             .exec(sql, params)
             .await
             .map_err(|e| map_err_at(&e, sql))?;
@@ -92,7 +149,8 @@ impl MySqlSession {
 
     async fn bound_none(&mut self, sql: &str) -> Result<Vec<Option<String>>, DriverError> {
         let rows: Vec<mysql_async::Row> = self
-            .conn
+            .catalog()
+            .await?
             .query(sql)
             .await
             .map_err(|e| map_err_at(&e, sql))?;
@@ -106,7 +164,8 @@ impl MySqlSession {
     /// Runs a small catalog query and returns its rows as strings.
     async fn rows(&mut self, sql: &str) -> Result<Vec<Vec<String>>, DriverError> {
         let rows: Vec<mysql_async::Row> = self
-            .conn
+            .catalog()
+            .await?
             .query(sql)
             .await
             .map_err(|e| map_err_at(&e, sql))?;
@@ -142,12 +201,13 @@ impl Session for MySqlSession {
         sql: &str,
         sink: &mut dyn ResultSink,
     ) -> Result<Summary, DriverError> {
+        self.close_paged().await?;
         let started = Instant::now();
-        let (opts, id) = (self.opts.clone(), self.conn.id());
+        let (opts, id) = (self.opts.clone(), self.id);
         let mut summary = Summary::default();
 
         let mut result = self
-            .conn
+            .main()?
             .query_iter(sql)
             .await
             .map_err(|e| map_err_at(&e, sql))?;
@@ -208,7 +268,7 @@ impl Session for MySqlSession {
         if killed {
             // If the query had already finished, the kill is still pending
             // on this connection: let a no-op take it.
-            let _ = self.conn.query_drop("DO 1").await;
+            let _ = self.main()?.query_drop("DO 1").await;
         }
 
         // Warnings are MySQL's notices: show them in Messages.
@@ -224,20 +284,88 @@ impl Session for MySqlSession {
     }
 
     fn cancel_handle(&self) -> CancelHandle {
-        let (opts, id, runtime) = (self.opts.clone(), self.conn.id(), self.runtime.clone());
+        let (opts, id, runtime) = (self.opts.clone(), self.id, self.runtime.clone());
         CancelHandle::new(move || {
             runtime.spawn(kill_query(opts.clone(), id));
         })
     }
 
     async fn begin(&mut self) -> Result<(), DriverError> {
+        self.close_paged().await?;
         self.simple("START TRANSACTION").await
     }
     async fn commit(&mut self) -> Result<(), DriverError> {
+        self.close_paged().await?;
         self.simple("COMMIT").await
     }
     async fn rollback(&mut self) -> Result<(), DriverError> {
+        self.close_paged().await?;
         self.simple("ROLLBACK").await
+    }
+
+    /// Reads the result a page at a time: the connection moves into a task
+    /// that stops reading between pages (the server waits, its send buffer
+    /// full) and resumes on request.
+    async fn execute_paged(
+        &mut self,
+        sql: &str,
+        page: usize,
+        sink: &mut dyn ResultSink,
+    ) -> Result<Summary, DriverError> {
+        self.close_paged().await?;
+        if !pageable(sql) {
+            return self.execute(sql, sink).await;
+        }
+        let started = Instant::now();
+        let conn = self.conn.take().ok_or_else(lost)?;
+        let (cmd_tx, cmd_rx) = mpsc::channel(1);
+        let (tx, rx) = mpsc::channel(4);
+        let task = tokio::spawn(page_task(
+            conn,
+            sql.to_owned(),
+            page.max(1),
+            tx,
+            cmd_rx,
+            self.opts.clone(),
+        ));
+        self.paged = Some(Paged { cmds: cmd_tx, task });
+        let mut summary = Summary::default();
+        let end = pump(rx, sink, &mut summary).await;
+        self.settle(end, summary, started).await
+    }
+
+    async fn fetch_more(
+        &mut self,
+        n: usize,
+        sink: &mut dyn ResultSink,
+    ) -> Result<Summary, DriverError> {
+        let started = Instant::now();
+        let (tx, rx) = mpsc::channel(4);
+        let asked = match &self.paged {
+            Some(p) => p.cmds.send(Cmd::More(n.max(1), tx)).await.is_ok(),
+            None => false,
+        };
+        if !asked {
+            self.close_paged().await?;
+            return Err(DriverError::query(
+                "That query has finished: run it again to see more rows.",
+            ));
+        }
+        let mut summary = Summary::default();
+        let end = pump(rx, sink, &mut summary).await;
+        self.settle(end, summary, started).await
+    }
+
+    async fn close_paged(&mut self) -> Result<(), DriverError> {
+        let Some(p) = self.paged.take() else {
+            return Ok(());
+        };
+        let _ = p.cmds.send(Cmd::Close).await; // fails when it already ended
+        self.conn = Some(p.task.await.map_err(|_| lost())?);
+        if let Some(side) = self.side.take() {
+            let _ = side.disconnect().await;
+        }
+        Ok(())
     }
 
     async fn list_tables(&mut self) -> Result<Vec<TableRef>, DriverError> {
@@ -402,6 +530,181 @@ impl Session for MySqlSession {
 
 /// Leftover rows are read for this long before the server is told to stop.
 const DRAIN_BEFORE_KILL: Duration = Duration::from_secs(1);
+
+impl MySqlSession {
+    /// After a page: keep the query paused when rows may be left, else
+    /// take the connection back.
+    async fn settle(
+        &mut self,
+        end: Result<bool, DriverError>,
+        mut summary: Summary,
+        started: Instant,
+    ) -> Result<Summary, DriverError> {
+        summary.elapsed = started.elapsed();
+        match end {
+            Ok(true) if !summary.stopped_early => {
+                summary.more = true;
+                Ok(summary)
+            }
+            Ok(_) => {
+                self.close_paged().await?;
+                Ok(summary)
+            }
+            Err(e) => {
+                let _ = self.close_paged().await;
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Feeds one page into `sink`. When the sink stops, the receiver is
+/// dropped, which ends the task's reading.
+async fn pump(
+    mut rx: mpsc::Receiver<Msg>,
+    sink: &mut dyn ResultSink,
+    summary: &mut Summary,
+) -> Result<bool, DriverError> {
+    while let Some(msg) = rx.recv().await {
+        match msg {
+            Msg::Columns(c) => sink.columns(c),
+            Msg::Rows(r) => {
+                summary.rows += r.len() as u64;
+                if !sink.rows(r) {
+                    summary.stopped_early = true;
+                    return Ok(false);
+                }
+            }
+            Msg::End(end) => return end,
+        }
+    }
+    Err(DriverError::query("The query stopped unexpectedly."))
+}
+
+/// Runs a paged query on `conn`: sends pages on request, then stops the
+/// rest (drain, or KILL QUERY when it is big) and hands `conn` back.
+async fn page_task(
+    mut conn: Conn,
+    sql: String,
+    page: usize,
+    first: mpsc::Sender<Msg>,
+    mut cmds: mpsc::Receiver<Cmd>,
+    opts: Opts,
+) -> Conn {
+    let id = conn.id();
+    let raised = conn
+        .query_drop(format!(
+            "SET @olv_nwt := @@SESSION.net_write_timeout, \
+             SESSION net_write_timeout = {PAUSE_WRITE_TIMEOUT}"
+        ))
+        .await
+        .is_ok();
+    let mut killed = false;
+    {
+        let mut result = match conn.query_iter(sql.as_str()).await {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = first.send(Msg::End(Err(map_err_at(&e, &sql)))).await;
+                return restore_write_timeout(conn, raised).await;
+            }
+        };
+        let columns = result.columns().unwrap_or_else(|| Vec::new().into());
+        let _ = first
+            .send(Msg::Columns(
+                columns
+                    .iter()
+                    .map(|c| Column::new(c.name_str(), type_name(c)))
+                    .collect(),
+            ))
+            .await;
+        let kinds: Vec<Kind> = columns.iter().map(kind).collect();
+        let (mut n, mut reply) = (page, first);
+        // Whether the server still has rows for us.
+        let left = loop {
+            let sent = send_page(&mut result, &kinds, n, &reply, &sql).await;
+            let (more, gone) = match &sent {
+                Ok(p) => (p.full, p.gone),
+                Err(_) => (false, false), // the result ended with the error
+            };
+            let _ = reply.send(Msg::End(sent.map(|p| p.full))).await;
+            if !more {
+                break gone;
+            }
+            match cmds.recv().await {
+                Some(Cmd::More(k, tx)) => (n, reply) = (k, tx),
+                _ => break true, // closed while paused
+            }
+        };
+        if left {
+            // The rest must be read before the connection takes another
+            // statement: briefly, then the server is told to stop.
+            let deadline = Instant::now() + DRAIN_BEFORE_KILL;
+            loop {
+                if !killed && Instant::now() > deadline {
+                    kill_query(opts.clone(), id).await;
+                    killed = true;
+                }
+                match result.next().await {
+                    Ok(Some(_)) => {}
+                    _ => break,
+                }
+            }
+        }
+    }
+    if killed {
+        let _ = conn.query_drop("DO 1").await;
+    }
+    restore_write_timeout(conn, raised).await
+}
+
+async fn restore_write_timeout(mut conn: Conn, raised: bool) -> Conn {
+    if raised {
+        let _ = conn
+            .query_drop("SET SESSION net_write_timeout = @olv_nwt")
+            .await;
+    }
+    conn
+}
+
+struct PageSent {
+    /// All `n` rows came: more may be left.
+    full: bool,
+    /// The receiver went away mid-page (rows may be left).
+    gone: bool,
+}
+
+async fn send_page(
+    result: &mut mysql_async::QueryResult<'_, '_, mysql_async::TextProtocol>,
+    kinds: &[Kind],
+    n: usize,
+    tx: &mpsc::Sender<Msg>,
+    sql: &str,
+) -> Result<PageSent, DriverError> {
+    let mut batch: Vec<Vec<Value>> = Vec::with_capacity(BATCH);
+    let mut sent = 0usize;
+    while sent < n {
+        let row = match result.next().await {
+            Ok(Some(row)) => row,
+            Ok(None) => break,
+            Err(e) => return Err(map_err_at(&e, sql)),
+        };
+        batch.push(
+            row.unwrap()
+                .into_iter()
+                .enumerate()
+                .map(|(i, v)| to_value(v, kinds.get(i).copied().unwrap_or(Kind::Text)))
+                .collect(),
+        );
+        sent += 1;
+        if batch.len() == BATCH && tx.send(Msg::Rows(std::mem::take(&mut batch))).await.is_err() {
+            return Ok(PageSent { full: false, gone: true });
+        }
+    }
+    if !batch.is_empty() && tx.send(Msg::Rows(batch)).await.is_err() {
+        return Ok(PageSent { full: false, gone: true });
+    }
+    Ok(PageSent { full: sent == n, gone: false })
+}
 
 /// MySQL cancels from a second connection: `KILL QUERY <id>`.
 async fn kill_query(opts: Opts, id: u32) {
@@ -864,5 +1167,103 @@ mod tests {
     #[tokio::test]
     async fn mariadb_prod_is_read_only() {
         read_only("OLV_TEST_MARIADB").await;
+    }
+
+    /// Paging on MySQL/MariaDB: pages on request, catalog questions on a
+    /// side connection meanwhile, the write timeout raised while paused and
+    /// put back, close (by another statement) stops the rest, cancel works.
+    async fn paging(var: &str) {
+        let Some((cfg, pass)) = config(var) else {
+            eprintln!("{var} not set; skipping");
+            return;
+        };
+        let mut s = MySqlSession::connect(&cfg, pass.as_deref()).await.unwrap();
+        // Recursive CTEs stop at 1,000 steps by default (MariaDB silently).
+        s.execute("set session cte_max_recursion_depth = 10000000", &mut CollectSink::default())
+            .await
+            .ok(); // MySQL only
+        s.execute("set session max_recursive_iterations = 10000000", &mut CollectSink::default())
+            .await
+            .ok(); // MariaDB only
+        let before = s.rows("select @@session.net_write_timeout").await.unwrap()[0][0].clone();
+        // 1,234 rows from a recursive CTE (MySQL 8+, MariaDB 10.2+).
+        let q = "with recursive n(x) as (select 1 union all select x + 1 from n where x < 1234) \
+                 select x, concat('n', x) as name from n";
+        let mut sink = CollectSink::default();
+        let sum = s.execute_paged(q, 500, &mut sink).await.unwrap();
+        assert_eq!((sum.rows, sum.more), (500, true));
+        assert!(s.paged.is_some() && s.conn.is_none(), "the connection waits in the task");
+
+        // The schema tree still works (side connection).
+        assert!(s.server_version().await.unwrap().len() > 3);
+        s.list_tables().await.unwrap();
+
+        let sum = s.fetch_more(500, &mut sink).await.unwrap();
+        assert_eq!((sum.rows, sum.more), (500, true));
+        let sum = s.fetch_more(500, &mut sink).await.unwrap();
+        assert_eq!((sum.rows, sum.more), (234, false), "a short page ends it");
+        assert_eq!(sink.rows.len(), 1234);
+        assert_eq!(sink.rows[1233][1], Value::Text("n1234".into()));
+        assert!(s.conn.is_some() && s.side.is_none(), "connection back, side closed");
+        let after = s.rows("select @@session.net_write_timeout").await.unwrap()[0][0].clone();
+        assert_eq!(before, after, "write timeout put back");
+
+        // Another statement closes a paused big one quickly (kill, not a
+        // full drain) and runs.
+        // A million rows that stream (a recursive CTE is built whole first:
+        // minutes on MariaDB).
+        for sql in [
+            "drop table if exists olv_ten",
+            "create table olv_ten (d int)",
+            "insert into olv_ten values (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)",
+        ] {
+            s.execute(sql, &mut CollectSink::default()).await.unwrap();
+        }
+        let big = "select a.d, b.d, c.d, repeat('x', 100) \
+                   from olv_ten a, olv_ten b, olv_ten c, olv_ten d, olv_ten e, olv_ten f";
+        let mut sink = CollectSink::default();
+        assert!(s.execute_paged(big, 500, &mut sink).await.unwrap().more);
+        let t = Instant::now();
+        let mut other = CollectSink::default();
+        s.execute("select 7", &mut other).await.unwrap();
+        assert_eq!(other.rows[0][0], Value::Int(7));
+        assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+        assert!(s.fetch_more(10, &mut sink).await.is_err());
+
+        // Cancel during a long fetch.
+        let mut sink = CollectSink::default();
+        assert!(s.execute_paged(big, 500, &mut sink).await.unwrap().more);
+        let h = s.cancel_handle();
+        let c = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            h.cancel();
+        });
+        let e = s.fetch_more(4_000_000, &mut sink).await.unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Cancelled, "{e:?}");
+        c.await.unwrap();
+        let mut other = CollectSink::default();
+        s.execute("select 8", &mut other).await.unwrap();
+        assert_eq!(other.rows[0][0], Value::Int(8));
+
+        // Errors come back with the connection intact.
+        let e = s
+            .execute_paged("select nope from dual", 500, &mut CollectSink::default())
+            .await
+            .unwrap_err();
+        assert!(e.message.contains("nope"), "{e:?}");
+        s.execute("select 9", &mut CollectSink::default()).await.unwrap();
+        s.execute("drop table olv_ten", &mut CollectSink::default())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mysql_paging() {
+        paging("OLV_TEST_MYSQL").await;
+    }
+
+    #[tokio::test]
+    async fn mariadb_paging() {
+        paging("OLV_TEST_MARIADB").await;
     }
 }

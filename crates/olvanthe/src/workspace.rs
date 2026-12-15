@@ -6922,7 +6922,7 @@ impl Workspace {
                         format!("Stopped at {} rows", fmt_count(FETCH_LIMIT as u64)),
                     ));
                 } else if self.doc.more {
-                    pairs.push((icons::more_rows(), "More rows on the server".into()));
+                    pairs.push((icons::more_rows(), "More rows to load".into()));
                 }
                 pairs
             }
