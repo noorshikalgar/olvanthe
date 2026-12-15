@@ -1583,13 +1583,16 @@ fn value_viewer_shows_a_cell_in_full(cx: &mut TestAppContext) {
     f.cx.simulate_keystrokes("ctrl-enter");
     wait(&mut f, "rows", finished);
 
-    emit(&mut f, TableEvent::DoubleClickedCell(1, 0));
+    emit(
+        &mut f,
+        TableEvent::DoubleClickedCell(1, crate::grid::grid_col(0)),
+    );
     f.ws.read_with(&f.cx, |w, _| {
         let p = w.doc.value_panel.as_ref().expect("viewer open");
         assert_eq!((p.row, p.col, p.mode), (1, 0, Mode::Text));
     });
 
-    emit(&mut f, TableEvent::SelectCell(2, 1));
+    emit(&mut f, TableEvent::SelectCell(2, crate::grid::grid_col(1)));
     f.ws.read_with(&f.cx, |w, _| {
         let p = w.doc.value_panel.as_ref().unwrap();
         assert_eq!((p.row, p.col, p.mode), (2, 1, Mode::Json));
@@ -3913,7 +3916,7 @@ fn select_cell(f: &mut Fixture, row: usize, col: usize) {
     let table = f.ws.read_with(&f.cx, |w, _| w.doc.table.clone());
     f.cx.update(|window, cx| {
         table.update(cx, |t, cx| {
-            t.set_selected_cell(row, col, cx);
+            t.set_selected_cell(row, crate::grid::grid_col(col), cx);
             gpui_kit::Focusable::focus_handle(t, cx).focus(window, cx);
         })
     });
@@ -3963,7 +3966,7 @@ fn copy_a_cell_and_a_row_from_the_grid(cx: &mut TestAppContext) {
 /// Right-click on a grid cell selects it and opens a menu: copy value, row,
 /// column name, the whole column, or open the value viewer. Keys work in it.
 #[gpui::test]
-fn right_click_a_cell_for_its_copy_menu(cx: &mut TestAppContext) {
+fn row_numbers_and_the_cell_copy_menu(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
     set_sql(
         &mut f,
@@ -3974,9 +3977,14 @@ fn right_click_a_cell_for_its_copy_menu(cx: &mut TestAppContext) {
     let said = |f: &Fixture| {
         f.ws.read_with(&f.cx, |w, _| w.doc.messages.last().unwrap().text.clone())
     };
-    let selected = |f: &Fixture| {
-        f.ws.read_with(&f.cx, |w, cx| w.doc.table.read(cx).selected_cell())
-    };
+    let selected = |f: &Fixture| f.ws.read_with(&f.cx, |w, cx| w.selected_data_cell(cx));
+
+    // Row numbers sit before the data and are not part of the selection.
+    assert!(on_screen(&mut f, "rownum-2"), "row 3 is numbered");
+    click(&mut f, "rownum-1");
+    assert_eq!(selected(&f), None, "a row number is not a cell");
+    right_click(&mut f, "rownum-1");
+    assert!(!on_screen(&mut f, "cell-menu"), "and has no cell menu");
 
     right_click(&mut f, "cell-1-1");
     assert!(on_screen(&mut f, "cell-menu"), "the menu opens on a cell");

@@ -1060,14 +1060,24 @@ impl Workspace {
                     if this.doc.id() != id {
                         return;
                     }
+                    // Grid columns count the row number column; data ones do not.
+                    let data = |c: &usize| crate::grid::data_col(*c);
                     match ev {
-                        TableEvent::DoubleClickedCell(r, c) => this.show_value_at(*r, *c, cx),
+                        TableEvent::DoubleClickedCell(r, c) => {
+                            if let Some(c) = data(c) {
+                                this.show_value_at(*r, c, cx)
+                            }
+                        }
                         TableEvent::RightClickedCell(r, c) => {
-                            this.open_cell_menu(*r, *c, window, cx)
+                            if let Some(c) = data(c) {
+                                this.open_cell_menu(*r, c, window, cx)
+                            }
                         }
                         // The open viewer follows the selection.
                         TableEvent::SelectCell(r, c) if this.doc.value_panel.is_some() => {
-                            this.show_value_at(*r, *c, cx)
+                            if let Some(c) = data(c) {
+                                this.show_value_at(*r, c, cx)
+                            }
                         }
                         _ => {}
                     }
@@ -1972,17 +1982,23 @@ impl Workspace {
         if self.doc.value_panel.take().is_some() {
             return cx.notify();
         }
-        let (r, c) = self.doc.table.read(cx).selected_cell().unwrap_or((0, 0));
+        let (r, c) = self.selected_data_cell(cx).unwrap_or((0, 0));
         self.doc.output_tab = OutputTab::Results;
         self.show_output = true;
         self.show_value_at(r, c, cx);
         cx.notify();
     }
 
+    /// The selected grid cell as (row, data column).
+    pub(crate) fn selected_data_cell(&self, cx: &App) -> Option<(usize, usize)> {
+        let (r, c) = self.doc.table.read(cx).selected_cell()?;
+        Some((r, crate::grid::data_col(c)?))
+    }
+
     /// Ctrl+C in the grid: the selected cell as text. NULL leaves the
     /// clipboard as it was and says so.
     fn copy_cell(&mut self, _: &CopyCell, _: &mut Window, cx: &mut Context<Self>) {
-        let Some((r, c)) = self.doc.table.read(cx).selected_cell() else {
+        let Some((r, c)) = self.selected_data_cell(cx) else {
             return self.info(Level::Info, "Select a cell to copy it.");
         };
         let Some(v) = self.cell_value(r, c, cx) else {
@@ -2006,7 +2022,7 @@ impl Workspace {
     /// Ctrl+Shift+C in the grid: the selected cell's whole row, tab-separated
     /// so it pastes into a spreadsheet as one row.
     fn copy_row(&mut self, _: &CopyRow, _: &mut Window, cx: &mut Context<Self>) {
-        let Some((r, _)) = self.doc.table.read(cx).selected_cell() else {
+        let Some((r, _)) = self.selected_data_cell(cx) else {
             return self.info(Level::Info, "Select a cell to copy its row.");
         };
         let Some(row) = self
@@ -2040,9 +2056,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.doc
-            .table
-            .update(cx, |t, cx| t.set_selected_cell(r, c, cx));
+        self.doc.table.update(cx, |t, cx| {
+            t.set_selected_cell(r, crate::grid::grid_col(c), cx)
+        });
         let at = window.mouse_position();
         let ws = cx.entity().downgrade();
         let table_focus = self.doc.table.focus_handle(cx);

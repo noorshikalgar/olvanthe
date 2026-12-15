@@ -21,6 +21,33 @@ pub struct ResultDelegate {
     pub on_load_more: Option<LoadMore>,
 }
 
+/// The grid's first column is the row number; data column `c` is grid
+/// column `c + 1`. Everything outside the grid speaks data columns.
+pub const NUMBER_COLS: usize = 1;
+
+/// The data column behind a grid column (None for the row number).
+pub fn data_col(grid_col: usize) -> Option<usize> {
+    grid_col.checked_sub(NUMBER_COLS)
+}
+
+/// The grid column showing a data column.
+pub fn grid_col(data_col: usize) -> usize {
+    data_col + NUMBER_COLS
+}
+
+/// The row number column: as wide as the largest number (at least three
+/// digits, so it does not jump while the first pages stream in).
+fn number_width(rows: usize) -> f32 {
+    let digits = thousands_len(rows.max(999));
+    digits as f32 * MONO_ADVANCE + 18.
+}
+
+/// Characters in `n` written with thousands separators ("17,000" = 6).
+fn thousands_len(n: usize) -> usize {
+    let d = n.to_string().len();
+    d + (d - 1) / 3
+}
+
 /// Rows from the end at which scrolling asks for the next page.
 const LOAD_MORE_AT: usize = 60;
 
@@ -59,6 +86,19 @@ impl ResultDelegate {
     }
 }
 
+/// "17,000": row numbers read like the footer's counts.
+fn thousands(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Width of one monospace character at the grid size (0.6 em at 13 px),
 /// for sizing columns from their text.
 pub const MONO_ADVANCE: f32 = 7.8;
@@ -76,7 +116,10 @@ const FIT_ROWS: usize = 2_000;
 
 impl TableDelegate for ResultDelegate {
     fn columns_count(&self, _: &App) -> usize {
-        self.result.columns.len()
+        match self.result.columns.len() {
+            0 => 0,
+            n => n + NUMBER_COLS,
+        }
     }
 
     fn has_more(&self, _: &App) -> bool {
@@ -104,9 +147,20 @@ impl TableDelegate for ResultDelegate {
     }
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
+        let Some(col_ix) = data_col(col_ix) else {
+            // Row numbers: pinned, not part of the selection.
+            return Column::new("row-number", "#")
+                .width(px(number_width(self.result.rows.len())))
+                .fixed_left()
+                .text_right()
+                .resizable(false)
+                .movable(false)
+                .selectable(false);
+        };
         let c = &self.result.columns[col_ix];
         let width = self.widths.get(col_ix).copied().unwrap_or(120.);
         let mut col = Column::new(format!("c{col_ix}"), c.name.clone()).width(px(width));
+        // After the row numbers, so both stay on the left.
         if col_ix == 0 && width <= PIN_FIRST_MAX && self.result.columns.len() > 1 {
             col = col.fixed_left();
         }
@@ -124,6 +178,19 @@ impl TableDelegate for ResultDelegate {
         _: &mut Window,
         _: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        let Some(col_ix) = data_col(col_ix) else {
+            return div()
+                .debug_selector(move || format!("rownum-{row_ix}"))
+                .w_full()
+                .text_right()
+                .pr_1()
+                .whitespace_nowrap()
+                .font_family(crate::fonts::mono())
+                .text_size(px(ts::MONO))
+                .text_color(colors::text_muted())
+                .child(thousands(row_ix + 1))
+                .into_any_element();
+        };
         let numeric = self.result.columns.get(col_ix).is_some_and(|c| c.numeric);
         let is_null = self
             .result
@@ -142,6 +209,7 @@ impl TableDelegate for ResultDelegate {
             .when(numeric, |d| d.text_right().pr_1())
             .when(is_null, |d| d.italic().text_color(colors::text_muted()))
             .child(text)
+            .into_any_element()
     }
 
     /// Column names in the UI font, one step quieter than the data.
@@ -151,6 +219,16 @@ impl TableDelegate for ResultDelegate {
         _: &mut Window,
         _: &mut Context<TableState<Self>>,
     ) -> impl IntoElement {
+        let Some(col_ix) = data_col(col_ix) else {
+            return div()
+                .w_full()
+                .text_right()
+                .pr_1()
+                .text_size(px(ts::SMALL))
+                .text_color(colors::text_muted())
+                .child("#")
+                .into_any_element();
+        };
         let c = &self.result.columns[col_ix];
         div()
             .w_full()
@@ -162,6 +240,7 @@ impl TableDelegate for ResultDelegate {
             .text_color(colors::text_soft())
             .when(c.numeric, |d| d.text_right().pr_1())
             .child(c.name.clone())
+            .into_any_element()
     }
 
     /// Double-click on a column's edge: as wide as its longest value (first
@@ -172,6 +251,7 @@ impl TableDelegate for ResultDelegate {
         _: &mut Window,
         _: &mut Context<TableState<Self>>,
     ) -> Option<Pixels> {
+        let col_ix = data_col(col_ix)?;
         let header = self.result.columns.get(col_ix)?.name.chars().count() + 2;
         let longest = self
             .result
@@ -189,7 +269,10 @@ impl TableDelegate for ResultDelegate {
     }
 
     fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<SharedString> {
-        Some(self.result.cell_text(row_ix, col_ix).into())
+        Some(match data_col(col_ix) {
+            Some(c) => self.result.cell_text(row_ix, c).into(),
+            None => format!("row {}", row_ix + 1).into(),
+        })
     }
 }
 
@@ -326,17 +409,22 @@ mod tests {
         let table = window.update(cx, |v, _, _| v.table.clone()).unwrap();
         cx.update_window(window.into(), |_, window, cx: &mut App| {
             table.update(cx, |t, cx| {
-                let auto = t.col_width(1).unwrap();
+                // Grid column 0 is the row number; data starts at 1.
+                let num = t.delegate().column(0, cx);
+                assert!(num.fixed.is_some(), "row numbers are pinned");
+                assert!(!num.selectable, "and not part of the selection");
+                let auto = t.col_width(2).unwrap();
                 assert!(
                     (f32::from(auto) - (48. * super::MONO_ADVANCE + 24.)).abs() < 0.5,
                     "automatic width stops at 48 chars: {auto:?}"
                 );
-                let id = t.delegate().column(0, cx);
+                let id = t.delegate().column(1, cx);
                 assert!(id.fixed.is_some(), "a narrow first column is pinned");
-                let text = t.delegate().column(1, cx);
+                let text = t.delegate().column(2, cx);
                 assert!(text.fixed.is_none());
-                assert!(t.fit_col(1, window, cx), "the grid answers a fit");
-                let fitted = t.col_width(1).unwrap();
+                assert!(!t.fit_col(0, window, cx), "row numbers do not fit");
+                assert!(t.fit_col(2, window, cx), "the grid answers a fit");
+                let fitted = t.col_width(2).unwrap();
                 assert!(
                     f32::from(fitted) > 120. * super::MONO_ADVANCE,
                     "fitted to all 120 chars: {fitted:?}"
