@@ -1293,19 +1293,6 @@ fn history_keeps_what_ran(cx: &mut TestAppContext) {
         assert_eq!(w.side_view, super::SideView::History);
     });
 
-    set_sql(&mut f, "select 1;");
-    f.cx.update(|window, cx| {
-        f.ws.update(cx, |w, cx| {
-            w.open_from_history("select name from items".into(), window, cx)
-        })
-    });
-    f.ws.read_with(&f.cx, |w, cx| {
-        let text = w.doc.editor.read(cx).value().to_string();
-        assert_eq!(text, "select 1;\n\nselect name from items;\n");
-        let (_, range) = w.doc.target.clone().expect("a run target");
-        assert_eq!(&text[range], "select name from items");
-    });
-
     f.cx.update(|window, cx| {
         f.ws.update(cx, |w, cx| {
             w.rerun_from_history("select name from items".into(), window, cx)
@@ -2828,4 +2815,51 @@ fn focus_mode_peeks_and_pins(cx: &mut TestAppContext) {
     assert!(on_screen(&mut f, "side-frame"));
     assert!(!on_screen(&mut f, "peek"));
     f.ws.read_with(&f.cx, |w, _| assert!(!w.focus_mode));
+}
+
+/// The title bar's layout buttons do what Ctrl+B / Ctrl+J / Ctrl+I do and
+/// show which parts are open.
+#[gpui::test]
+fn title_bar_layout_buttons_toggle_the_panels(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    wait(&mut f, "tables", |w| !w.doc.tables.is_empty());
+
+    click(&mut f, "layout-left");
+    assert!(!on_screen(&mut f, "side-frame"), "sidebar hidden");
+    click(&mut f, "layout-left");
+    assert!(on_screen(&mut f, "side-frame"), "sidebar back");
+
+    click(&mut f, "layout-bottom");
+    assert!(on_screen(&mut f, "show-output"), "results hidden");
+    f.ws.read_with(&f.cx, |w, _| assert!(!w.show_output));
+    click(&mut f, "layout-bottom");
+    assert!(!on_screen(&mut f, "show-output"));
+    f.ws.read_with(&f.cx, |w, _| assert!(w.show_output));
+
+    click(&mut f, "layout-right");
+    assert!(on_screen(&mut f, "details"), "details open");
+    f.ws.read_with(&f.cx, |w, _| assert!(w.doc.selected_table.is_some()));
+    click(&mut f, "layout-right");
+    assert!(!on_screen(&mut f, "details"));
+
+    // The same buttons in focus mode: the left one peeks.
+    f.cx.simulate_keystrokes("ctrl-k ctrl-z");
+    click(&mut f, "layout-left");
+    assert!(on_screen(&mut f, "peek"));
+}
+
+/// In a terminal the shell owns Ctrl+B / Ctrl+J, so the title bar buttons
+/// are how the panels move there. Details only exist for SQL tabs.
+#[gpui::test]
+fn layout_buttons_work_over_a_terminal(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let _t = open_cmd(&mut f);
+    click(&mut f, "layout-left");
+    click(&mut f, "layout-bottom");
+    click(&mut f, "layout-right");
+    f.ws.read_with(&f.cx, |w, _| {
+        assert!(!w.show_side, "sidebar hidden from a terminal tab");
+        assert!(!w.show_output, "results hidden from a terminal tab");
+        assert!(!w.show_details, "details button is off outside SQL tabs");
+    });
 }

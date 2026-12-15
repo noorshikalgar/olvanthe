@@ -2116,35 +2116,6 @@ impl Workspace {
         }
     }
 
-    /// Puts a past statement at the end of the editor, cursor on it, so
-    /// Ctrl+Enter runs it and nothing the user wrote is lost.
-    pub(crate) fn open_from_history(
-        &mut self,
-        sql: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let text = self.doc.editor.read(cx).value().to_string();
-        let body = text.trim_end();
-        let sep = if body.is_empty() { "" } else { "\n\n" };
-        let stmt = if sql.trim_end().ends_with(';') {
-            sql
-        } else {
-            format!("{sql};")
-        };
-        let start = body.len() + sep.len();
-        let new = format!("{body}{sep}{stmt}\n");
-        let at = position_of(&new, start);
-        self.doc.editor.update(cx, |e, cx| {
-            e.set_value(new, window, cx);
-            e.set_cursor_position(at, window, cx);
-            e.focus(window, cx);
-        });
-        self.refresh_target(cx);
-        self.save_session_soon(window, cx);
-    }
-
-    /// Runs a past statement again on the active connection (guards apply).
     /// Says something small in the status bar for a few seconds.
     pub(crate) fn note(
         &mut self,
@@ -2204,6 +2175,7 @@ impl Workspace {
         self.note("Copied 1 statement", window, cx);
     }
 
+    /// Runs a past statement again on the active connection (guards apply).
     pub(crate) fn rerun_from_history(
         &mut self,
         sql: String,
@@ -4089,6 +4061,52 @@ pub(crate) fn button(id: impl Into<ElementId>) -> Button {
     Button::new(id).cursor_pointer()
 }
 
+#[derive(Clone, Copy)]
+enum PanelEdge {
+    Left,
+    Bottom,
+    Right,
+}
+
+/// A 16×13 window outline with one edge's panel: filled while shown, just
+/// a divider line while hidden (as VS Code draws its layout buttons).
+fn layout_glyph(edge: PanelEdge, on: bool, enabled: bool) -> Div {
+    let ink = if !enabled {
+        colors::text_muted().opacity(0.45)
+    } else if on {
+        colors::text()
+    } else {
+        colors::text_muted()
+    };
+    let part = div().flex_none().bg(ink.opacity(if on { 0.9 } else { 0. }));
+    let line = div().flex_none().bg(ink);
+    let frame = div()
+        .size_full()
+        .flex()
+        .rounded(px(2.))
+        .border(px(1.5))
+        .border_color(ink)
+        .overflow_hidden();
+    let body = div().flex_1();
+    div().w(px(16.)).h(px(13.)).child(match edge {
+        PanelEdge::Left => frame
+            .flex_row()
+            .child(part.w(px(4.)).h_full())
+            .child(line.w(px(1.5)).h_full())
+            .child(body),
+        PanelEdge::Right => frame
+            .flex_row()
+            .child(body)
+            .child(line.w(px(1.5)).h_full())
+            .child(part.w(px(4.)).h_full()),
+        PanelEdge::Bottom => frame
+            .flex_col()
+            .child(body)
+            .child(line.h(px(1.5)).w_full())
+            .child(part.h(px(3.)).w_full()),
+    })
+}
+
 /// `disabled` that also puts the arrow back: a button that does nothing
 /// must not look clickable.
 pub(crate) trait ButtonOff {
@@ -4184,6 +4202,7 @@ impl Workspace {
                             this.open_palette(&OpenCommandPalette, w, cx)
                         })),
                 )
+                .child(self.render_layout_toggles(cx))
                 .child({
                     // Themes and layouts, the current ones checked; the
                     // shortcut cycles themes without opening it.
@@ -4225,6 +4244,72 @@ impl Workspace {
                         })
                 }),
         )
+    }
+
+    /// VS Code-style layout buttons: sidebar, results panel, details pane.
+    /// The part is filled in while it is shown and only outlined when
+    /// hidden. They do the same as Ctrl+B / Ctrl+J / Ctrl+I and the panels'
+    /// own buttons, and they also work over a terminal, where the shell
+    /// owns those keys.
+    fn render_layout_toggles(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let m = mod_key();
+        let side_on = self.show_side && !self.focus_mode;
+        let out_on = self.show_output;
+        let details_ok = self.front_is_query();
+        let details_on = self.show_details && details_ok;
+        let side_tip = if self.focus_mode {
+            format!("Peek the sidebar ({m}+B) \u{b7} focus mode is on")
+        } else if side_on {
+            format!("Hide the sidebar ({m}+B)")
+        } else {
+            format!("Show the sidebar ({m}+B)")
+        };
+        let out_tip = if out_on {
+            format!("Hide results, messages and log ({m}+J)")
+        } else {
+            format!("Show results, messages and log ({m}+J)")
+        };
+        let details_tip = if !details_ok {
+            "Table details: open a SQL tab first".to_string()
+        } else if details_on {
+            format!("Hide table details ({m}+I)")
+        } else {
+            format!("Show table details ({m}+I)")
+        };
+        h_flex()
+            .gap_0p5()
+            .child(
+                button("layout-left")
+                    .debug_selector(|| "layout-left".into())
+                    .ghost()
+                    .small()
+                    .child(layout_glyph(PanelEdge::Left, side_on, true))
+                    .tooltip(side_tip)
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.toggle_side(&ToggleSidePanel, w, cx)
+                    })),
+            )
+            .child(
+                button("layout-bottom")
+                    .debug_selector(|| "layout-bottom".into())
+                    .ghost()
+                    .small()
+                    .child(layout_glyph(PanelEdge::Bottom, out_on, true))
+                    .tooltip(out_tip)
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.toggle_output(&ToggleOutputPanel, w, cx)
+                    })),
+            )
+            .child(
+                button("layout-right")
+                    .debug_selector(|| "layout-right".into())
+                    .ghost()
+                    .small()
+                    .child(layout_glyph(PanelEdge::Right, details_on, details_ok))
+                    .tooltip(details_tip)
+                    .off(!details_ok)
+                    .on_click(cx.listener(|this, _, w, cx| this.toggle_details(w, cx))),
+            )
     }
 
     fn set_theme(&mut self, theme: olv_core::ThemeChoice, cx: &mut Context<Self>) {
