@@ -4921,6 +4921,30 @@ pub(crate) fn dialog_footer() -> Div {
 
 /// Kit buttons keep the arrow cursor; ours show the hand like everything
 /// else that can be clicked in the app.
+/// Rows per page: 100 / 500 / 1,000 / 5,000. Sets the size of Fetch next
+/// and of the first page of the next read; saved in settings.
+fn page_rows_menu(
+    menu: PopupMenu,
+    ws: gpui_kit::WeakEntity<Workspace>,
+    now: usize,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let mut menu = crate::menu_state::track_menu(menu, cx)
+        .min_w(px(MENU_MIN_W))
+        .label("Rows per fetch");
+    for n in olv_core::PAGE_ROW_CHOICES {
+        let ws = ws.clone();
+        menu = menu.item(
+            PopupMenuItem::new(format!("{} rows", fmt_count(n as u64)))
+                .checked(n == now)
+                .on_click(move |_, window, cx| {
+                    let _ = ws.update(cx, |this, cx| this.set_page_rows(n, window, cx));
+                }),
+        );
+    }
+    menu
+}
+
 pub(crate) fn button(id: impl Into<ElementId>) -> Button {
     Button::new(id).cursor_pointer()
 }
@@ -5444,7 +5468,7 @@ impl Workspace {
                     "act-settings",
                     icons::settings(),
                     "Settings",
-                    "Theme, layout, shortcuts and where your data lives".into(),
+                    "Theme, layout, rows per fetch, shortcuts and where your data lives".into(),
                     self.show_side && self.side_view == SideView::Settings,
                     true,
                 )
@@ -6127,37 +6151,6 @@ impl Workspace {
                         this.toggle_commit_mode(&ToggleCommitMode, w, cx)
                     })),
             )
-            .child({
-                // How many rows a read shows first, and per Fetch next.
-                let ws = cx.entity().downgrade();
-                let now = self.page_rows;
-                button("page-rows")
-                    .debug_selector(|| "page-rows".into())
-                    .ghost()
-                    .small()
-                    .icon(icons::results())
-                    .label(format!("{} rows", fmt_count(now as u64)))
-                    .dropdown_caret(true)
-                    .tooltip("Rows a read shows first, and per Fetch next")
-                    .dropdown_menu(move |menu, _, cx| {
-                        let mut menu = crate::menu_state::track_menu(menu, cx)
-                            .min_w(px(MENU_MIN_W))
-                            .label("Rows per page");
-                        for n in olv_core::PAGE_ROW_CHOICES {
-                            let ws = ws.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new(format!("{} rows", fmt_count(n as u64)))
-                                    .checked(n == now)
-                                    .on_click(move |_, window, cx| {
-                                        let _ = ws.update(cx, |this, cx| {
-                                            this.set_page_rows(n, window, cx)
-                                        });
-                                    }),
-                            );
-                        }
-                        menu
-                    })
-            })
             .when(!running, |d| {
                 d.child(
                     button("run-script")
@@ -7684,7 +7677,8 @@ impl Workspace {
                         icons::warning().text_color(colors::warn()),
                         format!("Stopped at {} rows", fmt_count(FETCH_LIMIT as u64)),
                     ));
-                } else if self.doc.more {
+                } else if self.doc.more && !fetch_buttons {
+                    // Older result tab, or no connection: say so, nothing to click.
                     pairs.push((icons::more_rows(), "More rows to load".into()));
                 }
                 pairs
@@ -7779,39 +7773,65 @@ impl Workspace {
                                 .child(icon.size(px(13.)))
                                 .child(small_text(value))
                         }))
-                        .when(fetch_buttons, |d| {
-                            d.child(div().flex_1()).child(
-                                h_flex()
-                                    .gap_1()
-                                    .child(
-                                        button("fetch-next")
-                                            .debug_selector(|| "fetch-next".into())
-                                            .ghost()
-                                            .xsmall()
-                                            .label(format!("Fetch next {}", fmt_count(self.page_rows as u64)))
-                                            .tooltip("Load the next rows of this query (scrolling to the end does it too)")
-                                            .on_click(cx.listener(|this, _, w, cx| {
-                                                this.fetch_next(w, cx)
-                                            })),
-                                    )
-                                    .child(
-                                        button("fetch-all")
-                                            .debug_selector(|| "fetch-all".into())
-                                            .ghost()
-                                            .xsmall()
-                                            .label("Fetch all")
-                                            .tooltip(format!(
-                                                "Load the rest of the rows, up to {} in the grid",
-                                                fmt_count(FETCH_LIMIT as u64)
-                                            ))
-                                            .on_click(cx.listener(|this, _, w, cx| {
-                                                this.fetch_all(w, cx)
-                                            })),
-                                    ),
-                            )
-                        }),
+                        // The rows that wait sit beside what acts on them.
+                        .when(fetch_buttons, |d| d.child(self.render_fetch_more(cx))),
                 )
             })
+    }
+
+    /// "More rows to load" with what loads them: Fetch next N (its caret
+    /// picks N) and Fetch all. Lives in the results footer, next to the
+    /// row count, because that is where you notice there is more.
+    fn render_fetch_more(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let ws = cx.entity().downgrade();
+        let now = self.page_rows;
+        h_flex()
+            .debug_selector(|| "fetch-more".into())
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_1()
+                    .text_color(colors::text_muted())
+                    .child(icons::more_rows().size(px(13.)))
+                    .child(small_text("More rows to load")),
+            )
+            .child(
+                h_flex()
+                    .child(
+                        button("fetch-next")
+                            .debug_selector(|| "fetch-next".into())
+                            .outline()
+                            .xsmall()
+                            .label(format!("Fetch next {}", fmt_count(now as u64)))
+                            .tooltip("Load the next rows of this query (scrolling to the end does it too)")
+                            .on_click(cx.listener(|this, _, w, cx| this.fetch_next(w, cx))),
+                    )
+                    .child(
+                        button("fetch-size")
+                            .debug_selector(|| "fetch-size".into())
+                            .outline()
+                            .xsmall()
+                            .icon(icons::chevron_down())
+                            .tooltip("Rows per fetch")
+                            // Opens upward: below is the window edge, and a menu over
+                            // its own button puts the pointer on a choice.
+                            .dropdown_menu_with_anchor(gpui_kit::Anchor::BottomLeft, move |menu, _, cx| {
+                                page_rows_menu(menu, ws.clone(), now, cx)
+                            }),
+                    ),
+            )
+            .child(
+                button("fetch-all")
+                    .debug_selector(|| "fetch-all".into())
+                    .ghost()
+                    .xsmall()
+                    .label("Fetch all")
+                    .tooltip(format!(
+                        "Load the rest of the rows, up to {} in the grid",
+                        fmt_count(FETCH_LIMIT as u64)
+                    ))
+                    .on_click(cx.listener(|this, _, w, cx| this.fetch_all(w, cx))),
+            )
     }
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {

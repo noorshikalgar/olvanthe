@@ -357,6 +357,27 @@ impl Workspace {
             );
         }
 
+        // Also on the results footer (the caret beside Fetch next); here so
+        // it can be set before the first big read.
+        list = list.child(section("Rows per fetch"));
+        for (n, name, about) in [
+            (100, "100 rows", "Quickest first page, for slow links."),
+            (500, "500 rows", "The default."),
+            (1_000, "1,000 rows", "Fewer fetches while scrolling."),
+            (
+                5_000,
+                "5,000 rows",
+                "Long scrolls; each fetch takes longer.",
+            ),
+        ] {
+            let sel: &'static str = Box::leak(format!("set-page-rows-{n}").into_boxed_str());
+            list = list.child(
+                choice(sel, name, about, self.page_rows == n)
+                    .debug_selector(move || sel.into())
+                    .on_click(cx.listener(move |this, _, w, cx| this.set_page_rows(n, w, cx))),
+            );
+        }
+
         // Every command with its real shortcut, read from the key map.
         list = list.child(section("Keyboard shortcuts"));
         for (name, action) in commands() {

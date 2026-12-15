@@ -4176,13 +4176,28 @@ fn idle(w: &Workspace) -> bool {
 /// A read shows its first page and stops there; the footer says more
 /// waits and offers Fetch next / Fetch all; scrolling near the end loads
 /// the next page; Fetch all loads the rest; Export knows it was partial.
-/// The toolbar's rows picker: 100 rows per page, on the next read and on
-/// Fetch next, and it is remembered.
+/// Rows per fetch lives where you notice there is more: the footer says
+/// "More rows to load" and Fetch next / its size caret / Fetch all sit
+/// right beside it (not in the toolbar). The caret's size applies to the
+/// next fetch and the next read, and is saved; Settings sets it too.
 #[gpui::test]
 fn the_rows_picker_sets_the_page_size(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
     let _log = use_pager(&mut f);
-    click(&mut f, "page-rows");
+    assert!(!on_screen(&mut f, "page-rows"), "no longer in the toolbar");
+    set_sql(&mut f, "select n from big;");
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "first page", |w| idle(w) && w.doc.more);
+    assert_eq!(rows(&f), 500);
+
+    // Beside the status, inside the footer's left part.
+    let footer = f.cx.debug_bounds("result-footer").unwrap();
+    let group = f.cx.debug_bounds("fetch-more").unwrap();
+    let next = f.cx.debug_bounds("fetch-next").unwrap();
+    assert!(group.origin.x < footer.origin.x + footer.size.width / 2.);
+    assert!(next.origin.x > group.origin.x && next.origin.x < group.origin.x + gpui_kit::px(200.));
+
+    click(&mut f, "fetch-size");
     // Choices: 100, 500, 1,000, 5,000; the first is 100.
     f.cx.simulate_keystrokes("down enter");
     f.cx.run_until_parked();
@@ -4193,18 +4208,24 @@ fn the_rows_picker_sets_the_page_size(cx: &mut TestAppContext) {
         100,
         "saved"
     );
-
-    set_sql(&mut f, "select n from big;");
-    f.cx.simulate_keystrokes("ctrl-enter");
-    wait(&mut f, "first page", |w| idle(w) && w.doc.more);
-    assert_eq!(rows(&f), 100);
     click(&mut f, "fetch-next");
     wait(
         &mut f,
-        "second page",
-        |w| matches!(&w.doc.run, RunState::Done(s) if s.rows == 200),
+        "next 100",
+        |w| matches!(&w.doc.run, RunState::Done(s) if s.rows == 600),
     );
-    assert_eq!(rows(&f), 200);
+
+    // The next read starts with 100 too.
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "new read", |w| {
+        idle(w) && w.doc.more && matches!(&w.doc.run, RunState::Done(s) if s.rows == 100)
+    });
+
+    // Settings sets it before any read.
+    click(&mut f, "act-settings");
+    click(&mut f, "set-page-rows-1000");
+    f.ws.read_with(&f.cx, |w, _| assert_eq!(w.page_rows, 1000));
+    assert_eq!(olv_core::Settings::load(&path).unwrap().page_rows(), 1000);
 }
 
 #[gpui::test]
