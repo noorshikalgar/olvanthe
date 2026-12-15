@@ -276,6 +276,9 @@ pub struct Workspace {
     settings_path: std::path::PathBuf,
     /// Sheet or islands: how the work area sits on the window.
     pub(crate) layout: olv_core::LayoutStyle,
+    /// The tab strip's scroll, and which tab it last brought into view.
+    tab_scroll: ScrollHandle,
+    tab_scrolled_to: std::cell::Cell<Option<usize>>,
     /// Main-area tabs: the SQL tab first, then terminals.
     tabs: Vec<MainTab>,
     /// Open SSH sessions, shared by terminal tabs and tunnels.
@@ -651,6 +654,8 @@ impl Workspace {
             show_output: true,
             settings_path: std::path::PathBuf::new(),
             layout: olv_core::LayoutStyle::default(),
+            tab_scroll: ScrollHandle::new(),
+            tab_scrolled_to: Default::default(),
             tabs: vec![MainTab::Query(first)],
             reveal: None,
             reveal_task: None,
@@ -934,7 +939,7 @@ impl Workspace {
                 let at = position_of(&t.text, t.cursor);
                 d.editor
                     .update(cx, |e, cx| e.set_cursor_position(at, window, cx));
-                d.want = t.connection.filter(|id| self.store.get(*id).is_some());
+                d.want = t.connection.filter(|id| self.is_database(*id));
                 d
             })
             .collect();
@@ -993,6 +998,10 @@ impl Workspace {
         let Some(config) = self.store.get(id).cloned() else {
             return;
         };
+        // SQL tabs talk to databases; an SSH host has nothing to run SQL on.
+        if config.engine == Engine::Ssh {
+            return;
+        }
         if self.doc.active == Some(id) && matches!(self.doc.conn, ConnState::Connected { .. }) {
             return;
         }
@@ -3060,7 +3069,9 @@ impl Workspace {
             return;
         }
         self.close_form(&ConnDialogClose, window, cx);
-        self.connect(id, window, cx);
+        // Same as a click in the tree: a database connects in a SQL tab,
+        // an SSH host opens its shell (never becomes a SQL tab's connection).
+        self.open_connection(id, window, cx);
     }
 
     /// Connects with what the dialog holds, without saving anything, and
@@ -4666,12 +4677,19 @@ impl Workspace {
         // The bar draws its bottom line per piece, so the active tab can
         // leave it out and join the editor below it.
         let islands = self.layout == olv_core::LayoutStyle::Islands;
+        // Past a handful of tabs, drop the connection name and cap titles so
+        // more fit; the rest scroll, with the active one kept in view.
+        let compact = self.tabs.len() > 5;
+        if self.tab_scrolled_to.get() != Some(self.active_tab) {
+            self.tab_scroll.scroll_to_item(self.active_tab);
+            self.tab_scrolled_to.set(Some(self.active_tab));
+        }
         let mut bar = h_flex()
             .id("tab-bar")
-            .h(px(40.))
+            .track_scroll(&self.tab_scroll)
+            .size_full()
             .px_1()
             .gap_1()
-            .flex_shrink_0()
             .overflow_x_scroll();
         for (ix, tab) in self.tabs.iter().enumerate() {
             let active = ix == self.active_tab;
@@ -4682,7 +4700,7 @@ impl Workspace {
                     let d = self.doc_ref(*id).expect("every SQL tab has a Doc");
                     running = matches!(d.run, RunState::Running { .. });
                     let conn = d.active.or(d.want).and_then(|c| self.store.get(c));
-                    subtitle = conn.map(|c| c.name.clone());
+                    subtitle = conn.filter(|_| !compact).map(|c| c.name.clone());
                     (d.title.clone(), conn.map(|c| c.environment), true)
                 }
                 MainTab::Terminal(t) => {
@@ -4761,7 +4779,12 @@ impl Workspace {
                             .into_any_element(),
                         _ => icon.size(px(13.)).into_any_element(),
                     })
-                    .child(div().max_w(px(220.)).truncate().child(label))
+                    .child(
+                        div()
+                            .max_w(px(if compact { 120. } else { 220. }))
+                            .truncate()
+                            .child(label),
+                    )
                     .children(subtitle.map(|t| {
                         div()
                             .max_w(px(160.))
@@ -4811,41 +4834,59 @@ impl Workspace {
                     .context_menu(menu),
             );
         }
-        // Every tab in one list, for when they no longer fit.
+        // Every tab in one list, grouped by connection (terminals together),
+        // groups in the order they first appear.
         let ws = cx.entity().downgrade();
-        let all: Vec<(usize, String, bool)> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .map(|(ix, t)| {
-                let label = match t {
-                    MainTab::Query(id) => self
-                        .doc_ref(*id)
-                        .map(|d| d.title.clone())
-                        .unwrap_or_default(),
-                    MainTab::Terminal(t) => t.read(cx).title.clone(),
-                };
-                (ix, label, ix == self.active_tab)
-            })
-            .collect();
-        let mut tools = h_flex().h_full().px_1().gap_1();
-        tools = tools.when(self.tabs.len() > 1, |bar| {
+        let mut groups: Vec<(String, Vec<(usize, String, bool)>)> = Vec::new();
+        for (ix, t) in self.tabs.iter().enumerate() {
+            let (group, label) = match t {
+                MainTab::Query(id) => {
+                    let d = self.doc_ref(*id);
+                    let conn = d
+                        .and_then(|d| d.active.or(d.want))
+                        .and_then(|c| self.store.get(c))
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| "No connection".into());
+                    (conn, d.map(|d| d.title.clone()).unwrap_or_default())
+                }
+                MainTab::Terminal(t) => ("Terminals".into(), t.read(cx).title.clone()),
+            };
+            let entry = (ix, label, ix == self.active_tab);
+            match groups.iter_mut().find(|(g, _)| *g == group) {
+                Some((_, list)) => list.push(entry),
+                None => groups.push((group, vec![entry])),
+            }
+        }
+        let count = self.tabs.len();
+        let mut tools = h_flex()
+            .h_full()
+            .flex_shrink_0()
+            .px_1()
+            .gap_1();
+        tools = tools.when(count > 1, |bar| {
             bar.child(
                 Button::new("all-tabs")
                     .debug_selector(|| "all-tabs".into())
                     .ghost()
                     .small()
+                    .label(count.to_string())
                     .icon(icons::chevron_down())
-                    .tooltip("All tabs")
+                    .tooltip(format!("All {count} open tabs"))
                     .dropdown_menu(move |mut menu, _, _| {
-                        for (ix, label, active) in all.clone() {
-                            let ws = ws.clone();
-                            menu = menu.item(PopupMenuItem::new(label).checked(active).on_click(
-                                move |_, window, cx| {
-                                    let _ =
-                                        ws.update(cx, |this, cx| this.activate_tab(ix, window, cx));
-                                },
-                            ));
+                        for (group, list) in groups.clone() {
+                            menu = menu.label(group);
+                            for (ix, label, active) in list {
+                                let ws = ws.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(label).checked(active).on_click(
+                                        move |_, window, cx| {
+                                            let _ = ws.update(cx, |this, cx| {
+                                                this.activate_tab(ix, window, cx)
+                                            });
+                                        },
+                                    ),
+                                );
+                            }
                         }
                         menu
                     }),
@@ -4883,10 +4924,44 @@ impl Workspace {
                     )
                 }),
         );
+        // Fade whichever edge has more tabs behind it.
+        let offset = self.tab_scroll.offset().x;
+        let max = self.tab_scroll.max_offset().x;
+        let more_left = offset < px(-1.);
+        let more_right = max > px(1.) && offset > -max + px(1.);
+        let sheet = colors::bg_base();
+        let fade = |left: bool| {
+            let (from, to) = if left {
+                (linear_color_stop(sheet, 0.), linear_color_stop(sheet.opacity(0.), 1.))
+            } else {
+                (linear_color_stop(sheet.opacity(0.), 0.), linear_color_stop(sheet, 1.))
+            };
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .w(px(28.))
+                .when(left, |d| d.left_0())
+                .when(!left, |d| d.right_0())
+                .bg(linear_gradient(90., from, to))
+        };
         // One hairline under the whole row (islands: none, the pill is enough).
-        bar.child(tools)
-            .child(div().flex_1())
+        h_flex()
+            .w_full()
+            .h(px(40.))
+            .flex_shrink_0()
             .when(!islands, |d| d.border_b_1().border_color(colors::border()))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(bar)
+                    .when(more_left, |d| d.child(fade(true)))
+                    .when(more_right, |d| d.child(fade(false))),
+            )
+            .child(tools)
     }
 
     // ---- tabs ---------------------------------------------------------------
@@ -5121,7 +5196,7 @@ impl Workspace {
     /// Ctrl+T / "+" > New SQL editor: a blank tab on the same connection as
     /// the SQL tab in front.
     fn new_sql_editor(&mut self, _: &NewSqlEditor, window: &mut Window, cx: &mut Context<Self>) {
-        let on = self.doc.active.or(self.doc.want);
+        let on = self.doc.active.or(self.doc.want).filter(|id| self.is_database(*id));
         // A blank front Doc with no tab (all tabs were closed) is reused.
         let shown = self
             .tabs
@@ -5135,6 +5210,11 @@ impl Workspace {
             return;
         }
         self.open_query_tab(on, "", window, cx);
+    }
+
+    /// A saved connection a SQL tab can use (not an SSH host).
+    fn is_database(&self, id: Uuid) -> bool {
+        self.store.get(id).is_some_and(|c| c.engine != Engine::Ssh)
     }
 
     fn tab_id(&self, ix: usize) -> Option<EntityId> {
@@ -6214,6 +6294,26 @@ impl Workspace {
     }
 }
 
+/// The sidebar/sheet divider draws nothing at rest: the sheet's own edge is
+/// the border. Hovering shows where to grab; dragging shows it in the accent.
+fn quiet_divider() -> gpui_base::ResizeHandleRenderer {
+    std::rc::Rc::new(|handle, _, _| {
+        let color = match handle.state() {
+            gpui_base::ResizeHandleState::Idle => None,
+            gpui_base::ResizeHandleState::Hovered => Some(colors::text_muted()),
+            _ => Some(colors::accent()),
+        };
+        Some(
+            div()
+                .flex_none()
+                .w(px(1.))
+                .h_full()
+                .when_some(color, |d, c| d.bg(c))
+                .into_any_element(),
+        )
+    })
+}
+
 impl Workspace {
     /// The sidebar: on the window itself (sheet layout) or its own panel (islands).
     fn frame_side(&self, content: AnyElement) -> impl IntoElement {
@@ -6236,8 +6336,12 @@ impl Workspace {
     /// The work sheet: tabs, editor and results on one rounded surface.
     fn frame_sheet(&self, content: impl IntoElement) -> impl IntoElement {
         let islands = self.layout == olv_core::LayoutStyle::Islands;
+        // min_w_0 at every level: a wide child (many tabs) scrolls inside
+        // instead of pushing the sheet past the window.
         div()
             .size_full()
+            .min_w_0()
+            .flex()
             .pr(px(6.))
             .pb(px(6.))
             .when(islands, |d| d.pl(px(6.)))
@@ -6245,6 +6349,7 @@ impl Workspace {
                 div()
                     .debug_selector(|| "work-sheet".into())
                     .size_full()
+                    .min_w_0()
                     .overflow_hidden()
                     .rounded(px(10.))
                     .bg(colors::bg_base())
@@ -6303,73 +6408,81 @@ impl Render for Workspace {
                     .min_h_0()
                     .child(self.render_activity_bar(cx))
                     .child(
-                        // Drag the edge to resize; Ctrl+B hides the side panel.
-                        h_resizable("main-split")
-                            .on_resize({
-                                let ws = cx.entity().downgrade();
-                                move |state, _, cx| {
-                                    let first = state.read(cx).sizes().first().copied();
-                                    if let Some(w) = first.map(f32::from).filter(|w| *w > 0.) {
-                                        let _ = ws.update(cx, |this, cx| {
-                                            this.panel_resized(Some(w), None, cx)
-                                        });
+                        // min_w_0: whatever the sheet holds (many tabs, a wide
+                        // toolbar) scrolls or wraps inside; the window never grows.
+                        div().flex_1().min_w_0().h_full().child(
+                            // Drag the edge to resize; Ctrl+B hides the side panel.
+                            h_resizable("main-split")
+                                .with_handle_appearance(quiet_divider())
+                                .on_resize({
+                                    let ws = cx.entity().downgrade();
+                                    move |state, _, cx| {
+                                        let first = state.read(cx).sizes().first().copied();
+                                        if let Some(w) = first.map(f32::from).filter(|w| *w > 0.) {
+                                            let _ = ws.update(cx, |this, cx| {
+                                                this.panel_resized(Some(w), None, cx)
+                                            });
+                                        }
                                     }
-                                }
-                            })
-                            .child(
-                                resizable_panel()
-                                    .visible(self.show_side)
-                                    .size(px(self.side_width))
-                                    .size_range(px(200.)..px(520.))
-                                    .fixed()
-                                    .child(self.frame_side(match self.side_view {
-                                        SideView::History => {
-                                            self.render_history(cx).into_any_element()
-                                        }
-                                        SideView::Connections => {
-                                            self.render_side_panel(window, cx).into_any_element()
-                                        }
-                                    })),
-                            )
-                            .child(
-                                resizable_panel().child(
-                                    self.frame_sheet(
-                                        v_flex()
-                                            .size_full()
-                                            .min_w_0()
-                                            .child(self.render_tab_bar(cx))
-                                            .when(query_active, |d| {
-                                                d.child(self.render_toolbar(cx))
-                                            })
-                                            .child(
-                                                // Drag the divider; Ctrl+J hides the output panel.
-                                                v_resizable("editor-split")
-                                                    .on_resize({
-                                                        let ws = cx.entity().downgrade();
-                                                        move |state, _, cx| {
-                                                            let last = state
-                                                                .read(cx)
-                                                                .sizes()
-                                                                .last()
-                                                                .copied();
-                                                            if let Some(h) = last
-                                                                .map(f32::from)
-                                                                .filter(|h| *h > 0.)
-                                                            {
-                                                                let _ =
-                                                                    ws.update(cx, |this, cx| {
-                                                                        this.panel_resized(
-                                                                            None,
-                                                                            Some(h),
-                                                                            cx,
-                                                                        )
-                                                                    });
+                                })
+                                .child(
+                                    resizable_panel()
+                                        .visible(self.show_side)
+                                        .size(px(self.side_width))
+                                        .size_range(px(200.)..px(520.))
+                                        .fixed()
+                                        .child(
+                                            self.frame_side(match self.side_view {
+                                                SideView::History => {
+                                                    self.render_history(cx).into_any_element()
+                                                }
+                                                SideView::Connections => self
+                                                    .render_side_panel(window, cx)
+                                                    .into_any_element(),
+                                            }),
+                                        ),
+                                )
+                                .child(
+                                    resizable_panel().child(
+                                        self.frame_sheet(
+                                            v_flex()
+                                                .size_full()
+                                                .min_w_0()
+                                                .child(self.render_tab_bar(cx))
+                                                .when(query_active, |d| {
+                                                    d.child(self.render_toolbar(cx))
+                                                })
+                                                .child(
+                                                    // Drag the divider; Ctrl+J hides the output panel.
+                                                    v_resizable("editor-split")
+                                                        .on_resize({
+                                                            let ws = cx.entity().downgrade();
+                                                            move |state, _, cx| {
+                                                                let last = state
+                                                                    .read(cx)
+                                                                    .sizes()
+                                                                    .last()
+                                                                    .copied();
+                                                                if let Some(h) = last
+                                                                    .map(f32::from)
+                                                                    .filter(|h| *h > 0.)
+                                                                {
+                                                                    let _ = ws.update(
+                                                                        cx,
+                                                                        |this, cx| {
+                                                                            this.panel_resized(
+                                                                                None,
+                                                                                Some(h),
+                                                                                cx,
+                                                                            )
+                                                                        },
+                                                                    );
+                                                                }
                                                             }
-                                                        }
-                                                    })
-                                                    .child(
-                                                        resizable_panel().child(
-                                                            match &active_terminal {
+                                                        })
+                                                        .child(
+                                                            resizable_panel()
+                                                                .child(match &active_terminal {
                                                                 Some(t) => {
                                                                     t.clone().into_any_element()
                                                                 }
@@ -6401,21 +6514,21 @@ impl Render for Workspace {
                                                                         ),
                                                                     )
                                                                     .into_any_element(),
-                                                            },
+                                                            }),
+                                                        )
+                                                        .child(
+                                                            resizable_panel()
+                                                                .visible(self.show_output)
+                                                                .size(px(self.output_height))
+                                                                .size_range(px(120.)..px(900.))
+                                                                .fixed()
+                                                                .child(self.render_output(cx)),
                                                         ),
-                                                    )
-                                                    .child(
-                                                        resizable_panel()
-                                                            .visible(self.show_output)
-                                                            .size(px(self.output_height))
-                                                            .size_range(px(120.)..px(900.))
-                                                            .fixed()
-                                                            .child(self.render_output(cx)),
-                                                    ),
-                                            ),
+                                                ),
+                                        ),
                                     ),
                                 ),
-                            ),
+                        ),
                     ),
             )
             .child(self.render_status_bar(cx))

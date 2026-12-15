@@ -59,7 +59,7 @@ fn setup(cx: &mut TestAppContext, env: Environment) -> Fixture {
 
 /// Runs the UI until `done` holds, letting the Tokio runtime work in between.
 fn wait(f: &mut Fixture, what: &str, done: impl Fn(&Workspace) -> bool) {
-    for _ in 0..300 {
+    for _ in 0..20 {
         // The UI checks Tokio's results on a timer, and test timers run on a
         // fake clock: move it one tick, then let the UI catch up.
         f.cx.executor().advance_clock(crate::io::TICK);
@@ -267,6 +267,81 @@ fn layout_choice_changes_the_frame_and_is_saved(cx: &mut TestAppContext) {
         olv_core::Settings::load(&path).unwrap().layout,
         olv_core::LayoutStyle::Sheet
     );
+}
+
+/// Many tabs scroll inside the tab row; they never push the sheet (and the
+/// Run button) past the window's right edge.
+#[gpui::test]
+fn many_tabs_keep_the_sheet_inside_the_window(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let window = f.cx.update(|w, _| w.viewport_size());
+    for _ in 0..20 {
+        f.cx.simulate_keystrokes("ctrl-t");
+    }
+    let inside = |f: &mut Fixture, width: gpui::Pixels| {
+        f.cx.run_until_parked();
+        for sel in ["work-sheet", "run", "run-script", "commit-mode"] {
+            let b =
+                f.cx.debug_bounds(sel)
+                    .unwrap_or_else(|| panic!("{sel} is not on screen"));
+            assert!(
+                b.right() <= width,
+                "{sel} ends at {:?}, past the window ({width:?})",
+                b.right()
+            );
+        }
+    };
+    inside(&mut f, window.width);
+    // The newest tab is the active one: scrolled fully into view, left of
+    // the count button that lists all of them.
+    f.cx.run_until_parked();
+    let active = f.ws.read_with(&f.cx, |w, _| w.active_tab);
+    assert_eq!(active, 20);
+    let tab = f.cx.debug_bounds("tab-20").expect("active tab drawn");
+    let all = f.cx.debug_bounds("all-tabs").expect("count button");
+    assert!(tab.right() <= all.left(), "active tab {tab:?} hides under {all:?}");
+    // Going back to the first tab scrolls it into view too.
+    click(&mut f, "all-tabs");
+    f.cx.simulate_keystrokes("down enter");
+    f.cx.run_until_parked();
+    let first = f.cx.debug_bounds("tab-0").unwrap();
+    let side = f.cx.debug_bounds("side-frame").unwrap();
+    assert!(first.left() >= side.right(), "first tab {first:?} under the sidebar");
+    // A small window: the toolbar wraps, nothing is cut off.
+    f.cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(640.)));
+    inside(&mut f, gpui::px(900.));
+}
+
+/// Bug report 2026-12-15: after adding an SSH host, Ctrl+T opened a SQL
+/// editor "on" the SSH host. SQL tabs only ever take database connections.
+#[gpui::test]
+fn ssh_hosts_never_become_a_sql_tabs_connection(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let db = f.ws.read_with(&f.cx, |w, _| w.doc.active.or(w.doc.want));
+    assert!(db.is_some(), "the fixture's tab is on the local database");
+    let ssh = ConnectionConfig::ssh("root@lab", "192.0.2.1", "root");
+    let ssh_id = ssh.id;
+    f.ws.update(&mut f.cx, |w, _| w.store.upsert(ssh).unwrap());
+
+    // Saving the host used to point the front SQL tab at it.
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.connect(ssh_id, window, cx)));
+    f.cx.run_until_parked();
+    assert_eq!(f.ws.read_with(&f.cx, |w, _| w.doc.active), db);
+
+    // A new editor takes the database, never the host.
+    f.cx.simulate_keystrokes("ctrl-t");
+    f.cx.run_until_parked();
+    assert_eq!(f.ws.read_with(&f.cx, |w, _| w.doc.active.or(w.doc.want)), db);
+
+    // Even when an old session left the host on the front tab.
+    f.ws.update(&mut f.cx, |w, _| {
+        w.doc.active = None;
+        w.doc.want = Some(ssh_id);
+    });
+    f.cx.simulate_keystrokes("ctrl-t");
+    f.cx.run_until_parked();
+    assert_eq!(f.ws.read_with(&f.cx, |w, _| w.doc.active.or(w.doc.want)), None);
 }
 
 /// The command field in the top bar opens the command palette.

@@ -11,6 +11,8 @@ serde_json = { version = "1", features = ["preserve_order"] }
 anyhow = "1"
 lsp-types = "0.97"
 gpui-kit = { workspace = true, features = ["tree-sitter-sql"] }
+# Resize-handle drawing types (same version gpui-kit uses).
+gpui-base = "=0.10.0"
 olv-core.workspace = true
 olv-drivers.workspace = true
 olv-sql.workspace = true
