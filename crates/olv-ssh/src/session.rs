@@ -194,6 +194,10 @@ impl SshSession {
         let config = Arc::new(client::Config {
             keepalive_interval: Some(Duration::from_secs(30)),
             keepalive_max: 3,
+            // Without it Nagle holds back small packets (window adjusts,
+            // keystrokes) waiting for ACKs: downloads through a tunnel
+            // crawl and typing lags.
+            nodelay: true,
             ..Default::default()
         });
         let verdict = Arc::new(Mutex::new(None));
