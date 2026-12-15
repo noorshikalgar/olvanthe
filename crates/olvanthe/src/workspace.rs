@@ -332,6 +332,12 @@ pub struct Workspace {
     _details_filter_changes: Subscription,
     /// Pane sections the user folded.
     details_closed: std::collections::HashSet<&'static str>,
+    /// Focus mode: the sidebar folds to the rail and only peeks, floating,
+    /// when asked (rail icon or Ctrl+B). `show_side` then means "peeking".
+    pub(crate) focus_mode: bool,
+    /// Whether the sidebar was docked before focus mode, to put it back.
+    side_before_focus: bool,
+    peek_focus: FocusHandle,
     /// Main-area tabs: the SQL tab first, then terminals.
     tabs: Vec<MainTab>,
     /// Open SSH sessions, shared by terminal tabs and tunnels.
@@ -364,6 +370,11 @@ from orders o join customers c on c.id = o.customer_id\n\
 order by o.id;\n";
 
 pub const AUTOSAVE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Fixed chrome sizes the floating sidebar lines up with.
+const RAIL_W: f32 = 52.;
+const TITLE_H: f32 = 40.;
+const STATUS_H: f32 = 28.;
 
 /// How long a status-bar note stays.
 pub(crate) const NOTE_FOR: std::time::Duration = std::time::Duration::from_secs(3);
@@ -510,6 +521,10 @@ pub(crate) fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("Show or hide connections panel", Box::new(ToggleSidePanel)),
         ("Show or hide output panel", Box::new(ToggleOutputPanel)),
         ("Show or hide table details", Box::new(ToggleDetails)),
+        (
+            "Focus mode: fold the sidebar to the rail",
+            Box::new(ToggleFocus),
+        ),
         ("New connection", Box::new(NewConnection)),
         ("Connect / reconnect", Box::new(Reconnect)),
         ("Disconnect", Box::new(Disconnect)),
@@ -739,6 +754,9 @@ impl Workspace {
             details_filter: details_filter.clone(),
             _details_filter_changes: details_filter_changes,
             details_closed: Default::default(),
+            focus_mode: false,
+            side_before_focus: true,
+            peek_focus: cx.focus_handle(),
             tabs: vec![MainTab::Query(first)],
             reveal: None,
             reveal_task: None,
@@ -1007,7 +1025,11 @@ impl Workspace {
             last_connection: self.doc.active,
             editor_text: None,
             cursor: 0,
-            show_side: self.show_side,
+            show_side: if self.focus_mode {
+                self.side_before_focus
+            } else {
+                self.show_side
+            },
             show_output: self.show_output,
             side_width: Some(self.side_width),
             output_height: Some(self.output_height),
@@ -2168,6 +2190,7 @@ impl Workspace {
             here
         };
         let text = format!("{};", sql.trim_end().trim_end_matches(';'));
+        self.picked(window, cx);
         self.open_query_tab(conn, &text, window, cx);
     }
 
@@ -4234,6 +4257,115 @@ impl Workspace {
         self.set_theme(colors::next(colors::current()), cx);
     }
 
+    fn render_side_content(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        match self.side_view {
+            SideView::History => self.render_history(cx).into_any_element(),
+            SideView::Connections => self.render_db_page(cx).into_any_element(),
+            SideView::Terminal => self.render_terminal_page(cx).into_any_element(),
+            SideView::Tunnels => self.render_tunnels_page(window, cx).into_any_element(),
+            SideView::Settings => self.render_settings_page(window, cx).into_any_element(),
+        }
+    }
+
+    pub(crate) fn toggle_focus(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus_mode {
+            self.focus_mode = false;
+            self.show_side = self.side_before_focus;
+        } else {
+            self.side_before_focus = self.show_side;
+            self.focus_mode = true;
+            self.show_side = false;
+        }
+        self.save_session(cx);
+        cx.notify();
+    }
+
+    /// Pin: leave focus mode with the sidebar docked.
+    fn pin_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.focus_mode = false;
+        self.show_side = true;
+        self.save_session(cx);
+        cx.notify();
+    }
+
+    /// A peek that just opened takes focus, so Esc closes it.
+    pub(crate) fn focus_peek(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus_mode && self.show_side {
+            self.peek_focus.focus(window, cx);
+        }
+    }
+
+    /// In focus mode a pick in the peeking sidebar closes it.
+    pub(crate) fn picked(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus_mode && self.show_side {
+            self.show_side = false;
+            // Focus was in the peek, which is gone: back to the work.
+            self.doc.editor.update(cx, |e, cx| e.focus(window, cx));
+            cx.notify();
+        }
+    }
+
+    /// The sidebar floating over the work, in focus mode.
+    fn render_peek(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .id("peek")
+            .debug_selector(|| "peek".into())
+            .key_context("Peek")
+            .on_action(cx.listener(|this, _: &PaletteClose, _, cx| {
+                this.show_side = false;
+                cx.notify();
+            }))
+            .track_focus(&self.peek_focus)
+            .absolute()
+            .top(px(TITLE_H))
+            .bottom(px(STATUS_H + 6.))
+            .left(px(RAIL_W))
+            .w(px(self.side_width))
+            .occlude()
+            .bg(colors::bg_elevated())
+            .border_1()
+            .border_color(colors::border())
+            .rounded(px(10.))
+            .shadow_lg()
+            .overflow_hidden()
+            .child(
+                h_flex()
+                    .h(px(30.))
+                    .px_2()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .child(small_text("Focus mode"))
+                    .child(div().flex_1())
+                    .child(
+                        button("peek-pin")
+                            .debug_selector(|| "peek-pin".into())
+                            .ghost()
+                            .xsmall()
+                            .icon(icons::pin())
+                            .tooltip("Pin the sidebar (leave focus mode)")
+                            .on_click(cx.listener(|this, _, _, cx| this.pin_sidebar(cx))),
+                    )
+                    .child(
+                        button("peek-close")
+                            .debug_selector(|| "peek-close".into())
+                            .ghost()
+                            .xsmall()
+                            .icon(icons::close())
+                            .tooltip("Close (Esc)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_side = false;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .child(self.render_side_content(window, cx)),
+            )
+    }
+
     fn render_activity_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         // Icon over a word: nobody has to guess what a glyph means.
         let item = |id: &'static str,
@@ -4282,7 +4414,10 @@ impl Workspace {
                     self.show_side && self.side_view == SideView::Connections,
                     true,
                 )
-                .on_click(cx.listener(|this, _, w, cx| this.show_connections(w, cx))),
+                .on_click(cx.listener(|this, _, w, cx| {
+                    this.show_connections(w, cx);
+                    this.focus_peek(w, cx);
+                })),
             )
             .child(
                 item(
@@ -4293,7 +4428,10 @@ impl Workspace {
                     self.show_side && self.side_view == SideView::Terminal,
                     true,
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.show_page(SideView::Terminal, cx))),
+                .on_click(cx.listener(|this, _, w, cx| {
+                    this.show_page(SideView::Terminal, cx);
+                    this.focus_peek(w, cx);
+                })),
             )
             .child(
                 item(
@@ -4304,7 +4442,10 @@ impl Workspace {
                     self.show_side && self.side_view == SideView::Tunnels,
                     true,
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.show_page(SideView::Tunnels, cx))),
+                .on_click(cx.listener(|this, _, w, cx| {
+                    this.show_page(SideView::Tunnels, cx);
+                    this.focus_peek(w, cx);
+                })),
             )
             .child(item(
                 "act-macros",
@@ -4335,7 +4476,10 @@ impl Workspace {
                     self.show_side && self.side_view == SideView::Settings,
                     true,
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.show_page(SideView::Settings, cx))),
+                .on_click(cx.listener(|this, _, w, cx| {
+                    this.show_page(SideView::Settings, cx);
+                    this.focus_peek(w, cx);
+                })),
             )
     }
 
@@ -5595,6 +5739,7 @@ impl Workspace {
     /// front if it is blank; else open a new tab. Never re-points a tab that
     /// holds someone's SQL.
     fn open_connection(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        self.picked(window, cx);
         match self.store.get(id).map(|c| c.engine) {
             Some(Engine::Ssh) => self.open_ssh_terminal(id, window, cx),
             Some(_) => {
@@ -6568,9 +6713,10 @@ impl Workspace {
         cx.notify();
     }
 
-    fn toggle_side(&mut self, _: &ToggleSidePanel, _: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_side(&mut self, _: &ToggleSidePanel, window: &mut Window, cx: &mut Context<Self>) {
         self.show_side = !self.show_side;
         self.save_session(cx);
+        self.focus_peek(window, cx);
         cx.notify();
     }
 
@@ -6671,6 +6817,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_side))
             .on_action(cx.listener(Self::toggle_output))
             .on_action(cx.listener(|this, _: &ToggleDetails, w, cx| this.toggle_details(w, cx)))
+            .on_action(cx.listener(|this, _: &ToggleFocus, w, cx| this.toggle_focus(w, cx)))
             .on_action(cx.listener(Self::open_form))
             .on_action(cx.listener(Self::focus_editor))
             .on_action(cx.listener(Self::toggle_theme))
@@ -6698,6 +6845,7 @@ impl Render for Workspace {
                 h_flex()
                     .flex_1()
                     .min_h_0()
+                    .relative()
                     .child(self.render_activity_bar(cx))
                     .child(
                         // min_w_0: whatever the sheet holds (many tabs, a wide
@@ -6719,28 +6867,13 @@ impl Render for Workspace {
                                 })
                                 .child(
                                     resizable_panel()
-                                        .visible(self.show_side)
+                                        // Focus mode: the sidebar only peeks, floating.
+                                        .visible(self.show_side && !self.focus_mode)
                                         .size(px(self.side_width))
                                         .size_range(px(200.)..px(520.))
                                         .fixed()
                                         .child(
-                                            self.frame_side(match self.side_view {
-                                                SideView::History => {
-                                                    self.render_history(cx).into_any_element()
-                                                }
-                                                SideView::Connections => {
-                                                    self.render_db_page(cx).into_any_element()
-                                                }
-                                                SideView::Terminal => {
-                                                    self.render_terminal_page(cx).into_any_element()
-                                                }
-                                                SideView::Tunnels => self
-                                                    .render_tunnels_page(window, cx)
-                                                    .into_any_element(),
-                                                SideView::Settings => self
-                                                    .render_settings_page(window, cx)
-                                                    .into_any_element(),
-                                            }),
+                                            self.frame_side(self.render_side_content(window, cx)),
                                         ),
                                 )
                                 .child(
@@ -6834,6 +6967,7 @@ impl Render for Workspace {
                     ),
             )
             .child(self.render_status_bar(cx))
+            .when(self.focus_mode && self.show_side, |d| d.child(self.render_peek(window, cx)))
             .when_some(self.form.as_ref(), |d, f| {
                 d.child(self.render_conn_dialog(f, cx))
             })

@@ -2784,11 +2784,48 @@ fn history_menu_copies_inserts_and_survives_a_deleted_connection(cx: &mut TestAp
     let gone = uuid::Uuid::new_v4();
     let ws = f.ws.clone();
     f.cx.update(|window, cx| {
-        ws.update(cx, |w, cx| w.history_to_new_tab(gone, "select 8".into(), window, cx))
+        ws.update(cx, |w, cx| {
+            w.history_to_new_tab(gone, "select 8".into(), window, cx)
+        })
     });
     f.cx.run_until_parked();
     assert_eq!(editor_text(&f), "select 8;");
     assert_eq!(front_connection(&f).as_deref(), Some("test-db"));
     let note = f.ws.read_with(&f.cx, |w, _| w.status_note.clone());
     assert!(note.unwrap().contains("opened on test-db"));
+}
+
+// ---- focus mode ---------------------------------------------------------------
+
+/// Ctrl+K Z folds the sidebar to the rail. Ctrl+B or a rail icon peeks it,
+/// floating; Esc or a pick closes the peek; Pin docks it again.
+#[gpui::test]
+fn focus_mode_peeks_and_pins(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    wait(&mut f, "tables", |w| !w.doc.tables.is_empty());
+    assert!(on_screen(&mut f, "side-frame"));
+    f.cx.simulate_keystrokes("ctrl-k ctrl-z");
+    assert!(!on_screen(&mut f, "side-frame"), "sidebar folded");
+    assert!(!on_screen(&mut f, "peek"));
+
+    f.cx.simulate_keystrokes("ctrl-b");
+    assert!(on_screen(&mut f, "peek"));
+    f.cx.simulate_keystrokes("escape");
+    assert!(!on_screen(&mut f, "peek"), "Esc closes the peek");
+
+    click(&mut f, "act-connections");
+    assert!(on_screen(&mut f, "peek"));
+    click(&mut f, "tbl-items");
+    assert!(!on_screen(&mut f, "peek"), "a pick closes the peek");
+    f.ws.read_with(&f.cx, |w, _| assert!(w.focus_mode, "still in focus mode"));
+
+    // The saved session keeps the docked state, not the peek.
+    let path = f.ws.read_with(&f.cx, |w, _| w.session_path.clone());
+    assert!(olv_core::SessionState::load(&path).show_side);
+
+    f.cx.simulate_keystrokes("ctrl-b");
+    click(&mut f, "peek-pin");
+    assert!(on_screen(&mut f, "side-frame"));
+    assert!(!on_screen(&mut f, "peek"));
+    f.ws.read_with(&f.cx, |w, _| assert!(!w.focus_mode));
 }

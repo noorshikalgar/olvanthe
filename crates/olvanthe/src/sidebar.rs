@@ -469,6 +469,7 @@ impl Workspace {
             self.load_detail(t, window, cx);
         }
         self.doc.selected_table = Some(key);
+        self.picked(window, cx);
         // The pane shows what was picked (spec: click selects and shows).
         if !self.show_details {
             self.show_details = true;

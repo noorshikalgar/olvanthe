@@ -40,6 +40,7 @@ actions!(
         ConnDialogClose,
         ConnDialogSubmit,
         ToggleDetails,
+        ToggleFocus,
     ]
 );
 
@@ -76,6 +77,7 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new(m!("b"), ToggleSidePanel, ctx),
             KeyBinding::new(m!("j"), ToggleOutputPanel, ctx),
             KeyBinding::new(m!("i"), ToggleDetails, ctx),
+            KeyBinding::new(m!("k", "z"), ToggleFocus, ctx),
             KeyBinding::new(m!("n"), NewConnection, ctx),
             KeyBinding::new(m!("1"), FocusEditor, ctx),
             KeyBinding::new(m!("k", "t"), ToggleTheme, ctx),
@@ -122,11 +124,10 @@ pub fn bind_keys(cx: &mut App) {
 
     // The connection dialog: Esc closes, Enter saves and connects, also
     // from inside its fields.
-    cx.bind_keys([KeyBinding::new(
-        "escape",
-        PaletteClose,
-        Some("SchemaFilter > Input"),
-    )]);
+    cx.bind_keys([
+        KeyBinding::new("escape", PaletteClose, Some("SchemaFilter > Input")),
+        KeyBinding::new("escape", PaletteClose, Some("Peek")),
+    ]);
 
     for ctx in [
         "ConnectionDialog",
