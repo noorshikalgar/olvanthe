@@ -2678,3 +2678,64 @@ fn generated_statements_name_every_column() {
         "delete from t\nwhere /* condition */;"
     );
 }
+
+// ---- details pane -------------------------------------------------------------
+
+/// A click on a table shows it in the details pane; Ctrl+I hides and shows
+/// the pane, and that is remembered.
+#[gpui::test]
+fn the_details_pane_follows_the_tree(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    wait(&mut f, "tables", |w| !w.doc.tables.is_empty());
+    assert!(!on_screen(&mut f, "details"));
+    click(&mut f, "tbl-items");
+    wait(&mut f, "columns", |w| detail_columns(w).is_some());
+    assert!(on_screen(&mut f, "details"));
+    assert!(on_screen(&mut f, "dcol-id"));
+    assert!(on_screen(&mut f, "dcol-name"));
+    // The sheet still fits beside it.
+    let view = f.cx.update(|w, _| w.viewport_size());
+    assert!(f.cx.debug_bounds("details").unwrap().right() <= view.width);
+
+    f.cx.simulate_keystrokes("ctrl-i");
+    assert!(!on_screen(&mut f, "details"));
+    let path = f.ws.read_with(&f.cx, |w, _| w.session_path.clone());
+    assert!(!olv_core::SessionState::load(&path).show_details);
+    f.cx.simulate_keystrokes("ctrl-i");
+    assert!(on_screen(&mut f, "dcol-name"));
+    assert!(olv_core::SessionState::load(&path).show_details);
+}
+
+/// Relations link to the table they point at; Preview runs a select and
+/// leaves the user's SQL alone.
+#[gpui::test]
+fn details_relations_and_preview(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let conn = rusqlite::Connection::open(&f.db).unwrap();
+    conn.execute_batch(
+        "create table orders (id integer primary key, item_id integer references items(id));",
+    )
+    .unwrap();
+    drop(conn);
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.refresh_tables(window, cx)));
+    wait(&mut f, "two tables", |w| w.doc.tables.len() == 2);
+    click(&mut f, "tbl-orders");
+    wait(&mut f, "orders loaded", |w| {
+        matches!(
+            w.doc.expanded.get(&(None, "orders".to_string())),
+            Some(super::Detail::Ready(_))
+        )
+    });
+    click(&mut f, "rel-items");
+    f.ws.read_with(&f.cx, |w, _| {
+        assert_eq!(w.doc.selected_table, Some((None, "items".to_string())))
+    });
+
+    let sql = editor_text(&f);
+    wait(&mut f, "items loaded", |w| detail_columns(w).is_some());
+    click(&mut f, "details-preview");
+    wait(&mut f, "preview done", finished);
+    assert_eq!(rows(&f), 3);
+    assert_eq!(editor_text(&f), sql);
+}

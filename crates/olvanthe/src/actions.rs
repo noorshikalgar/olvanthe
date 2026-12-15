@@ -39,6 +39,7 @@ actions!(
         PaletteClose,
         ConnDialogClose,
         ConnDialogSubmit,
+        ToggleDetails,
     ]
 );
 
@@ -74,6 +75,7 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new(m!("alt-a"), ToggleCommitMode, ctx),
             KeyBinding::new(m!("b"), ToggleSidePanel, ctx),
             KeyBinding::new(m!("j"), ToggleOutputPanel, ctx),
+            KeyBinding::new(m!("i"), ToggleDetails, ctx),
             KeyBinding::new(m!("n"), NewConnection, ctx),
             KeyBinding::new(m!("1"), FocusEditor, ctx),
             KeyBinding::new(m!("k", "t"), ToggleTheme, ctx),

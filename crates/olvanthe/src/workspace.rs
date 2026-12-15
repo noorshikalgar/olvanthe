@@ -320,6 +320,14 @@ pub struct Workspace {
     /// Narrows the schema tree to matching tables.
     schema_filter: Entity<InputState>,
     _schema_filter_changes: Subscription,
+    /// The table details pane (Ctrl+I) and its width.
+    pub(crate) show_details: bool,
+    details_width: f32,
+    /// Narrows the pane's column list on wide tables.
+    details_filter: Entity<InputState>,
+    _details_filter_changes: Subscription,
+    /// Pane sections the user folded.
+    details_closed: std::collections::HashSet<&'static str>,
     /// Main-area tabs: the SQL tab first, then terminals.
     tabs: Vec<MainTab>,
     /// Open SSH sessions, shared by terminal tabs and tunnels.
@@ -494,6 +502,7 @@ pub(crate) fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("Export results as SQL INSERTs", Box::new(ExportSql)),
         ("Show or hide connections panel", Box::new(ToggleSidePanel)),
         ("Show or hide output panel", Box::new(ToggleOutputPanel)),
+        ("Show or hide table details", Box::new(ToggleDetails)),
         ("New connection", Box::new(NewConnection)),
         ("Connect / reconnect", Box::new(Reconnect)),
         ("Disconnect", Box::new(Disconnect)),
@@ -689,6 +698,12 @@ impl Workspace {
                 cx.notify();
             }
         });
+        let details_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter columns"));
+        let details_filter_changes = cx.subscribe(&details_filter, |_, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        });
         let focus = cx.focus_handle();
 
         let mut this = Self {
@@ -712,6 +727,11 @@ impl Workspace {
             switcher: None,
             schema_filter: schema_filter.clone(),
             _schema_filter_changes: schema_filter_changes,
+            show_details: false,
+            details_width: details::DETAILS_WIDTH,
+            details_filter: details_filter.clone(),
+            _details_filter_changes: details_filter_changes,
+            details_closed: Default::default(),
             tabs: vec![MainTab::Query(first)],
             reveal: None,
             reveal_task: None,
@@ -751,6 +771,11 @@ impl Workspace {
         let saved = olv_core::SessionState::load(&this.session_path);
         this.show_side = saved.show_side;
         this.show_output = saved.show_output;
+        this.show_details = saved.show_details;
+        this.details_width = saved
+            .details_width
+            .unwrap_or(details::DETAILS_WIDTH)
+            .clamp(details::DETAILS_MIN, details::DETAILS_MAX);
         this.side_width = saved.side_width.unwrap_or(SIDE_WIDTH).clamp(200., 520.);
         this.output_height = saved
             .output_height
@@ -977,6 +1002,8 @@ impl Workspace {
             show_output: self.show_output,
             side_width: Some(self.side_width),
             output_height: Some(self.output_height),
+            show_details: self.show_details,
+            details_width: Some(self.details_width),
         };
         if let Err(e) = state.save(&self.session_path) {
             self.info(Level::Warning, format!("Could not save the session: {e}"));
@@ -6500,6 +6527,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_commit_mode))
             .on_action(cx.listener(Self::toggle_side))
             .on_action(cx.listener(Self::toggle_output))
+            .on_action(cx.listener(|this, _: &ToggleDetails, w, cx| this.toggle_details(w, cx)))
             .on_action(cx.listener(Self::open_form))
             .on_action(cx.listener(Self::focus_editor))
             .on_action(cx.listener(Self::toggle_theme))
@@ -6574,7 +6602,7 @@ impl Render for Workspace {
                                 )
                                 .child(
                                     resizable_panel().child(
-                                        self.frame_sheet(
+                                        self.frame_sheet(self.with_details(
                                             v_flex()
                                                 .size_full()
                                                 .min_w_0()
@@ -6655,7 +6683,8 @@ impl Render for Workspace {
                                                                 .child(self.render_output(cx)),
                                                         ),
                                                 ),
-                                        ),
+                                            cx,
+                                        )),
                                     ),
                                 ),
                         ),
@@ -6682,6 +6711,9 @@ mod pages;
 
 #[path = "sidebar.rs"]
 mod sidebar;
+
+#[path = "details.rs"]
+mod details;
 
 #[cfg(test)]
 #[path = "workspace_tests.rs"]

@@ -469,6 +469,11 @@ impl Workspace {
             self.load_detail(t, window, cx);
         }
         self.doc.selected_table = Some(key);
+        // The pane shows what was picked (spec: click selects and shows).
+        if !self.show_details {
+            self.show_details = true;
+            self.save_session(cx);
+        }
         cx.notify();
     }
 
@@ -556,7 +561,12 @@ impl Workspace {
         self.generate(t, kind, window, cx);
     }
 
-    fn preview_table(&mut self, t: &TableRef, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn preview_table(
+        &mut self,
+        t: &TableRef,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let sql = format!("select * from {} limit 100;", self.qualified_name(t));
         self.preview(sql, window, cx);
     }
@@ -605,7 +615,13 @@ impl Workspace {
                 gen(Generate::Update),
                 gen(Generate::Delete),
             );
-            menu.item(item("Preview 100 rows", icons::view(), |this, t, w, cx| {
+            menu.item(
+                item("Show details", icons::value(), |this, t, w, cx| {
+                    this.select_table(t.clone(), w, cx)
+                })
+                .action(Box::new(super::ToggleDetails)),
+            )
+            .item(item("Preview 100 rows", icons::view(), |this, t, w, cx| {
                 this.preview_table(t, w, cx)
             }))
             .item(item(

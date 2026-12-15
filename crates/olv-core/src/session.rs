@@ -53,6 +53,11 @@ pub struct SessionState {
     pub side_width: Option<f32>,
     #[serde(default)]
     pub output_height: Option<f32>,
+    /// The table details pane (Ctrl+I).
+    #[serde(default)]
+    pub show_details: bool,
+    #[serde(default)]
+    pub details_width: Option<f32>,
 }
 
 impl Default for SessionState {
@@ -67,6 +72,8 @@ impl Default for SessionState {
             show_output: true,
             side_width: None,
             output_height: None,
+            show_details: false,
+            details_width: None,
         }
     }
 }
@@ -118,6 +125,8 @@ mod tests {
             show_output: true,
             side_width: Some(340.0),
             output_height: None,
+            show_details: true,
+            details_width: Some(400.0),
             tabs: vec![
                 SavedTab {
                     title: "Query 1".into(),

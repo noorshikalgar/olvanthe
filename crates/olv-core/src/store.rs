@@ -193,12 +193,17 @@ mod tests {
         let again = ConnectionStore::load(&path).unwrap();
         assert_eq!(again.all().len(), 1);
         assert_eq!(again.tunnels(), std::slice::from_ref(&t));
-        assert!(std::fs::read_to_string(&path).unwrap().contains("[[tunnel]]"));
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("[[tunnel]]"));
 
         let mut again = again;
         again.remove_tunnel(t.id).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(!text.contains("tunnel"), "no empty tunnel table left: {text}");
+        assert!(
+            !text.contains("tunnel"),
+            "no empty tunnel table left: {text}"
+        );
         assert_eq!(ConnectionStore::load(&path).unwrap().all().len(), 1);
     }
 }
