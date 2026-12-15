@@ -40,8 +40,6 @@ icons! {
     lock => "lock",
     // Output panel
     results => "rows-3",
-    messages => "message-square-warning",
-    log => "list-checks",
     // Status
     plug => "plug",
     warning => "triangle-alert",

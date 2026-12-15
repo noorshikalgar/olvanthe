@@ -15,12 +15,25 @@ pub enum ThemeChoice {
     Graphite,
 }
 
+/// How the work area sits on the window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LayoutStyle {
+    /// The sidebar sits on the window; editor, results and details share one sheet.
+    #[default]
+    Sheet,
+    /// Sidebar, work area and details are separate rounded panels.
+    Islands,
+}
+
 /// User settings in `settings.toml`. Unknown keys are ignored and missing
 /// ones take their defaults, so older files keep loading.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
     pub theme: ThemeChoice,
+    #[serde(default)]
+    pub layout: LayoutStyle,
 }
 
 impl Settings {
@@ -69,11 +82,12 @@ mod tests {
         assert_eq!(Settings::load(&path).unwrap(), Settings::default());
         let s = Settings {
             theme: ThemeChoice::Light,
+            layout: LayoutStyle::Islands,
         };
         s.save(&path).unwrap();
         assert_eq!(
             std::fs::read_to_string(&path).unwrap().trim(),
-            "theme = \"light\""
+            "theme = \"light\"\nlayout = \"islands\""
         );
         assert_eq!(Settings::load(&path).unwrap(), s);
     }
@@ -84,5 +98,15 @@ mod tests {
         let path = dir.path().join("settings.toml");
         std::fs::write(&path, "theme = \"light\"\nfuture_option = 3\n").unwrap();
         assert_eq!(Settings::load(&path).unwrap().theme, ThemeChoice::Light);
+    }
+
+    #[test]
+    fn older_files_without_layout_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.toml");
+        std::fs::write(&path, "theme = \"dark\"\n").unwrap();
+        let s = Settings::load(&path).unwrap();
+        assert_eq!(s.theme, ThemeChoice::Dark);
+        assert_eq!(s.layout, LayoutStyle::Sheet);
     }
 }

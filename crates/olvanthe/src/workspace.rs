@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::highlighter::{Diagnostic, DiagnosticSeverity};
 use gpui_kit::component::input::{
     Editor, EditorState, GutterDecoration, GutterDecorationCollection, Input, InputEvent,
@@ -274,6 +274,8 @@ pub struct Workspace {
     show_output: bool,
     /// `settings.toml`, next to `connections.toml`.
     settings_path: std::path::PathBuf,
+    /// Sheet or islands: how the work area sits on the window.
+    pub(crate) layout: olv_core::LayoutStyle,
     /// Main-area tabs: the SQL tab first, then terminals.
     tabs: Vec<MainTab>,
     /// Open SSH sessions, shared by terminal tabs and tunnels.
@@ -648,6 +650,7 @@ impl Workspace {
             show_side: true,
             show_output: true,
             settings_path: std::path::PathBuf::new(),
+            layout: olv_core::LayoutStyle::default(),
             tabs: vec![MainTab::Query(first)],
             reveal: None,
             reveal_task: None,
@@ -678,6 +681,9 @@ impl Workspace {
             .map(|d| d.join("settings.toml"))
             .unwrap_or_else(|| "settings.toml".into());
         this.session_path = this.settings_path.with_file_name("session.toml");
+        this.layout = olv_core::Settings::load(&this.settings_path)
+            .map(|s| s.layout)
+            .unwrap_or_default();
         this.history = olv_core::History::load(this.settings_path.with_file_name("history.jsonl"));
 
         // Pick up where the user left off.
@@ -2153,9 +2159,6 @@ impl Workspace {
 
         v_flex()
             .size_full()
-            .bg(colors::bg_panel())
-            .border_r_1()
-            .border_color(colors::border())
             .child(
                 h_flex()
                     .h(px(36.))
@@ -2168,7 +2171,7 @@ impl Workspace {
                             .text_size(px(ts::SMALL))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(colors::text_muted())
-                            .child("HISTORY"),
+                            .child("History"),
                     )
                     .when(self.doc.active.is_some(), |d| {
                         d.child(scope_btn("hist-this", "This connection", false))
@@ -3583,9 +3586,12 @@ fn engine_short(engine: Engine) -> &'static str {
 impl Workspace {
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let light = colors::is_light();
+        let m = mod_key();
         TitleBar::new().child(
             h_flex()
+                .relative()
                 .w_full()
+                .h_full()
                 .pr_2()
                 .gap_2()
                 .text_size(px(ts::BODY))
@@ -3597,19 +3603,50 @@ impl Workspace {
                         .border_color(colors::accent()),
                 )
                 .child(div().font_weight(FontWeight::SEMIBOLD).child("Olvanthe"))
-                .child(small_text("· Default workspace"))
+                .child(
+                    div()
+                        .text_color(colors::text_muted())
+                        .child("/ Default workspace"),
+                )
                 .child(div().flex_1())
+                .child(
+                    // The command field: one place to find any command.
+                    h_flex()
+                        .id("command-field")
+                        .debug_selector(|| "command-field".into())
+                        .absolute()
+                        .left(relative(0.5))
+                        .ml(px(-220.))
+                        .w(px(440.))
+                        .h(px(28.))
+                        .px_3()
+                        .gap_2()
+                        .rounded(px(8.))
+                        .bg(colors::bg_base())
+                        .border_1()
+                        .border_color(colors::border())
+                        .text_color(colors::text_muted())
+                        .cursor_pointer()
+                        .hover(|d| d.border_color(colors::bg_selected()))
+                        .child(icons::search().size(px(14.)))
+                        .child(div().flex_1().child("Search commands"))
+                        .child(div().text_size(px(ts::SMALL)).child(format!("{m}+Shift+P")))
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.open_palette(&OpenCommandPalette, w, cx)
+                        })),
+                )
                 .child({
-                    // A menu of themes, the current one checked; the
-                    // shortcut cycles through them without opening it.
+                    // Themes and layouts, the current ones checked; the
+                    // shortcut cycles themes without opening it.
                     let ws = cx.entity().downgrade();
+                    let layout = self.layout;
                     Button::new("theme-menu")
                         .ghost()
                         .small()
                         .icon(if light { icons::sun() } else { icons::moon() })
-                        .label(colors::name(colors::current()))
-                        .tooltip(format!("Theme ({m}+K {m}+T to cycle)", m = mod_key()))
+                        .tooltip(format!("Theme and layout ({m}+K {m}+T cycles themes)"))
                         .dropdown_menu(move |mut menu, _, _| {
+                            menu = menu.label("Theme");
                             for t in colors::THEMES {
                                 let ws = ws.clone();
                                 menu = menu.item(
@@ -3618,6 +3655,21 @@ impl Workspace {
                                         .on_click(move |_, _, cx| {
                                             let _ = ws.update(cx, |this, cx| this.set_theme(t, cx));
                                         }),
+                                );
+                            }
+                            menu = menu.separator().label("Layout");
+                            for (l, label) in [
+                                (olv_core::LayoutStyle::Sheet, "Single sheet"),
+                                (olv_core::LayoutStyle::Islands, "Islands"),
+                            ] {
+                                let ws = ws.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(label).checked(layout == l).on_click(
+                                        move |_, _, cx| {
+                                            let _ =
+                                                ws.update(cx, |this, cx| this.set_layout(l, cx));
+                                        },
+                                    ),
                                 );
                             }
                             menu
@@ -3631,9 +3683,24 @@ impl Workspace {
         // The gutter mark carries a colour: redraw it in the new accent.
         self.doc.target = None;
         self.refresh_target(cx);
-        if let Err(e) = (olv_core::Settings { theme }).save(&self.settings_path) {
-            self.info(Level::Warning, format!("Theme changed but not saved: {e}"));
+        self.save_settings("Theme");
+        cx.notify();
+    }
+
+    /// Writes every setting at once, so changing one never drops another.
+    fn save_settings(&mut self, what: &str) {
+        let settings = olv_core::Settings {
+            theme: colors::current(),
+            layout: self.layout,
+        };
+        if let Err(e) = settings.save(&self.settings_path) {
+            self.info(Level::Warning, format!("{what} changed but not saved: {e}"));
         }
+    }
+
+    pub(crate) fn set_layout(&mut self, layout: olv_core::LayoutStyle, cx: &mut Context<Self>) {
+        self.layout = layout;
+        self.save_settings("Layout");
         cx.notify();
     }
 
@@ -3649,16 +3716,13 @@ impl Workspace {
                     tip: String,
                     active: bool,
                     ready: bool| {
-            v_flex()
+            let tip = format!("{label} · {tip}");
+            h_flex()
                 .id(id)
                 .debug_selector(move || id.into())
-                .w(px(68.))
-                .py_2()
-                .gap_1()
-                .items_center()
-                .whitespace_nowrap()
-                .rounded(px(6.))
-                .text_size(px(ts::SMALL))
+                .size(px(36.))
+                .justify_center()
+                .rounded(px(8.))
                 .text_color(if active {
                     colors::text()
                 } else {
@@ -3670,7 +3734,6 @@ impl Workspace {
                         .hover(|d| d.bg(colors::bg_elevated()).text_color(colors::text()))
                 })
                 .child(icon.size(px(18.)))
-                .child(label)
                 .tooltip(move |window, cx| {
                     gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
                 })
@@ -3678,15 +3741,13 @@ impl Workspace {
         let m = mod_key();
         let terminal_active = matches!(self.tabs.get(self.active_tab), Some(MainTab::Terminal(_)));
         v_flex()
-            .w(px(76.))
+            .w(px(52.))
             .h_full()
             .flex_shrink_0()
             .items_center()
             .gap_1()
-            .py_2()
-            .bg(colors::bg_panel())
-            .border_r_1()
-            .border_color(colors::border())
+            .pt_1()
+            .pb_2()
             .child(
                 item(
                     "act-connections",
@@ -3797,7 +3858,7 @@ impl Workspace {
                         .rounded(px(6.))
                         .cursor_pointer()
                         .text_size(px(ts::BODY))
-                        .when(active, |d| d.bg(colors::bg_selected()))
+                        .when(active, |d| d.bg(colors::accent_soft()))
                         .hover(|d| d.bg(colors::bg_elevated()))
                         .border_1()
                         .border_color(if self.reveal == Some(id) {
@@ -3921,9 +3982,6 @@ impl Workspace {
             .size_full()
             .h_full()
             .flex_shrink_0()
-            .bg(colors::bg_panel())
-            .border_r_1()
-            .border_color(colors::border())
             .child(
                 h_flex()
                     .h(px(36.))
@@ -3935,7 +3993,7 @@ impl Workspace {
                             .text_size(px(ts::SMALL))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(colors::text_muted())
-                            .child("CONNECTIONS"),
+                            .child("Connections"),
                     )
                     .child(
                         Button::new("new-conn")
@@ -3967,7 +4025,7 @@ impl Workspace {
                                     .text_size(px(ts::SMALL))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(colors::text_muted())
-                                    .child("SCHEMA"),
+                                    .child("Schema"),
                             )
                             .children(self.active_config().map(|c| {
                                 div()
@@ -4472,6 +4530,12 @@ impl Workspace {
         let running = matches!(self.doc.run, RunState::Running { .. });
         let manual = self.doc.commit_mode == CommitMode::Manual;
         let m = mod_key();
+        let accent: gpui_kit::Hsla = colors::accent().into();
+        let tinted = ButtonCustomVariant::new(cx)
+            .color(accent)
+            .foreground(accent)
+            .hover(accent.opacity(0.28))
+            .active(accent.opacity(0.36));
         h_flex()
             .min_h(px(40.))
             .flex_shrink_0()
@@ -4483,92 +4547,6 @@ impl Workspace {
             .border_color(colors::border())
             .when(prod, |d| d.bg(colors::prod_tint()))
             .child(self.render_connection_picker(cx))
-            .child(div().w(px(1.)).h(px(16.)).bg(colors::border()))
-            .when(!running, |d| {
-                d.child(
-                    Button::new("run")
-                        .debug_selector(|| "run".into())
-                        .primary()
-                        .small()
-                        .icon(icons::play())
-                        .label(match self.doc.target {
-                            Some((RunTarget::Selection, _)) => "Run selection",
-                            _ => "Run",
-                        })
-                        .tooltip(match self.doc.target {
-                            Some((RunTarget::Selection, _)) => {
-                                format!("Run the selected text ({m}+Enter)")
-                            }
-                            _ => format!("Run the marked statement ({m}+Enter)"),
-                        })
-                        .on_click(
-                            cx.listener(|this, _, w, cx| this.run_statement(&RunStatement, w, cx)),
-                        ),
-                )
-                .child(
-                    Button::new("run-script")
-                        .debug_selector(|| "run-script".into())
-                        .small()
-                        .icon(icons::run_script())
-                        .label("Run all")
-                        .tooltip(format!(
-                            "Run every statement, top to bottom ({m}+Shift+Enter)"
-                        ))
-                        .on_click(cx.listener(|this, _, w, cx| this.run_script(&RunScript, w, cx))),
-                )
-            })
-            .when(running, |d| {
-                d.child(
-                    Button::new("cancel")
-                        .debug_selector(|| "cancel".into())
-                        .danger()
-                        .small()
-                        .icon(icons::stop())
-                        .label("Cancel")
-                        .tooltip(format!("Cancel query ({m}+.)"))
-                        .on_click(
-                            cx.listener(|this, _, w, cx| this.cancel_query(&CancelQuery, w, cx)),
-                        ),
-                )
-            })
-            .child(div().w(px(1.)).h(px(16.)).bg(colors::border()))
-            .child(
-                Button::new("commit-mode")
-                    .debug_selector(|| "commit-mode".into())
-                    .small()
-                    .icon(icons::commit_mode())
-                    .label(if manual {
-                        "Manual commit"
-                    } else {
-                        "Auto-commit"
-                    })
-                    .tooltip(format!("Switch commit mode ({m}+Alt+A)"))
-                    .on_click(cx.listener(|this, _, w, cx| {
-                        this.toggle_commit_mode(&ToggleCommitMode, w, cx)
-                    })),
-            )
-            .when(self.doc.tx_open, |d| {
-                d.child(
-                    Button::new("commit")
-                        .debug_selector(|| "commit".into())
-                        .success()
-                        .small()
-                        .icon(icons::commit())
-                        .label("Commit")
-                        .tooltip(format!("Commit ({m}+Alt+Enter)"))
-                        .on_click(cx.listener(|this, _, w, cx| this.commit(&Commit, w, cx))),
-                )
-                .child(
-                    Button::new("rollback")
-                        .debug_selector(|| "rollback".into())
-                        .small()
-                        .icon(icons::rollback())
-                        .label("Rollback")
-                        .tooltip(format!("Rollback ({m}+Alt+Backspace)"))
-                        .on_click(cx.listener(|this, _, w, cx| this.rollback(&Rollback, w, cx))),
-                )
-            })
-            .child(div().flex_1())
             .when(cfg.is_some_and(|c| c.is_read_only()), |d| {
                 d.child(
                     h_flex()
@@ -4595,17 +4573,106 @@ impl Workspace {
                         .child("PROD"),
                 )
             })
+            .child(div().flex_1())
+            .when(self.doc.tx_open, |d| {
+                d.child(
+                    Button::new("commit")
+                        .debug_selector(|| "commit".into())
+                        .success()
+                        .small()
+                        .icon(icons::commit())
+                        .label("Commit")
+                        .tooltip(format!("Commit ({m}+Alt+Enter)"))
+                        .on_click(cx.listener(|this, _, w, cx| this.commit(&Commit, w, cx))),
+                )
+                .child(
+                    Button::new("rollback")
+                        .debug_selector(|| "rollback".into())
+                        .small()
+                        .icon(icons::rollback())
+                        .label("Rollback")
+                        .tooltip(format!("Rollback ({m}+Alt+Backspace)"))
+                        .on_click(cx.listener(|this, _, w, cx| this.rollback(&Rollback, w, cx))),
+                )
+            })
+            .child(
+                Button::new("commit-mode")
+                    .debug_selector(|| "commit-mode".into())
+                    .ghost()
+                    .small()
+                    .icon(icons::commit_mode())
+                    .label(if manual { "Manual" } else { "Auto" })
+                    .tooltip(if manual {
+                        format!("Manual commit: changes wait for Commit. Switch ({m}+Alt+A)")
+                    } else {
+                        format!("Auto-commit: every statement is saved at once. Switch ({m}+Alt+A)")
+                    })
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.toggle_commit_mode(&ToggleCommitMode, w, cx)
+                    })),
+            )
+            .when(!running, |d| {
+                d.child(
+                    Button::new("run-script")
+                        .debug_selector(|| "run-script".into())
+                        .outline()
+                        .small()
+                        .icon(icons::run_script())
+                        .label("Run all")
+                        .tooltip(format!(
+                            "Run every statement, top to bottom ({m}+Shift+Enter)"
+                        ))
+                        .on_click(cx.listener(|this, _, w, cx| this.run_script(&RunScript, w, cx))),
+                )
+                .child(
+                    Button::new("run")
+                        .debug_selector(|| "run".into())
+                        .custom(tinted)
+                        .outline()
+                        .small()
+                        .icon(icons::play())
+                        .label(match self.doc.target {
+                            Some((RunTarget::Selection, _)) => "Run selection",
+                            _ => "Run",
+                        })
+                        .tooltip(match self.doc.target {
+                            Some((RunTarget::Selection, _)) => {
+                                format!("Run the selected text ({m}+Enter)")
+                            }
+                            _ => format!("Run the marked statement ({m}+Enter)"),
+                        })
+                        .on_click(
+                            cx.listener(|this, _, w, cx| this.run_statement(&RunStatement, w, cx)),
+                        ),
+                )
+            })
+            .when(running, |d| {
+                d.child(
+                    Button::new("cancel")
+                        .debug_selector(|| "cancel".into())
+                        .danger()
+                        .small()
+                        .icon(icons::stop())
+                        .label("Cancel")
+                        .tooltip(format!("Cancel query ({m}+.)"))
+                        .on_click(
+                            cx.listener(|this, _, w, cx| this.cancel_query(&CancelQuery, w, cx)),
+                        ),
+                )
+            })
     }
 
     fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         // The bar draws its bottom line per piece, so the active tab can
         // leave it out and join the editor below it.
+        let islands = self.layout == olv_core::LayoutStyle::Islands;
         let mut bar = h_flex()
             .id("tab-bar")
-            .h(px(36.))
+            .h(px(40.))
+            .px_1()
+            .gap_1()
             .flex_shrink_0()
-            .overflow_x_scroll()
-            .bg(colors::bg_panel());
+            .overflow_x_scroll();
         for (ix, tab) in self.tabs.iter().enumerate() {
             let active = ix == self.active_tab;
             let mut running = false;
@@ -4645,34 +4712,55 @@ impl Workspace {
                     .id(("tab", ix))
                     .debug_selector(move || format!("tab-{ix}"))
                     .relative()
-                    .h_full()
+                    .h(px(if islands { 30. } else { 40. }))
                     .pl_3()
                     .pr(px(if closable { 6. } else { 14. }))
                     .gap_2()
                     .flex_shrink_0()
                     .group("tab")
                     .cursor_pointer()
-                    .border_r_1()
-                    .border_color(colors::border())
                     .text_size(px(ts::BODY))
+                    .when(islands, |d| d.rounded(px(7.)))
                     .when(active, |d| {
-                        d.bg(colors::bg_base()).font_weight(FontWeight::SEMIBOLD)
+                        d.font_weight(FontWeight::MEDIUM).when(islands, |d| {
+                            d.bg(colors::bg_elevated())
+                                .border_1()
+                                .border_color(colors::border())
+                        })
                     })
+                    .when(active && !islands, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .left_2()
+                                .right_2()
+                                .h(px(2.))
+                                .rounded_full()
+                                .bg(colors::accent()),
+                        )
+                    })
+                    // One hover per element (GPUI panics on a second).
                     .when(!active, |d| {
-                        d.border_b_1()
-                            .text_color(colors::text_muted())
-                            .hover(|d| d.bg(colors::bg_elevated()).text_color(colors::text_soft()))
+                        d.text_color(colors::text_muted()).hover(move |d| {
+                            let d = d.text_color(colors::text_soft());
+                            if islands {
+                                d.bg(colors::bg_panel())
+                            } else {
+                                d
+                            }
+                        })
                     })
-                    .children(strip.map(|e| {
-                        div()
-                            .absolute()
-                            .top_0()
-                            .left_0()
-                            .right_0()
-                            .h(px(3.))
+                    // The connection's environment as a dot; a spinner
+                    // while it runs; the plain icon when there is none.
+                    .child(match (running, strip) {
+                        (false, Some(e)) => div()
+                            .size(px(8.))
+                            .rounded_full()
                             .bg(colors::env(e))
-                    }))
-                    .child(icon.size(px(13.)))
+                            .into_any_element(),
+                        _ => icon.size(px(13.)).into_any_element(),
+                    })
                     .child(div().max_w(px(220.)).truncate().child(label))
                     .children(subtitle.map(|t| {
                         div()
@@ -4740,12 +4828,7 @@ impl Workspace {
                 (ix, label, ix == self.active_tab)
             })
             .collect();
-        let mut tools = h_flex()
-            .h_full()
-            .px_1()
-            .gap_1()
-            .border_b_1()
-            .border_color(colors::border());
+        let mut tools = h_flex().h_full().px_1().gap_1();
         tools = tools.when(self.tabs.len() > 1, |bar| {
             bar.child(
                 Button::new("all-tabs")
@@ -4800,13 +4883,10 @@ impl Workspace {
                     )
                 }),
         );
-        bar.child(tools).child(
-            div()
-                .flex_1()
-                .h_full()
-                .border_b_1()
-                .border_color(colors::border()),
-        )
+        // One hairline under the whole row (islands: none, the pill is enough).
+        bar.child(tools)
+            .child(div().flex_1())
+            .when(!islands, |d| d.border_b_1().border_color(colors::border()))
     }
 
     // ---- tabs ---------------------------------------------------------------
@@ -5483,9 +5563,6 @@ impl Workspace {
             .flex_shrink_0()
             .px_3()
             .gap_4()
-            .bg(colors::bg_panel())
-            .border_t_1()
-            .border_color(colors::border())
             .text_size(px(ts::SMALL))
             .text_color(colors::text_muted())
             .child(format!("Ln {line}, Col {col}"))
@@ -5550,28 +5627,31 @@ impl Workspace {
         };
         let tab = |id: &'static str, label: &'static str, count: Option<String>, t: OutputTab| {
             let active = self.doc.output_tab == t;
-            let icon = match t {
-                OutputTab::Results => icons::results(),
-                OutputTab::Messages => icons::messages(),
-                OutputTab::Log => icons::log(),
-            };
+            // Words, not boxes: the active one is bright with a short accent line.
             h_flex()
                 .id(id)
+                .relative()
                 .h_full()
-                .px_3()
+                .px_2()
                 .gap_2()
                 .cursor_pointer()
-                .border_r_1()
-                .border_color(colors::border())
                 .text_size(px(ts::BODY))
                 .when(active, |d| {
-                    d.bg(colors::bg_base())
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .border_b_2()
-                        .border_color(colors::accent())
+                    d.font_weight(FontWeight::MEDIUM).child(
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .left_2()
+                            .right_2()
+                            .h(px(2.))
+                            .rounded_full()
+                            .bg(colors::accent()),
+                    )
                 })
-                .when(!active, |d| d.text_color(colors::text_soft()))
-                .child(icon.size(px(14.)))
+                .when(!active, |d| {
+                    d.text_color(colors::text_muted())
+                        .hover(|d| d.text_color(colors::text_soft()))
+                })
                 .child(label)
                 .children(count.map(|n| {
                     div()
@@ -5814,9 +5894,9 @@ impl Workspace {
             .border_color(colors::border())
             .child(
                 h_flex()
-                    .h(px(34.))
+                    .h(px(36.))
+                    .px_1()
                     .flex_shrink_0()
-                    .bg(colors::bg_panel())
                     .border_b_1()
                     .border_color(colors::border())
                     .child(tab(
@@ -5863,7 +5943,6 @@ impl Workspace {
                         .h(px(26.))
                         .flex_shrink_0()
                         .px_3()
-                        .bg(colors::bg_panel())
                         .border_t_1()
                         .border_color(colors::border())
                         .gap_4()
@@ -5917,15 +5996,12 @@ impl Workspace {
             _ => None,
         };
         h_flex()
-            .h(px(26.))
+            .h(px(28.))
             .flex_shrink_0()
             .gap_4()
             .px_3()
-            .bg(colors::bg_panel())
-            .border_t_1()
-            .border_color(colors::border())
             .text_size(px(ts::SMALL))
-            .text_color(colors::text_soft())
+            .text_color(colors::text_muted())
             .children(cfg.map(|c| {
                 let id = c.id;
                 let offline = matches!(
@@ -6138,6 +6214,47 @@ impl Workspace {
     }
 }
 
+impl Workspace {
+    /// The sidebar: on the window itself (sheet layout) or its own panel (islands).
+    fn frame_side(&self, content: AnyElement) -> impl IntoElement {
+        let islands = self.layout == olv_core::LayoutStyle::Islands;
+        div().size_full().when(islands, |d| d.pb(px(6.))).child(
+            div()
+                .debug_selector(|| "side-frame".into())
+                .size_full()
+                .overflow_hidden()
+                .when(islands, |d| {
+                    d.rounded(px(10.))
+                        .bg(colors::bg_base())
+                        .border_1()
+                        .border_color(colors::border())
+                })
+                .child(content),
+        )
+    }
+
+    /// The work sheet: tabs, editor and results on one rounded surface.
+    fn frame_sheet(&self, content: impl IntoElement) -> impl IntoElement {
+        let islands = self.layout == olv_core::LayoutStyle::Islands;
+        div()
+            .size_full()
+            .pr(px(6.))
+            .pb(px(6.))
+            .when(islands, |d| d.pl(px(6.)))
+            .child(
+                div()
+                    .debug_selector(|| "work-sheet".into())
+                    .size_full()
+                    .overflow_hidden()
+                    .rounded(px(10.))
+                    .bg(colors::bg_base())
+                    .border_1()
+                    .border_color(colors::border())
+                    .child(content),
+            )
+    }
+}
+
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_terminal = match self.tabs.get(self.active_tab) {
@@ -6176,7 +6293,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::export_json))
             .on_action(cx.listener(Self::export_sql_action))
             .relative()
-            .bg(colors::bg_base())
+            .bg(colors::canvas())
             .text_color(colors::text())
             .font_family(crate::fonts::UI)
             .child(self.render_title_bar(cx))
@@ -6205,83 +6322,98 @@ impl Render for Workspace {
                                     .size(px(self.side_width))
                                     .size_range(px(200.)..px(520.))
                                     .fixed()
-                                    .child(match self.side_view {
+                                    .child(self.frame_side(match self.side_view {
                                         SideView::History => {
                                             self.render_history(cx).into_any_element()
                                         }
                                         SideView::Connections => {
                                             self.render_side_panel(window, cx).into_any_element()
                                         }
-                                    }),
+                                    })),
                             )
                             .child(
                                 resizable_panel().child(
-                                    v_flex()
-                                        .size_full()
-                                        .min_w_0()
-                                        .child(self.render_tab_bar(cx))
-                                        .when(query_active, |d| d.child(self.render_toolbar(cx)))
-                                        .child(
-                                            // Drag the divider; Ctrl+J hides the output panel.
-                                            v_resizable("editor-split")
-                                                .on_resize({
-                                                    let ws = cx.entity().downgrade();
-                                                    move |state, _, cx| {
-                                                        let last =
-                                                            state.read(cx).sizes().last().copied();
-                                                        if let Some(h) =
-                                                            last.map(f32::from).filter(|h| *h > 0.)
-                                                        {
-                                                            let _ = ws.update(cx, |this, cx| {
-                                                                this.panel_resized(
-                                                                    None,
-                                                                    Some(h),
-                                                                    cx,
-                                                                )
-                                                            });
+                                    self.frame_sheet(
+                                        v_flex()
+                                            .size_full()
+                                            .min_w_0()
+                                            .child(self.render_tab_bar(cx))
+                                            .when(query_active, |d| {
+                                                d.child(self.render_toolbar(cx))
+                                            })
+                                            .child(
+                                                // Drag the divider; Ctrl+J hides the output panel.
+                                                v_resizable("editor-split")
+                                                    .on_resize({
+                                                        let ws = cx.entity().downgrade();
+                                                        move |state, _, cx| {
+                                                            let last = state
+                                                                .read(cx)
+                                                                .sizes()
+                                                                .last()
+                                                                .copied();
+                                                            if let Some(h) = last
+                                                                .map(f32::from)
+                                                                .filter(|h| *h > 0.)
+                                                            {
+                                                                let _ =
+                                                                    ws.update(cx, |this, cx| {
+                                                                        this.panel_resized(
+                                                                            None,
+                                                                            Some(h),
+                                                                            cx,
+                                                                        )
+                                                                    });
+                                                            }
                                                         }
-                                                    }
-                                                })
-                                                .child(
-                                                    resizable_panel().child(
-                                                        match &active_terminal {
-                                                            Some(t) => t.clone().into_any_element(),
-                                                            None if !query_active => self
-                                                                .render_no_tabs(cx)
-                                                                .into_any_element(),
-                                                            None => v_flex()
-                                                                .size_full()
-                                                                .child(
-                                                                    div()
-                                                                        .debug_selector(|| {
-                                                                            "editor".into()
-                                                                        })
-                                                                        .flex_1()
-                                                                        .min_h_0()
-                                                                        .child(
-                                                                            Editor::new(
-                                                                                &self.doc.editor,
-                                                                            )
-                                                                            .h_full()
-                                                                            .bordered(false),
+                                                    })
+                                                    .child(
+                                                        resizable_panel().child(
+                                                            match &active_terminal {
+                                                                Some(t) => {
+                                                                    t.clone().into_any_element()
+                                                                }
+                                                                None if !query_active => self
+                                                                    .render_no_tabs(cx)
+                                                                    .into_any_element(),
+                                                                None => v_flex()
+                                                                    .size_full()
+                                                                    .child(
+                                                                        div()
+                                                                            .debug_selector(|| {
+                                                                                "editor".into()
+                                                                            })
+                                                                            .flex_1()
+                                                                            .min_h_0()
+                                                                            .child(
+                                                                                Editor::new(
+                                                                                    &self
+                                                                                        .doc
+                                                                                        .editor,
+                                                                                )
+                                                                                .h_full()
+                                                                                .bordered(false),
+                                                                            ),
+                                                                    )
+                                                                    .child(
+                                                                        self.render_editor_footer(
+                                                                            cx,
                                                                         ),
-                                                                )
-                                                                .child(
-                                                                    self.render_editor_footer(cx),
-                                                                )
-                                                                .into_any_element(),
-                                                        },
+                                                                    )
+                                                                    .into_any_element(),
+                                                            },
+                                                        ),
+                                                    )
+                                                    .child(
+                                                        resizable_panel()
+                                                            .visible(self.show_output)
+                                                            .size(px(self.output_height))
+                                                            .size_range(px(120.)..px(900.))
+                                                            .fixed()
+                                                            .child(self.render_output(cx)),
                                                     ),
-                                                )
-                                                .child(
-                                                    resizable_panel()
-                                                        .visible(self.show_output)
-                                                        .size(px(self.output_height))
-                                                        .size_range(px(120.)..px(900.))
-                                                        .fixed()
-                                                        .child(self.render_output(cx)),
-                                                ),
-                                        ),
+                                            ),
+                                    ),
                                 ),
                             ),
                     ),

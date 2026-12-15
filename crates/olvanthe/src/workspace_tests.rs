@@ -226,6 +226,57 @@ fn theme_toggle_switches_and_saves(cx: &mut TestAppContext) {
     assert_eq!(crate::colors::current(), start);
 }
 
+/// Journey: the user picks Islands, the sidebar becomes its own panel and
+/// the choice is saved; Single sheet puts it back on the window. (The theme
+/// is a process-wide value other tests cycle, so this test leaves it alone.)
+#[gpui::test]
+fn layout_choice_changes_the_frame_and_is_saved(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    // A new install starts on the single sheet: sidebar and sheet on screen.
+    assert!(on_screen(&mut f, "side-frame"));
+    assert!(on_screen(&mut f, "work-sheet"));
+    assert_eq!(
+        f.ws.read_with(&f.cx, |w, _| w.layout),
+        olv_core::LayoutStyle::Sheet
+    );
+    let sheet_side = f.cx.debug_bounds("side-frame").unwrap();
+
+    f.ws.update_in(&mut f.cx, |w, _, cx| {
+        w.set_layout(olv_core::LayoutStyle::Islands, cx)
+    });
+    f.cx.run_until_parked();
+    let path = f.ws.read_with(&f.cx, |w, _| w.settings_path.clone());
+    let saved = olv_core::Settings::load(&path).unwrap();
+    assert_eq!(saved.layout, olv_core::LayoutStyle::Islands);
+    // Islands lifts the sidebar off the window: it ends above the bottom gap.
+    let island_side = f.cx.debug_bounds("side-frame").unwrap();
+    assert!(island_side.size.height < sheet_side.size.height);
+    // A second tab draws an inactive pill next to the active one.
+    f.cx.simulate_keystrokes("ctrl-t");
+    assert!(on_screen(&mut f, "tab-0") && on_screen(&mut f, "tab-1"));
+
+    f.ws.update_in(&mut f.cx, |w, _, cx| {
+        w.set_layout(olv_core::LayoutStyle::Sheet, cx)
+    });
+    f.cx.run_until_parked();
+    assert_eq!(
+        f.cx.debug_bounds("side-frame").unwrap().size,
+        sheet_side.size
+    );
+    assert_eq!(
+        olv_core::Settings::load(&path).unwrap().layout,
+        olv_core::LayoutStyle::Sheet
+    );
+}
+
+/// The command field in the top bar opens the command palette.
+#[gpui::test]
+fn command_field_opens_the_palette(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    click(&mut f, "command-field");
+    assert!(f.ws.read_with(&f.cx, |w, _| w.palette.is_some()));
+}
+
 // ---- terminal tabs ----------------------------------------------------------
 
 fn open_cmd(f: &mut Fixture) -> gpui_kit::Entity<crate::terminal_view::TerminalView> {

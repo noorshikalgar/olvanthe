@@ -82,22 +82,27 @@ macro_rules! tokens {
 
 tokens! {
     //            Midnight   Graphite   Daylight (soft, never pure white)
-    bg_base     => 0x0F1115, 0x1E1F22, 0xF3F4F6;
-    bg_panel    => 0x161921, 0x26282B, 0xE8EAEE;
-    bg_elevated => 0x1E222C, 0x2E3034, 0xF8F9FA;
-    bg_selected => 0x262B37, 0x393B40, 0xDCE0E7;
-    border      => 0x2A2F3A, 0x35373C, 0xCDD2DA;
-    text        => 0xE6E8EE, 0xDFE1E5, 0x1B1F27;
-    text_muted  => 0x9AA2B3, 0xB0B3BA, 0x4F5664;
-    text_soft   => 0xB8BFCE, 0xC4C7CD, 0x343A46;
-    accent      => 0x8B7CF6, 0x548AF7, 0x5A48D8;
+    // Graphite neutrals, no blue tint. The window is the canvas; work sits
+    // on sheets one step lighter (darker in Daylight is the canvas).
+    canvas      => 0x0B0B0D, 0x161618, 0xE9E9EC;
+    bg_base     => 0x141416, 0x1E1E21, 0xF9F9FA;
+    bg_panel    => 0x19191C, 0x232326, 0xF2F2F4;
+    bg_elevated => 0x202024, 0x2A2A2E, 0xF7F7F8;
+    bg_selected => 0x29292E, 0x333338, 0xE3E3E8;
+    border      => 0x26262A, 0x303034, 0xDCDCE1;
+    text        => 0xEDEDEF, 0xE6E6E9, 0x18181B;
+    text_muted  => 0x9D9DA6, 0xA9A9B2, 0x5C5C66;
+    text_soft   => 0xBDBDC5, 0xC2C2C9, 0x3F3F46;
+    accent      => 0x9D8CFF, 0x6E9CF5, 0x6450E6;
+    // The accent laid over bg_base at 10-14 %: tinted buttons, selected rows.
+    accent_soft => 0x272537, 0x252B3A, 0xEAE8F8;
     ok_text     => 0x7FE0AE, 0x7FD8A6, 0x0F5C38;
     warn        => 0xF2A93B, 0xF0B45A, 0x7F4D00;
     warn_soft   => 0x3D2E12, 0x3A2F1C, 0xF4E6CC;
     error       => 0xF0524F, 0xF06A62, 0xC0302C;
     error_text  => 0xFF8A87, 0xFF9A92, 0xA2221F;
     error_soft  => 0x2A1517, 0x33201F, 0xF6E3E2;
-    term_bg     => 0x0B0D11, 0x191A1C, 0xEEF0F3;
+    term_bg     => 0x111113, 0x1A1A1D, 0xF4F4F6;
     // SQL syntax: warm keywords, cool literals (all ≥ 5:1 on bg_base).
     syn_keyword  => 0xE5A16F, 0xCF8E6D, 0x9A4A10;
     syn_function => 0xE8C77A, 0xD5B778, 0x705200;
@@ -142,7 +147,7 @@ pub fn apply_to_theme(theme: &mut Theme) {
     c.button_primary_hover = c.primary_hover;
     c.button_primary_active = c.primary_active;
     c.button_primary_foreground = c.primary_foreground;
-    c.background = bg_base().into();
+    c.background = canvas().into();
     c.border = border().into();
     // Every surface the kit draws (editor, grid, menus, inputs) follows the
     // theme too, so nothing stays on the kit's own black or white.
@@ -160,8 +165,10 @@ pub fn apply_to_theme(theme: &mut Theme) {
     c.table_head_foreground = text_muted().into();
     c.table_hover = bg_selected().into();
     c.table_row_border = border().into();
-    c.title_bar = bg_panel().into();
-    c.title_bar_border = border().into();
+    c.title_bar = canvas().into();
+    c.title_bar_border = canvas().into();
+    // Editor selection: one soft accent block across the lines.
+    c.selection = accent_now.opacity(if is_light() { 0.22 } else { 0.32 });
     c.secondary = bg_elevated().into();
     c.secondary_hover = bg_selected().into();
     c.secondary_foreground = text().into();
@@ -184,7 +191,7 @@ pub fn apply_to_theme(theme: &mut Theme) {
         "number": { "color": hex(syn_number()) },
         "boolean": { "color": hex(syn_number()) },
         "string": { "color": hex(syn_string()) },
-        "comment": { "color": hex(syn_comment()), "font_style": "italic" },
+        "comment": { "color": hex(syn_comment()) },
         "operator": { "color": hex(text_soft()) },
         "type": { "color": hex(syn_keyword()) },
         "variable": { "color": hex(text()) },
@@ -235,7 +242,14 @@ mod tests {
         let mut failures = Vec::new();
         for (theme, name) in NAMES.iter().enumerate() {
             for fg in ["text", "text_soft", "text_muted", "ok_text", "error_text"] {
-                for bg in ["bg_base", "bg_panel", "bg_elevated", "bg_selected"] {
+                for bg in [
+                    "canvas",
+                    "bg_base",
+                    "bg_panel",
+                    "bg_elevated",
+                    "bg_selected",
+                    "accent_soft",
+                ] {
                     let r = contrast(token(fg, theme), token(bg, theme));
                     if r < 5.0 {
                         failures.push(format!("{} {fg} on {bg}: {r:.2}", name));
@@ -270,13 +284,22 @@ mod tests {
                 let r = contrast(token(mark, theme), token("bg_base", theme));
                 assert!(r >= 3.0, "{} {mark}: {r:.2}", name);
             }
+            // Accent text on its own tint (the Run button) stays readable.
+            let r = contrast(token("accent", theme), token("accent_soft", theme));
+            assert!(r >= 4.5, "{} accent on accent_soft: {r:.2}", name);
         }
     }
 
     /// The light theme is soft: no surface is pure white.
     #[test]
     fn daylight_avoids_pure_white() {
-        for bg in ["bg_base", "bg_panel", "bg_elevated", "bg_selected"] {
+        for bg in [
+            "canvas",
+            "bg_base",
+            "bg_panel",
+            "bg_elevated",
+            "bg_selected",
+        ] {
             assert_ne!(token(bg, 2), 0xFFFFFF, "{bg}");
             assert!(luminance(token(bg, 2)) < 0.95, "{bg} is too bright");
         }

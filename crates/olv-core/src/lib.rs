@@ -11,5 +11,5 @@ pub use connection::{CommitMode, ConnectionConfig, Engine, Environment, SshAuth}
 pub use history::{History, HistoryEntry};
 pub use secrets::{KeyringSecrets, MemorySecrets, SecretError, SecretStore};
 pub use session::{SavedTab, SessionState};
-pub use settings::{Settings, ThemeChoice};
+pub use settings::{LayoutStyle, Settings, ThemeChoice};
 pub use store::{config_dir, ConnectionStore, StoreError};
