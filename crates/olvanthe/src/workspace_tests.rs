@@ -878,6 +878,54 @@ fn export_bench(cx: &mut TestAppContext) {
     }
 }
 
+/// Two tabs on one connection are two sessions: a long query in one does
+/// not hold up the other, a setting made in one stays there, and cancelling
+/// one leaves the other alone.
+#[gpui::test]
+fn tabs_on_one_connection_run_independently(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    if connect_lab_pg(&mut f).is_none() {
+        return;
+    }
+    // Tab 1: a setting only this session has, then a long query.
+    run_all_confirmed(&mut f, "set application_name = 'olv tab one';");
+    set_sql(&mut f, "select pg_sleep(30);");
+    click(&mut f, "run");
+    wait(&mut f, "tab 1 running", |w| {
+        matches!(w.doc.run, RunState::Running { .. })
+    });
+    let first = f.ws.read_with(&f.cx, |w, _| w.doc.id());
+
+    // Tab 2 on the same connection: its own session, so it runs at once.
+    f.cx.simulate_keystrokes("ctrl-t");
+    wait(&mut f, "tab 2 connected", |w| {
+        w.doc.id() != first && matches!(w.doc.conn, ConnState::Connected { .. })
+    });
+    set_sql(&mut f, "select current_setting('application_name');");
+    click(&mut f, "run");
+    wait(&mut f, "tab 2 ran while tab 1 waits", finished);
+    f.ws.read_with(&f.cx, |w, cx| {
+        let name = w.doc.table.read(cx).delegate().result.rows[0][0].to_string();
+        assert_ne!(name, "olv tab one", "the setting stayed in tab 1");
+        let other = w.doc_ref(first).unwrap();
+        assert!(
+            matches!(other.run, RunState::Running { .. }),
+            "tab 1 still running"
+        );
+    });
+
+    // Back to tab 1 and cancel it: tab 2 keeps its result.
+    click(&mut f, "tab-0");
+    wait(&mut f, "tab 1 in front", move |w| w.doc.id() == first);
+    click(&mut f, "cancel");
+    wait(&mut f, "tab 1 stopped", finished);
+    click(&mut f, "tab-1");
+    f.ws.read_with(&f.cx, |w, cx| {
+        assert!(matches!(w.doc.run, RunState::Done(_)));
+        assert_eq!(w.doc.table.read(cx).delegate().result.rows.len(), 1);
+    });
+}
+
 /// A cancel the user asked for reads "Stopped" in amber, not "Error".
 #[gpui::test]
 fn a_cancelled_query_reads_stopped_not_error(cx: &mut TestAppContext) {
