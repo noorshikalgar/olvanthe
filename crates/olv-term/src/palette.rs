@@ -9,6 +9,9 @@ pub struct Palette {
     pub foreground: u32,
     pub background: u32,
     pub cursor: u32,
+    /// Behind selected text (the text keeps its colour; ≥ 5:1 on the
+    /// default foreground).
+    pub selection: u32,
 }
 
 impl Palette {
@@ -23,6 +26,7 @@ impl Palette {
             foreground: 0xC9CED9,
             background: 0x0B0D11,
             cursor: 0xC9CED9,
+            selection: 0x264F78,
         }
     }
 
@@ -37,6 +41,7 @@ impl Palette {
             foreground: 0x1A1D24,
             background: 0xFFFFFF,
             cursor: 0x1A1D24,
+            selection: 0xADD6FF,
         }
     }
 

@@ -3739,3 +3739,213 @@ fn results_hidden_at_start_come_back_whole(cx: &mut TestAppContext) {
         view.height
     );
 }
+
+// ---- copying from the grid ---------------------------------------------------
+
+fn select_cell(f: &mut Fixture, row: usize, col: usize) {
+    let table = f.ws.read_with(&f.cx, |w, _| w.doc.table.clone());
+    f.cx.update(|window, cx| {
+        table.update(cx, |t, cx| {
+            t.set_selected_cell(row, col, cx);
+            gpui_kit::Focusable::focus_handle(t, cx).focus(window, cx);
+        })
+    });
+    f.cx.run_until_parked();
+}
+
+fn clipboard(f: &mut Fixture) -> Option<String> {
+    f.cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()))
+}
+
+/// Ctrl+C copies the selected cell, Ctrl+Shift+C its row (tab-separated,
+/// awkward values quoted); NULL copies nothing and says so.
+#[gpui::test]
+fn copy_a_cell_and_a_row_from_the_grid(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    set_sql(
+        &mut f,
+        "select 7 as id, 'two\twords' as tabbed, 'say \"hi\"' as quoted, null as empty;",
+    );
+    click(&mut f, "run");
+    wait(&mut f, "ran", finished);
+
+    select_cell(&mut f, 0, 0);
+    f.cx.simulate_keystrokes("ctrl-c");
+    assert_eq!(clipboard(&mut f).as_deref(), Some("7"));
+    let said = |f: &Fixture| {
+        f.ws.read_with(&f.cx, |w, _| w.doc.messages.last().unwrap().text.clone())
+    };
+    assert_eq!(said(&f), "Copied the cell (1 character).");
+
+    f.cx.simulate_keystrokes("ctrl-shift-c");
+    assert_eq!(
+        clipboard(&mut f).as_deref(),
+        Some("7\t\"two\twords\"\t\"say \"\"hi\"\"\"\t")
+    );
+    assert_eq!(said(&f), "Copied row 1 (4 values).");
+
+    select_cell(&mut f, 0, 3);
+    f.cx.simulate_keystrokes("ctrl-c");
+    assert!(
+        clipboard(&mut f).unwrap().starts_with("7\t"),
+        "NULL leaves the clipboard alone"
+    );
+    assert_eq!(said(&f), "Nothing copied: the cell is NULL.");
+}
+
+// ---- terminal selection --------------------------------------------------------
+
+/// Double-click selects a word, drag selects across lines, Ctrl+Shift+C
+/// copies (and ends the selection); right-click pastes when nothing is
+/// selected and copies when something is.
+#[gpui::test]
+fn terminal_text_is_selected_copied_and_pasted_with_the_mouse(cx: &mut TestAppContext) {
+    use gpui_kit::{
+        AppContext as _, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    };
+    let mut f = setup(cx, Environment::Local);
+    let (term, feed, mut rx) = olv_term::Terminal::remote(80, 24);
+    let ws = f.ws.clone();
+    let view = f.cx.update(|window, cx| {
+        let view = cx.new(|cx| {
+            crate::terminal_view::TerminalView::from_terminal("remote".into(), Ok(term), window, cx)
+        });
+        ws.update(cx, |w, cx| {
+            w.tabs.push(super::MainTab::Terminal(view.clone()));
+            let n = w.tabs.len() - 1;
+            w.activate_tab(n, window, cx);
+        });
+        view
+    });
+    feed.feed(b"select id from orders\r\nrow two here");
+    for _ in 0..3 {
+        f.cx.executor().advance_clock(crate::io::TICK);
+        f.cx.run_until_parked();
+    }
+    let at = |f: &mut Fixture, col: usize, row: usize| {
+        view.read_with(&f.cx, |t, _| t.cell_center(col, row))
+            .expect("laid out")
+    };
+    let down = |f: &mut Fixture, pos, button, click_count| {
+        f.cx.simulate_event(MouseDownEvent {
+            button,
+            position: pos,
+            modifiers: Modifiers::default(),
+            click_count,
+            first_mouse: false,
+        });
+    };
+    let up = |f: &mut Fixture, pos| {
+        f.cx.simulate_event(MouseUpEvent {
+            button: MouseButton::Left,
+            position: pos,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        });
+        f.cx.run_until_parked();
+    };
+
+    // Double-click "from".
+    let p = at(&mut f, 11, 0);
+    down(&mut f, p, MouseButton::Left, 2);
+    up(&mut f, p);
+    f.cx.simulate_keystrokes("ctrl-shift-c");
+    assert_eq!(clipboard(&mut f).as_deref(), Some("from"));
+
+    // Drag from "id" to the end of "two".
+    let (a, b) = (at(&mut f, 7, 0), at(&mut f, 6, 1));
+    down(&mut f, a, MouseButton::Left, 1);
+    f.cx.simulate_event(MouseMoveEvent {
+        position: b,
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::default(),
+    });
+    up(&mut f, b);
+    f.cx.executor().advance_clock(crate::io::TICK);
+    f.cx.run_until_parked();
+    assert!(
+        view.read_with(&f.cx, |t, _| t.snapshot().has_selection),
+        "drawn selected"
+    );
+    // Right-click with a selection copies it.
+    down(&mut f, b, MouseButton::Right, 1);
+    assert_eq!(
+        clipboard(&mut f).as_deref(),
+        Some("id from orders\nrow two")
+    );
+
+    // Nothing selected now: right-click pastes. Two lines into a shell that
+    // does not mark pastes would run the first at once, so it asks first.
+    while rx.try_recv().is_ok() {}
+    down(&mut f, b, MouseButton::Right, 1);
+    assert!(on_screen(&mut f, "paste-ask"));
+    assert!(rx.try_recv().is_err(), "nothing sent before the answer");
+    f.cx.simulate_keystrokes("escape");
+    assert!(!on_screen(&mut f, "paste-ask"));
+    assert!(rx.try_recv().is_err(), "Esc pastes nothing");
+
+    down(&mut f, b, MouseButton::Right, 1);
+    click(&mut f, "paste-yes");
+    let sent = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<olv_term::RemoteInput>| match rx.try_recv() {
+        Ok(olv_term::RemoteInput::Bytes(b)) => String::from_utf8(b).unwrap(),
+        other => panic!("nothing pasted: {other:?}"),
+    };
+    assert_eq!(sent(&mut rx), "id from orders\rrow two", "line ends become Enter");
+
+    // One line goes straight in, with no question.
+    f.cx.update(|_, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("ls -la".into())));
+    f.cx.simulate_keystrokes("ctrl-shift-v");
+    assert!(!on_screen(&mut f, "paste-ask"));
+    assert_eq!(sent(&mut rx), "ls -la");
+}
+
+/// The terminal follows the window: a smaller window gives fewer columns
+/// and rows, and the program is told the new size.
+#[gpui::test]
+fn terminal_follows_the_window_size(cx: &mut TestAppContext) {
+    use gpui_kit::AppContext as _;
+    let mut f = setup(cx, Environment::Local);
+    let (term, _feed, mut rx) = olv_term::Terminal::remote(80, 24);
+    let ws = f.ws.clone();
+    let view = f.cx.update(|window, cx| {
+        let view = cx.new(|cx| {
+            crate::terminal_view::TerminalView::from_terminal("remote".into(), Ok(term), window, cx)
+        });
+        ws.update(cx, |w, cx| {
+            w.tabs.push(super::MainTab::Terminal(view.clone()));
+            let n = w.tabs.len() - 1;
+            w.activate_tab(n, window, cx);
+        });
+        view
+    });
+    let settle = |f: &mut Fixture| {
+        for _ in 0..3 {
+            f.cx.executor().advance_clock(crate::io::TICK);
+            f.cx.run_until_parked();
+        }
+    };
+    settle(&mut f);
+    let size = |f: &Fixture| view.read_with(&f.cx, |t, _| (t.snapshot().cols, t.snapshot().rows));
+    let (cols, rows) = size(&f);
+    let last_resize = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<olv_term::RemoteInput>| {
+        let mut last = None;
+        while let Ok(m) = rx.try_recv() {
+            if let olv_term::RemoteInput::Resize { cols, rows } = m {
+                last = Some((cols as usize, rows as usize));
+            }
+        }
+        last
+    };
+    assert_eq!(
+        last_resize(&mut rx),
+        Some((cols, rows)),
+        "fitted to the tab at once"
+    );
+
+    let view_size = f.cx.update(|w, _| w.viewport_size());
+    f.cx.simulate_resize(gpui::size(view_size.width * 0.75, view_size.height * 0.75));
+    settle(&mut f);
+    let (c2, r2) = size(&f);
+    assert!(c2 < cols && r2 < rows, "{cols}x{rows} → {c2}x{r2}");
+    assert_eq!(last_resize(&mut rx), Some((c2, r2)), "the program is told");
+}

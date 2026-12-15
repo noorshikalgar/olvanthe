@@ -583,6 +583,8 @@ pub(crate) fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("Focus SQL editor", Box::new(FocusEditor)),
         ("Show query history", Box::new(ShowHistory)),
         ("Show cell value (JSON, hex)", Box::new(ShowValue)),
+        ("Copy selected cell", Box::new(CopyCell)),
+        ("Copy selected row (tab-separated)", Box::new(CopyRow)),
         ("Export results as CSV", Box::new(ExportCsv)),
         ("Export results as JSON", Box::new(ExportJson)),
         ("Export results as SQL INSERTs", Box::new(ExportSql)),
@@ -1957,6 +1959,57 @@ impl Workspace {
         self.doc.output_tab = OutputTab::Results;
         self.show_output = true;
         self.show_value_at(r, c, cx);
+        cx.notify();
+    }
+
+    /// Ctrl+C in the grid: the selected cell as text. NULL leaves the
+    /// clipboard as it was and says so.
+    fn copy_cell(&mut self, _: &CopyCell, _: &mut Window, cx: &mut Context<Self>) {
+        let Some((r, c)) = self.doc.table.read(cx).selected_cell() else {
+            return self.info(Level::Info, "Select a cell to copy it.");
+        };
+        let Some(v) = self.cell_value(r, c, cx) else {
+            return;
+        };
+        if matches!(v, Value::Null) {
+            self.info(Level::Info, "Nothing copied: the cell is NULL.");
+            return cx.notify();
+        }
+        let text = crate::value_view::copy_text(&v, crate::value_view::Mode::Text);
+        let n = text.chars().count() as u64;
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        let unit = if n == 1 { "character" } else { "characters" };
+        self.info(
+            Level::Info,
+            format!("Copied the cell ({} {unit}).", thousands(n)),
+        );
+        cx.notify();
+    }
+
+    /// Ctrl+Shift+C in the grid: the selected cell's whole row, tab-separated
+    /// so it pastes into a spreadsheet as one row.
+    fn copy_row(&mut self, _: &CopyRow, _: &mut Window, cx: &mut Context<Self>) {
+        let Some((r, _)) = self.doc.table.read(cx).selected_cell() else {
+            return self.info(Level::Info, "Select a cell to copy its row.");
+        };
+        let Some(row) = self
+            .doc
+            .table
+            .read(cx)
+            .delegate()
+            .result
+            .rows
+            .get(r)
+            .cloned()
+        else {
+            return;
+        };
+        let text = row_tsv(&row);
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.info(
+            Level::Info,
+            format!("Copied row {} ({} values).", r + 1, row.len()),
+        );
         cx.notify();
     }
 
@@ -4307,6 +4360,22 @@ fn summary_line(s: &Summary) -> String {
         Some(n) if s.rows == 0 => format!("{} affected · {took}", rows_word(n)),
         _ => format!("{} · {took}", rows_word(s.rows)),
     }
+}
+
+/// One row as tab-separated text: NULL is empty; a value holding a tab, a
+/// line break or a quote is quoted (spreadsheet rules), so it stays one cell.
+pub(crate) fn row_tsv(row: &[Value]) -> String {
+    row.iter()
+        .map(|v| {
+            let s = crate::value_view::copy_text(v, crate::value_view::Mode::Text);
+            if s.contains(['\t', '\n', '\r', '"']) {
+                format!("\"{}\"", s.replace('"', "\"\""))
+            } else {
+                s
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\t")
 }
 
 /// How long something took, in the unit a person reads at a glance:
@@ -7569,6 +7638,8 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_palette))
             .on_action(cx.listener(Self::show_history_action))
             .on_action(cx.listener(Self::show_value))
+            .on_action(cx.listener(Self::copy_cell))
+            .on_action(cx.listener(Self::copy_row))
             .on_action(cx.listener(Self::export_csv))
             .on_action(cx.listener(Self::export_json))
             .on_action(cx.listener(Self::export_sql_action))

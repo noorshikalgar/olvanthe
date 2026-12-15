@@ -29,6 +29,8 @@ actions!(
         CancelDanger,
         ShowHistory,
         ShowValue,
+        CopyCell,
+        CopyRow,
         ExportCsv,
         ExportJson,
         ExportSql,
@@ -94,6 +96,15 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new(m!("shift-p"), OpenCommandPalette, ctx),
             KeyBinding::new("f1", OpenCommandPalette, ctx),
             KeyBinding::new(m!("shift-h"), ShowHistory, ctx),
+        ]);
+    }
+
+    // The results grid: copy what is selected.
+    {
+        let ctx = Some("DataTable");
+        cx.bind_keys([
+            KeyBinding::new(m!("c"), CopyCell, ctx),
+            KeyBinding::new(m!("shift-c"), CopyRow, ctx),
         ]);
     }
 

@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::{Config, Term, TermMode};
 use alacritty_terminal::tty;
@@ -306,8 +308,15 @@ impl Terminal {
 
     /// Sends bytes to the program (keys, pasted text).
     pub fn write(&self, bytes: impl Into<Cow<'static, [u8]>>) {
-        // Typing snaps the view back to the live screen.
-        self.term.lock().scroll_display(Scroll::Bottom);
+        // Typing snaps the view back to the live screen and ends a
+        // selection, as in other terminals.
+        {
+            let mut term = self.term.lock();
+            term.scroll_display(Scroll::Bottom);
+            if term.selection.take().is_some() {
+                self.listener.dirty.store(true, Ordering::Release);
+            }
+        }
         self.sink.send_bytes(bytes.into());
     }
 
@@ -322,6 +331,12 @@ impl Terminal {
             text
         };
         self.write(bytes.into_bytes());
+    }
+
+    /// True when the program asked for pasted text to be marked, so a
+    /// pasted line break does not run anything by itself.
+    pub fn bracketed_paste(&self) -> bool {
+        self.term.lock().mode().contains(TermMode::BRACKETED_PASTE)
     }
 
     /// True when the program wants cursor keys in "application" form.
@@ -354,6 +369,47 @@ impl Terminal {
             }
         }
         self.listener.dirty.store(true, Ordering::Release);
+    }
+
+    /// Starts a selection at a screen cell (row 0 = top of what is shown).
+    /// `right` = the pointer is on the cell's right half.
+    pub fn select_start(&self, kind: SelectKind, col: usize, row: usize, right: bool) {
+        let mut term = self.term.lock();
+        let point = screen_point(&term, col, row);
+        let ty = match kind {
+            SelectKind::Chars => SelectionType::Simple,
+            SelectKind::Word => SelectionType::Semantic,
+            SelectKind::Line => SelectionType::Lines,
+        };
+        term.selection = Some(Selection::new(ty, point, side(right)));
+        self.listener.dirty.store(true, Ordering::Release);
+    }
+
+    /// Moves the selection's free end (while dragging).
+    pub fn select_to(&self, col: usize, row: usize, right: bool) {
+        let mut term = self.term.lock();
+        let point = screen_point(&term, col, row);
+        if let Some(sel) = term.selection.as_mut() {
+            sel.update(point, side(right));
+            self.listener.dirty.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn select_clear(&self) {
+        if self.term.lock().selection.take().is_some() {
+            self.listener.dirty.store(true, Ordering::Release);
+        }
+    }
+
+    /// The selected text, `None` when nothing (or only an empty span) is
+    /// selected. Wrapped lines join; real line ends stay, except the last:
+    /// pasted into a shell it would run the line at once.
+    pub fn selection_text(&self) -> Option<String> {
+        self.term
+            .lock()
+            .selection_to_string()
+            .map(|s| s.trim_end_matches(['\n', '\r']).to_owned())
+            .filter(|s| !s.is_empty())
     }
 
     /// Scrolls the view by `lines` (positive = back into history).
@@ -397,6 +453,34 @@ impl Drop for Terminal {
             let _ = s.send(Msg::Shutdown);
         }
     }
+}
+
+/// How a selection grows: by character (drag), word (double-click) or
+/// line (triple-click).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectKind {
+    Chars,
+    Word,
+    Line,
+}
+
+fn side(right: bool) -> Side {
+    if right {
+        Side::Right
+    } else {
+        Side::Left
+    }
+}
+
+/// A cell on screen as a grid point (history lines have negative numbers).
+fn screen_point<T>(term: &Term<T>, col: usize, row: usize) -> Point {
+    let offset = term.grid().display_offset() as i32;
+    let last_col = term.columns().saturating_sub(1);
+    let last_row = term.screen_lines().saturating_sub(1);
+    Point::new(
+        Line(row.min(last_row) as i32 - offset),
+        Column(col.min(last_col)),
+    )
 }
 
 fn window_size(size: Size) -> WindowSize {
@@ -560,5 +644,46 @@ mod remote_tests {
         feed.exited(Some(0));
         assert_eq!(t.take_events(), vec![TermEvent::Exited(Some(0))]);
         assert!(t.has_exited());
+    }
+
+    /// Drag selects characters, double-click a word, triple-click a line;
+    /// the text comes back with real line ends, selected cells are drawn on
+    /// the selection colour, and typing ends the selection.
+    #[test]
+    fn select_words_lines_and_spans() {
+        let (t, feed, _rx) = Terminal::remote(40, 5);
+        feed.feed(b"select id from orders\r\nrow two here");
+        let dark = Palette::dark();
+
+        t.select_start(SelectKind::Word, 11, 0, false);
+        assert_eq!(t.selection_text().as_deref(), Some("from"));
+
+        t.select_start(SelectKind::Line, 3, 1, false);
+        assert_eq!(t.selection_text().as_deref(), Some("row two here"));
+
+        // From "id" on line 0 to "two" on line 1.
+        t.select_start(SelectKind::Chars, 7, 0, false);
+        t.select_to(6, 1, true);
+        assert_eq!(
+            t.selection_text().as_deref(),
+            Some("id from orders\nrow two")
+        );
+        let snap = t.snapshot(&dark);
+        assert!(snap.has_selection);
+        let painted: String = snap.lines[1]
+            .iter()
+            .filter(|r| r.bg == Some(dark.selection))
+            .map(|r| r.text.as_str())
+            .collect();
+        assert_eq!(painted, "row two");
+
+        // A click without a drag selects nothing.
+        t.select_start(SelectKind::Chars, 2, 0, false);
+        assert_eq!(t.selection_text(), None);
+
+        t.select_start(SelectKind::Word, 0, 0, false);
+        t.write(b"x".to_vec());
+        assert_eq!(t.selection_text(), None, "typing ends it");
+        assert!(!t.snapshot(&dark).has_selection);
     }
 }

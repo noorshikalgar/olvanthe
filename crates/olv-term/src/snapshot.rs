@@ -44,6 +44,8 @@ pub struct Snapshot {
     pub cursor: Option<Cursor>,
     /// Lines scrolled back from the bottom (0 = live view).
     pub display_offset: usize,
+    /// Some text is selected (drawn on the selection colour).
+    pub has_selection: bool,
 }
 
 impl Snapshot {
@@ -72,6 +74,7 @@ impl Snapshot {
         palette: &Palette,
     ) -> Self {
         let offset = content.display_offset as i32;
+        let selection = content.selection;
         let mut lines: Vec<Vec<Run>> = vec![Vec::new(); rows];
         let mut current: Vec<Option<Run>> = vec![None; rows];
 
@@ -101,6 +104,9 @@ impl Snapshot {
                 let back = bg.unwrap_or(palette.background);
                 bg = Some(fg);
                 fg = back;
+            }
+            if selection.is_some_and(|s| s.contains(indexed.point)) {
+                bg = Some(palette.selection);
             }
             let ch = if cell.flags.contains(Flags::HIDDEN) {
                 ' '
@@ -159,6 +165,7 @@ impl Snapshot {
             lines,
             cursor,
             display_offset: content.display_offset,
+            has_selection: selection.is_some(),
         }
     }
 }
