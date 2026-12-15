@@ -3364,6 +3364,57 @@ fn details_relations_and_preview(cx: &mut TestAppContext) {
     assert_eq!(editor_text(&f), sql);
 }
 
+/// S4: names and values from the server are data. A table whose name reads
+/// like an injection is described and previewed from the tree and nothing
+/// else runs; terminal escapes and broken UTF-8 in a value stay a value.
+#[gpui::test]
+fn hostile_names_and_values_stay_data(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let evil = "x\"; drop table items; --";
+    let q = olv_sql::quote_ident(evil, olv_sql::QuoteStyle::Double);
+    let conn = rusqlite::Connection::open(&f.db).unwrap();
+    conn.execute_batch(&format!(
+        "create table {q} (id integer primary key, note text);
+         insert into {q} (note) values ('it''s ' || char(27) || '[31mred' || char(27) || '[0m');
+         insert into {q} (note) values (cast(x'fffe41' as text));"
+    ))
+    .unwrap();
+    drop(conn);
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.refresh_tables(window, cx)));
+    wait(&mut f, "two tables", |w| w.doc.tables.len() == 2);
+    click(&mut f, Box::leak(format!("tbl-{q}").into_boxed_str()));
+    wait(&mut f, "described", |w| {
+        matches!(
+            w.doc.expanded.get(&(None, evil.to_string())),
+            Some(super::Detail::Ready(_))
+        )
+    });
+    let table = f.ws.read_with(&f.cx, |w, _| {
+        w.doc
+            .tables
+            .iter()
+            .find(|t| t.name == evil)
+            .unwrap()
+            .clone()
+    });
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.preview_table(&table, window, cx)));
+    wait(&mut f, "previewed", finished);
+    f.ws.read_with(&f.cx, |w, cx| {
+        let RunState::Done(_) = &w.doc.run else {
+            panic!(
+                "preview failed: {:?}",
+                matches!(w.doc.run, RunState::Failed(_))
+            );
+        };
+        let rows = &w.doc.table.read(cx).delegate().result.rows;
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0][1].to_string().contains("\u{1b}[31mred"));
+        assert!(rows[1][1].to_string().contains('A'), "{}", rows[1][1]);
+    });
+    assert_eq!(count_items(&f), 3, "nothing else ran");
+}
+
 /// The history menu: Copy says so in the status bar; Insert puts the SQL at
 /// the caret; an entry whose connection is gone opens on this tab's.
 #[gpui::test]

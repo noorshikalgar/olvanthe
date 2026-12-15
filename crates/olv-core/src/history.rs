@@ -172,6 +172,8 @@ pub fn is_sensitive(sql: &str) -> bool {
     let s = sql.to_lowercase();
     [
         "password",
+        // MongoDB: db.createUser({ user: "x", pwd: "..." })
+        "pwd",
         "identified by",
         "secret",
         "access_key",
@@ -243,6 +245,11 @@ mod tests {
         .unwrap();
         h.record(entry(Uuid::new_v4(), "create user x identified by 'pw'"))
             .unwrap();
+        h.record(entry(
+            Uuid::new_v4(),
+            "db.createUser({ user: \"app\", pwd: \"hunter2\", roles: [] })",
+        ))
+        .unwrap();
         assert!(h.entries().is_empty());
         assert!(!path.exists() || !fs::read_to_string(&path).unwrap().contains("hunter2"));
     }
