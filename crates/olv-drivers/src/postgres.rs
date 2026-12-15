@@ -7,6 +7,7 @@
 //! TLS is not wired yet (planned with the connection dialog); v0.1 connects
 //! without TLS, which suits local databases and SSH tunnels.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -25,7 +26,27 @@ pub struct PgSession {
     client: Client,
     notices: Arc<Mutex<Vec<String>>>,
     runtime: Handle,
+    /// The paused paged query, when there is one.
+    paged: Option<Paged>,
+    /// Set by Cancel. A FETCH loop checks it between chunks: a cancel
+    /// that reaches the server between two FETCHes stops nothing there.
+    cancel_asked: Arc<AtomicBool>,
 }
+
+/// A read query paused on a cursor, between pages.
+struct Paged {
+    /// Column type names, from the prepare.
+    types: Option<Vec<String>>,
+    /// We opened the transaction the cursor lives in (and end it on close);
+    /// otherwise it lives in the user's own transaction.
+    own_tx: bool,
+}
+
+/// The cursor a paged query reads through.
+const CURSOR: &str = "olv_page";
+/// Rows per FETCH while fetching many: big enough that round trips do not
+/// matter, small enough to stop near the limit without reading far past it.
+const FETCH_CHUNK: usize = 10_000;
 
 impl PgSession {
     pub async fn connect(
@@ -80,6 +101,8 @@ impl PgSession {
             client,
             notices,
             runtime: Handle::current(),
+            paged: None,
+            cancel_asked: Arc::new(AtomicBool::new(false)),
         };
         if config.is_read_only() {
             session
@@ -109,6 +132,126 @@ impl PgSession {
                 .collect(),
         )
     }
+
+    /// Streams the rows of `sql` (one or more statements) into `sink`,
+    /// counting the rows of the result set it carries.
+    async fn stream(
+        &mut self,
+        sql: &str,
+        types: Option<&Vec<String>>,
+        send_columns: bool,
+        sink: &mut dyn ResultSink,
+        summary: &mut Summary,
+    ) -> Result<u64, DriverError> {
+        let stream = self
+            .client
+            .simple_query_raw(sql)
+            .await
+            .map_err(|e| map_err(&e))?;
+        futures::pin_mut!(stream);
+        let mut col_types: Vec<String> = Vec::new();
+        let mut batch: Vec<Vec<Value>> = Vec::with_capacity(BATCH);
+        let mut got = 0u64;
+        while let Some(msg) = stream.next().await {
+            match msg.map_err(|e| map_err(&e))? {
+                SimpleQueryMessage::RowDescription(cols) => {
+                    col_types = (0..cols.len())
+                        .map(|i| types.and_then(|t| t.get(i).cloned()).unwrap_or_default())
+                        .collect();
+                    if send_columns {
+                        sink.columns(
+                            cols.iter()
+                                .zip(&col_types)
+                                .map(|(c, t)| Column::new(c.name(), t.clone()))
+                                .collect(),
+                        );
+                    }
+                }
+                SimpleQueryMessage::Row(row) => {
+                    batch.push(
+                        (0..row.len())
+                            .map(|i| to_value(row.get(i), col_types.get(i)))
+                            .collect(),
+                    );
+                    got += 1;
+                    summary.rows += 1;
+                    if batch.len() == BATCH && !sink.rows(std::mem::take(&mut batch)) {
+                        summary.stopped_early = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !batch.is_empty() && !summary.stopped_early && !sink.rows(batch) {
+            summary.stopped_early = true;
+        }
+        Ok(got)
+    }
+
+    /// FETCHes up to `n` rows from the paused cursor, in chunks.
+    async fn fetch_rows(
+        &mut self,
+        n: usize,
+        send_columns: bool,
+        sink: &mut dyn ResultSink,
+        summary: &mut Summary,
+    ) -> Result<(), DriverError> {
+        let types = self.paged.as_ref().and_then(|p| p.types.clone());
+        let mut left = n;
+        let mut first = send_columns;
+        while left > 0 {
+            if self.cancel_asked.swap(false, Ordering::SeqCst) {
+                return Err(DriverError::cancelled());
+            }
+            let chunk = left.min(FETCH_CHUNK);
+            let got = self
+                .stream(
+                    &format!("FETCH {chunk} FROM {CURSOR}"),
+                    types.as_ref(),
+                    first,
+                    sink,
+                    summary,
+                )
+                .await?;
+            first = false;
+            left -= got as usize;
+            if (got as usize) < chunk {
+                return Ok(()); // the end: nothing more waits
+            }
+            if summary.stopped_early {
+                break;
+            }
+        }
+        summary.more = true;
+        Ok(())
+    }
+
+    /// After a page: pause the query when rows are left, else end it.
+    async fn settle_page(&mut self, result: Result<(), DriverError>, summary: &mut Summary) -> Result<(), DriverError> {
+        match result {
+            Ok(()) if summary.more && !summary.stopped_early => Ok(()),
+            Ok(()) => {
+                summary.more = false;
+                self.close_paged().await
+            }
+            Err(e) => {
+                summary.more = false;
+                let _ = self.close_paged().await;
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Statements a cursor can page: plain reads that return rows.
+fn pageable(sql: &str) -> bool {
+    let first = sql
+        .trim_start()
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(first.as_str(), "select" | "with" | "values" | "table") && olv_sql::is_read_only(sql)
 }
 
 #[async_trait]
@@ -127,6 +270,8 @@ impl Session for PgSession {
         sql: &str,
         sink: &mut dyn ResultSink,
     ) -> Result<Summary, DriverError> {
+        self.cancel_asked.store(false, Ordering::SeqCst);
+        self.close_paged().await?;
         let started = Instant::now();
         self.notices.lock().unwrap().clear();
         let types = self.column_types(sql).await;
@@ -197,7 +342,9 @@ impl Session for PgSession {
     fn cancel_handle(&self) -> CancelHandle {
         let token = self.client.cancel_token();
         let runtime = self.runtime.clone();
+        let asked = self.cancel_asked.clone();
         CancelHandle::new(move || {
+            asked.store(true, Ordering::SeqCst);
             let token = token.clone();
             runtime.spawn(async move {
                 let _ = token.cancel_query(NoTls).await;
@@ -206,13 +353,151 @@ impl Session for PgSession {
     }
 
     async fn begin(&mut self) -> Result<(), DriverError> {
+        self.close_paged().await?;
         self.simple("BEGIN").await
     }
     async fn commit(&mut self) -> Result<(), DriverError> {
+        self.close_paged().await?;
         self.simple("COMMIT").await
     }
     async fn rollback(&mut self) -> Result<(), DriverError> {
+        self.close_paged().await?;
         self.simple("ROLLBACK").await
+    }
+
+    /// Reads through a cursor: `DECLARE` then `FETCH`, so the server keeps
+    /// the rest of the result and nothing is run twice. Outside a
+    /// transaction it opens one (a cursor lives in one) and ends it with
+    /// COMMIT when the query is closed.
+    async fn execute_paged(
+        &mut self,
+        sql: &str,
+        page: usize,
+        sink: &mut dyn ResultSink,
+    ) -> Result<Summary, DriverError> {
+        self.close_paged().await?;
+        self.cancel_asked.store(false, Ordering::SeqCst);
+        if !pageable(sql) {
+            return self.execute(sql, sink).await;
+        }
+        let started = Instant::now();
+        self.notices.lock().unwrap().clear();
+        // One round trip: the column types, and whether a transaction is
+        // open (a savepoint only works inside one).
+        let (types, probe) = tokio::join!(
+            self.client.prepare(sql),
+            self.client.simple_query("SAVEPOINT olv_probe")
+        );
+        let types = match types {
+            Ok(stmt) if !stmt.columns().is_empty() => stmt
+                .columns()
+                .iter()
+                .map(|c| c.type_().name().to_owned())
+                .collect::<Vec<_>>(),
+            // Does not parse, or returns no rows: run it plainly, which
+            // reports any error at the right place.
+            _ => {
+                if probe.is_ok() {
+                    let _ = self.simple("RELEASE SAVEPOINT olv_probe").await;
+                }
+                return self.execute(sql, sink).await;
+            }
+        };
+        let own_tx = match &probe {
+            Ok(_) => false,
+            Err(e) if e.code().map(|c| c.code()) == Some("25P01") => true,
+            // An aborted transaction: run it plainly for the real error.
+            Err(_) => return self.execute(sql, sink).await,
+        };
+        let open = if own_tx {
+            "BEGIN"
+        } else {
+            "RELEASE SAVEPOINT olv_probe"
+        };
+        let declare = format!("{open};\nDECLARE {CURSOR} NO SCROLL CURSOR FOR\n");
+        let batch = format!("{declare}{sql}\n;\nFETCH {chunk} FROM {CURSOR}", chunk = page.clamp(1, FETCH_CHUNK));
+        self.paged = Some(Paged {
+            types: Some(types.clone()),
+            own_tx,
+        });
+        let mut summary = Summary::default();
+        let first = self
+            .stream(&batch, Some(&types), true, sink, &mut summary)
+            .await
+            .map_err(|mut e| {
+                // Positions count from the start of the user's statement.
+                let skip = declare.chars().count();
+                e.position = e.position.and_then(|p| p.checked_sub(skip));
+                e
+            });
+        let result = match first {
+            Ok(got) if (got as usize) < page.clamp(1, FETCH_CHUNK) || summary.stopped_early => {
+                Ok(())
+            }
+            Ok(got) => {
+                // The first FETCH is one chunk; a bigger page fetches on.
+                let rest = page.saturating_sub(got as usize);
+                if rest == 0 {
+                    summary.more = true;
+                    Ok(())
+                } else {
+                    self.fetch_rows(rest, false, sink, &mut summary).await
+                }
+            }
+            Err(e) => {
+                if own_tx {
+                    // The DECLARE may have failed inside our BEGIN.
+                    let _ = self.simple("ROLLBACK").await;
+                }
+                self.paged = None;
+                return Err(e);
+            }
+        };
+        let settled = self.settle_page(result, &mut summary).await;
+        summary.elapsed = started.elapsed();
+        summary.notices = std::mem::take(&mut *self.notices.lock().unwrap());
+        settled.map(|_| summary)
+    }
+
+    async fn fetch_more(
+        &mut self,
+        n: usize,
+        sink: &mut dyn ResultSink,
+    ) -> Result<Summary, DriverError> {
+        if self.paged.is_none() {
+            return Err(DriverError::query(
+                "That query has finished: run it again to see more rows.",
+            ));
+        }
+        self.cancel_asked.store(false, Ordering::SeqCst);
+        let started = Instant::now();
+        self.notices.lock().unwrap().clear();
+        let mut summary = Summary::default();
+        let result = self.fetch_rows(n, false, sink, &mut summary).await;
+        let settled = self.settle_page(result, &mut summary).await;
+        summary.elapsed = started.elapsed();
+        summary.notices = std::mem::take(&mut *self.notices.lock().unwrap());
+        settled.map(|_| summary)
+    }
+
+    async fn close_paged(&mut self) -> Result<(), DriverError> {
+        let Some(p) = self.paged.take() else {
+            return Ok(());
+        };
+        if p.own_tx {
+            // COMMIT, not ROLLBACK: a "read" can call a function that
+            // writes, and outside a transaction the user expects that kept.
+            // On an aborted transaction COMMIT rolls back. A cancel sent
+            // for the last FETCH can land on this instead: then again.
+            match self.simple("COMMIT").await {
+                Err(e) if e.kind == ErrorKind::Cancelled => self.simple("COMMIT").await,
+                other => other,
+            }
+        } else {
+            // In the user's transaction: close the cursor, keep the rest.
+            let _ = self.simple(&format!("CLOSE {CURSOR}")).await;
+            Ok(())
+        }
     }
 
     // Read from pg_catalog, not information_schema: those views check
@@ -616,5 +901,130 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code.as_deref(), Some("25006")); // read_only_sql_transaction
+    }
+
+    /// Paging reads one page, pauses on a cursor, fetches on, and ends
+    /// cleanly; any other statement closes it; errors keep their place;
+    /// inside the user's transaction it leaves that transaction open.
+    #[tokio::test]
+    async fn paging_reads_page_by_page() {
+        let Some((cfg, pass)) = config() else {
+            eprintln!("OLV_TEST_PG not set; skipping PostgreSQL test");
+            return;
+        };
+        let mut s = PgSession::connect(&cfg, pass.as_deref()).await.unwrap();
+        let q = "select g as id, 'n' || g as name from generate_series(1, 1234) g";
+
+        let mut sink = CollectSink::default();
+        let sum = s.execute_paged(q, 500, &mut sink).await.unwrap();
+        assert_eq!((sum.rows, sum.more), (500, true));
+        assert_eq!(sink.columns[0].type_name, "int4");
+        assert_eq!(sink.rows[499][0], Value::Int(500));
+
+        // Other work runs fine while it waits.
+        s.list_tables().await.unwrap();
+
+        let sum = s.fetch_more(500, &mut sink).await.unwrap();
+        assert_eq!((sum.rows, sum.more), (500, true));
+        let sum = s.fetch_more(500, &mut sink).await.unwrap();
+        assert_eq!((sum.rows, sum.more), (234, false), "the end closes it");
+        assert_eq!(sink.rows.len(), 1234);
+        assert_eq!(sink.rows[1233][1], Value::Text("n1234".into()));
+        assert!(s.fetch_more(10, &mut sink).await.is_err());
+
+        // A small result is simply done.
+        let mut sink = CollectSink::default();
+        let sum = s.execute_paged("select 1 as a", 500, &mut sink).await.unwrap();
+        assert_eq!((sum.rows, sum.more), (1, false));
+
+        // A page bigger than one FETCH chunk.
+        let mut sink = CollectSink::default();
+        let sum = s
+            .execute_paged("select g from generate_series(1, 30000) g", 25_000, &mut sink)
+            .await
+            .unwrap();
+        assert_eq!((sum.rows, sum.more), (25_000, true));
+
+        // Another statement closes the paused one (and its transaction).
+        let mut other = CollectSink::default();
+        s.execute("select 2", &mut other).await.unwrap();
+        assert!(s.fetch_more(10, &mut sink).await.is_err());
+        let mut other = CollectSink::default();
+        s.execute("select now() = statement_timestamp()", &mut other)
+            .await
+            .unwrap();
+        assert_eq!(other.rows[0][0], Value::Bool(true), "no transaction left open");
+
+        // Errors point into the user's statement, not the DECLARE.
+        let mut sink = CollectSink::default();
+        let e = s
+            .execute_paged("select 1/0 as x from generate_series(1, 3)", 500, &mut sink)
+            .await
+            .unwrap_err();
+        assert!(e.message.contains("division by zero"), "{e:?}");
+        let e = s
+            .execute_paged("select nope from generate_series(1, 3)", 500, &mut sink)
+            .await
+            .unwrap_err();
+        assert_eq!(e.position, Some(7));
+
+        // Writes and other statements run plainly.
+        let mut sink = CollectSink::default();
+        let sum = s.execute_paged("show server_version", 500, &mut sink).await.unwrap();
+        assert!(!sum.more);
+
+        // Inside the user's transaction: the transaction stays open.
+        s.begin().await.unwrap();
+        s.execute("create temp table olv_page_t (x int)", &mut sink)
+            .await
+            .unwrap();
+        let mut sink = CollectSink::default();
+        let sum = s
+            .execute_paged("select g from generate_series(1, 600) g", 500, &mut sink)
+            .await
+            .unwrap();
+        assert!(sum.more);
+        s.close_paged().await.unwrap();
+        let mut sink = CollectSink::default();
+        s.execute("select count(*) from olv_page_t", &mut sink)
+            .await
+            .expect("still in the user's transaction");
+        s.rollback().await.unwrap();
+    }
+
+    /// Cancel stops a long Fetch all whether it lands inside a FETCH or
+    /// between two, and leaves no transaction behind.
+    #[tokio::test]
+    async fn cancel_stops_a_long_fetch() {
+        let Some((cfg, pass)) = config() else {
+            eprintln!("OLV_TEST_PG not set; skipping PostgreSQL test");
+            return;
+        };
+        let mut s = PgSession::connect(&cfg, pass.as_deref()).await.unwrap();
+        for delay in [5u64, 40, 120] {
+            let mut sink = CollectSink::default();
+            let sum = s
+                .execute_paged("select g, repeat('x', 200) from generate_series(1, 5000000) g", 500, &mut sink)
+                .await
+                .unwrap();
+            assert!(sum.more);
+            let h = s.cancel_handle();
+            let t = tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                h.cancel();
+            });
+            let e = s.fetch_more(4_000_000, &mut sink).await.unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Cancelled, "{e:?}");
+            t.await.unwrap();
+            assert!(sink.rows.len() < 4_000_000);
+            // Let a late cancel request land, then: no transaction, and the
+            // next statement runs.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let mut other = CollectSink::default();
+            s.execute("select now() = statement_timestamp()", &mut other)
+                .await
+                .unwrap();
+            assert_eq!(other.rows[0][0], Value::Bool(true));
+        }
     }
 }

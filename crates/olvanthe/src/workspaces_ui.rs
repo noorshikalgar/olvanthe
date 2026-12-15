@@ -55,7 +55,11 @@ impl Workspace {
                 "{} \u{b7} switch workspace (each has its own connections, tunnels, tabs and history)",
                 current.name
             ))
-            .dropdown_menu(move |menu, _, cx| {
+            .dropdown_menu(move |menu, window, cx| {
+                // The kit's height for a scrollable menu: half the window,
+                // at most 450 px.
+                let menu_h = (f32::from(window.viewport_size().height) * 0.5)
+                    .min(f32::from(rems(28.125).to_pixels(window.rem_size())));
                 // Scrolls past half the window, however many there are.
                 let mut menu = crate::menu_state::track_menu(menu, cx)
                     .min_w(px(MENU_MIN_W + 60.))
@@ -65,7 +69,7 @@ impl Workspace {
                 // Read fresh when opened, so counts are current.
                 let list = Workspaces::load(&root);
                 let now = list.current().id;
-                for w in list.all() {
+                for (row, w) in list.all().iter().enumerate() {
                     let count = list.connection_count(&w.id);
                     let (name, id) = (w.name.clone(), w.id.clone());
                     let on = w.id == now;
@@ -104,9 +108,12 @@ impl Workspace {
                                 )
                         })
                         .icon(icons::in_menu(icons::workspace()))
-                        // Lets the menu open scrolled to the one in use; our
-                        // own icon takes the kit's check slot, the tick is ours.
-                        .checked(on)
+                        // Lets the menu open scrolled to the one in use, but
+                        // only when it would be out of sight: the kit scrolls
+                        // it to the top a frame after opening, which reads as
+                        // the menu jumping up. Our own icon takes the kit's
+                        // check slot; the tick is ours.
+                        .checked(on && below_fold(row, menu_h))
                         .on_click(move |_, window, cx| {
                             let id = id.clone();
                             let _ = ws.update(cx, |this, cx| {
@@ -485,4 +492,11 @@ fn short(name: &str) -> String {
     } else {
         name.to_string()
     }
+}
+
+/// Whether workspace row `row` (under the menu's heading) would be cut off
+/// in a menu `menu_h` tall, with room to spare for taller rows.
+pub(crate) fn below_fold(row: usize, menu_h: f32) -> bool {
+    const ROW_H: f32 = 34.;
+    (row as f32 + 2.) * ROW_H > menu_h - 8.
 }

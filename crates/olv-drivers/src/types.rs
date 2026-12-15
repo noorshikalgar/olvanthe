@@ -119,6 +119,10 @@ pub struct Summary {
     pub elapsed: Duration,
     /// True when the sink asked to stop before the end.
     pub stopped_early: bool,
+    /// A paged query paused with rows still waiting on the server: fetch
+    /// them with [`Session::fetch_more`], or end it with
+    /// [`Session::close_paged`].
+    pub more: bool,
     /// Server notices and warnings raised while it ran.
     pub notices: Vec<String>,
 }
@@ -295,6 +299,38 @@ pub trait Session: Send {
     /// The role this session runs as; `None` where the engine has no users.
     async fn whoami(&mut self) -> Result<Option<Role>, DriverError> {
         Ok(None)
+    }
+
+    /// Runs a statement but stops after about `page` rows when it reads,
+    /// keeping the rest waiting on the server ([`Summary::more`]). Engines
+    /// without paging run it whole, as [`Session::execute`] does.
+    async fn execute_paged(
+        &mut self,
+        sql: &str,
+        page: usize,
+        sink: &mut dyn ResultSink,
+    ) -> Result<Summary, DriverError> {
+        let _ = page;
+        self.execute(sql, sink).await
+    }
+
+    /// The next `n` rows of the paused query. [`Summary::more`] says
+    /// whether any are left after these.
+    async fn fetch_more(
+        &mut self,
+        n: usize,
+        sink: &mut dyn ResultSink,
+    ) -> Result<Summary, DriverError> {
+        let _ = (n, sink);
+        Err(DriverError::query(
+            "That query has finished: run it again to see more rows.",
+        ))
+    }
+
+    /// Ends the paused query, if there is one. Any other statement ends it
+    /// too.
+    async fn close_paged(&mut self) -> Result<(), DriverError> {
+        Ok(())
     }
 }
 

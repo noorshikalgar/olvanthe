@@ -9,26 +9,38 @@ use olv_grid::ResultSet;
 use crate::colors;
 use crate::colors::type_scale as ts;
 
+/// Asks for the next page when the grid is scrolled near its end.
+pub type LoadMore = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
+
 #[derive(Default)]
 pub struct ResultDelegate {
     pub result: ResultSet,
     widths: Vec<f32>,
+    /// More rows wait on the server: scrolling near the end loads them.
+    pub has_more: bool,
+    pub on_load_more: Option<LoadMore>,
 }
+
+/// Rows from the end at which scrolling asks for the next page.
+const LOAD_MORE_AT: usize = 60;
 
 impl ResultDelegate {
     pub fn reset(&mut self, columns: Vec<olv_drivers::Column>) {
         self.result = ResultSet::new(columns);
         self.widths.clear();
+        self.has_more = false;
     }
 
     /// Takes the result out (for another result tab), leaving it empty.
     pub fn take(&mut self) -> ResultSet {
         self.widths.clear();
+        self.has_more = false;
         std::mem::take(&mut self.result)
     }
 
     /// Shows a finished result again, sized from its first rows.
     pub fn load(&mut self, result: ResultSet) {
+        self.has_more = false;
         self.result = result;
         self.widths = (0..self.result.columns.len())
             .map(|c| self.result.column_width(c, MONO_ADVANCE))
@@ -65,6 +77,26 @@ const FIT_ROWS: usize = 2_000;
 impl TableDelegate for ResultDelegate {
     fn columns_count(&self, _: &App) -> usize {
         self.result.columns.len()
+    }
+
+    fn has_more(&self, _: &App) -> bool {
+        self.has_more && self.on_load_more.is_some()
+    }
+
+    fn load_more_threshold(&self) -> usize {
+        LOAD_MORE_AT
+    }
+
+    fn load_more(&mut self, window: &mut Window, cx: &mut Context<TableState<Self>>) {
+        if !self.has_more {
+            return;
+        }
+        // Once per page: the workspace turns it back on when the page lands.
+        self.has_more = false;
+        if let Some(f) = self.on_load_more.clone() {
+            // Later, outside this table's update: the workspace updates it.
+            window.defer(cx, move |window, cx| f(window, cx));
+        }
     }
 
     fn rows_count(&self, _: &App) -> usize {

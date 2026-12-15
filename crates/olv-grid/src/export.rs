@@ -192,6 +192,44 @@ impl<W: Write + Send> ResultSink for ExportSink<W> {
     }
 }
 
+/// Writes rows already in memory to `dest`, through `dest.part` renamed
+/// when complete, so a failed or cancelled save leaves no file. A cancel
+/// comes back as [`io::ErrorKind::Interrupted`].
+pub fn save_rows(
+    dest: &std::path::Path,
+    format: Format,
+    columns: Vec<Column>,
+    rows: Vec<Vec<Value>>,
+    progress: &Progress,
+) -> io::Result<u64> {
+    let mut part = dest.as_os_str().to_owned();
+    part.push(".part");
+    let part = std::path::PathBuf::from(part);
+    let result = (|| {
+        let file = std::fs::File::create(&part)?;
+        let mut sink =
+            ExportSink::new(io::BufWriter::with_capacity(1 << 20, file), format, progress.clone());
+        sink.columns(columns);
+        let mut rows = rows.into_iter();
+        loop {
+            let chunk: Vec<Vec<Value>> = rows.by_ref().take(500).collect();
+            if chunk.is_empty() || !sink.rows(chunk) {
+                break;
+            }
+        }
+        let written = sink.finish()?;
+        if progress.cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        std::fs::rename(&part, dest)?;
+        Ok(written)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    result
+}
+
 fn quote_style(d: Dialect) -> QuoteStyle {
     match d {
         Dialect::MySql => QuoteStyle::Backtick,

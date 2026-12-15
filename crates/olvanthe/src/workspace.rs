@@ -39,6 +39,12 @@ use crate::{colors, demo, icons};
 
 /// Rows kept in the grid for one statement. More stay on the server.
 const FETCH_LIMIT: usize = 200_000;
+/// Rows a read shows first, and per "Fetch next": the rest wait on the
+/// server (where the engine can page) until asked for.
+pub(crate) const PAGE_SIZE: usize = 500;
+/// A paused query left alone this long is closed, so it does not hold a
+/// transaction (and its locks) on the server.
+pub(crate) const PAGE_IDLE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 type SharedSession = Arc<AsyncMutex<Box<dyn Session>>>;
 
@@ -189,6 +195,8 @@ enum SshAuthChoice {
 enum RunEvent {
     Columns(Vec<Column>),
     Rows(Vec<Vec<Value>>),
+    /// A further page of the paused query arrived (or failed).
+    Fetched(Result<Summary, DriverError>),
     StatementDone {
         sql: String,
         result: Result<Summary, DriverError>,
@@ -236,6 +244,12 @@ pub(crate) struct Doc {
     shown_result: usize,
     /// The read statement behind the grid, which Export runs again.
     result_sql: Option<String>,
+    /// The newest result has more rows waiting on the server (paged).
+    more: bool,
+    /// When the last page landed: a paused query idle for [`PAGE_IDLE`]
+    /// is closed.
+    page_at: Option<Instant>,
+    _page_idle: Option<Task<()>>,
     _ticker: Option<Task<()>>,
     /// Where each statement of the current run starts in the editor (bytes).
     run_origins: Vec<Option<usize>>,
@@ -609,6 +623,14 @@ pub(crate) enum ExportKind {
     Csv,
     Json,
     Sql,
+}
+
+/// What Export saves: the rows in the grid (what the user sees), or every
+/// row, by running the query again on a second connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExportScope {
+    Loaded,
+    Rerun,
 }
 
 pub(crate) enum ExportState {
@@ -1055,6 +1077,9 @@ impl Workspace {
             flash_task: None,
             caret: (1, 1, 0),
             run_statements: Vec::new(),
+            more: false,
+            page_at: None,
+            _page_idle: None,
             lost_run: None,
             _ticker: None,
             want: None,
@@ -1207,6 +1232,7 @@ impl Workspace {
         }
         self.doc.active = Some(id);
         self.doc.conn = ConnState::Connecting;
+        self.doc.more = false;
         self.doc.tables.clear();
         self.doc.expanded.clear();
         self.doc.open_tables.clear();
@@ -1414,10 +1440,15 @@ impl Workspace {
     pub(crate) fn export_results(
         &mut self,
         kind: ExportKind,
+        scope: ExportScope,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let sql = match self.export_sql(cx) {
+        let checked = match scope {
+            ExportScope::Rerun => self.export_sql(cx),
+            ExportScope::Loaded => self.loaded_export_name(cx),
+        };
+        let sql = match checked {
             Ok(s) => s,
             Err(why) => {
                 self.info(Level::Warning, why);
@@ -1441,8 +1472,9 @@ impl Workspace {
         let chosen = cx.prompt_for_new_path(&dir, Some(&name));
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(path))) = chosen.await {
-                let _ = this.update_in(cx, |this, window, cx| {
-                    this.start_export(kind, path, window, cx)
+                let _ = this.update_in(cx, |this, window, cx| match scope {
+                    ExportScope::Rerun => this.start_export(kind, path, window, cx),
+                    ExportScope::Loaded => this.start_loaded_export(kind, path, cx),
                 });
             }
         })
@@ -1455,7 +1487,7 @@ impl Workspace {
         &mut self,
         kind: ExportKind,
         path: std::path::PathBuf,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if matches!(
@@ -1524,6 +1556,17 @@ impl Workspace {
             }
             outcome
         });
+        self.watch_export(path, progress, pending, cx);
+    }
+
+    /// Shows an export's progress in the status bar and its outcome when done.
+    fn watch_export(
+        &mut self,
+        path: std::path::PathBuf,
+        progress: olv_grid::export::Progress,
+        pending: io::Pending<Result<u64, DriverError>>,
+        cx: &mut Context<Self>,
+    ) {
         let started = Instant::now();
         self.export_job = Some(ExportJob {
             path,
@@ -1553,7 +1596,7 @@ impl Workspace {
         })
         .detach();
 
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let executor = cx.background_executor().clone();
             let result = pending.wait(&executor).await;
             let _ = this.update(cx, |this, cx| {
@@ -1600,13 +1643,80 @@ impl Workspace {
     }
 
     fn export_csv(&mut self, _: &ExportCsv, w: &mut Window, cx: &mut Context<Self>) {
-        self.export_results(ExportKind::Csv, w, cx);
+        self.export_results(ExportKind::Csv, ExportScope::Loaded, w, cx);
     }
     fn export_json(&mut self, _: &ExportJson, w: &mut Window, cx: &mut Context<Self>) {
-        self.export_results(ExportKind::Json, w, cx);
+        self.export_results(ExportKind::Json, ExportScope::Loaded, w, cx);
     }
     fn export_sql_action(&mut self, _: &ExportSql, w: &mut Window, cx: &mut Context<Self>) {
-        self.export_results(ExportKind::Sql, w, cx);
+        self.export_results(ExportKind::Sql, ExportScope::Loaded, w, cx);
+    }
+
+    /// For a loaded export: the query (for the file and table name), or an
+    /// error when the grid is empty.
+    fn loaded_export_name(&self, cx: &App) -> Result<String, String> {
+        if self.doc.table.read(cx).delegate().result.rows.is_empty() {
+            return Err("Nothing to export yet: run a query first.".into());
+        }
+        Ok(self
+            .doc
+            .result_sql
+            .clone()
+            .unwrap_or_default()
+            .trim()
+            .trim_end_matches(';')
+            .to_owned())
+    }
+
+    /// Whether the grid holds only part of the query's rows (stopped,
+    /// cancelled, cut at the limit, or more pages left on the server).
+    pub(crate) fn result_is_partial(&self) -> bool {
+        if self.doc.more && self.doc.shown_result + 1 >= self.doc.result_tabs.len() {
+            return true;
+        }
+        match &self.doc.run {
+            RunState::Done(s) => s.stopped_early,
+            RunState::Running { .. } | RunState::Failed(_) => true,
+            RunState::Idle => false,
+        }
+    }
+
+    /// Saves the rows in the grid, as shown, from memory: nothing is run.
+    pub(crate) fn start_loaded_export(
+        &mut self,
+        kind: ExportKind,
+        path: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(
+            self.export_job,
+            Some(ExportJob {
+                state: ExportState::Running,
+                ..
+            })
+        ) {
+            self.info(
+                Level::Warning,
+                "An export is already running. Cancel it first.",
+            );
+            return cx.notify();
+        }
+        let sql = self.doc.result_sql.clone().unwrap_or_default();
+        let format = self.export_format(kind, &sql);
+        let (columns, rows) = {
+            let r = &self.doc.table.read(cx).delegate().result;
+            (r.columns.clone(), r.rows.clone())
+        };
+        let progress = olv_grid::export::Progress::default();
+        let (p, dest) = (progress.clone(), path.clone());
+        let pending = io::spawn(async move {
+            olv_grid::export::save_rows(&dest, format, columns, rows, &p)
+                .map_err(|e| match e.kind() {
+                    std::io::ErrorKind::Interrupted => DriverError::cancelled(),
+                    _ => DriverError::query(format!("Writing the file failed: {e}")),
+                })
+        });
+        self.watch_export(path, progress, pending, cx);
     }
 
     /// The status-bar item for the current export.
@@ -1728,6 +1838,7 @@ impl Workspace {
         self.doc.shown_result = ix;
         self.doc.result_sql = self.doc.result_tabs.get(ix).map(|t| t.sql.clone());
         self.doc.value_panel = None;
+        self.sync_more(cx);
         cx.notify();
     }
 
@@ -2728,6 +2839,18 @@ impl Workspace {
         self.doc.result_tabs.clear();
         self.doc.shown_result = 0;
         self.doc.run_index = 0;
+        self.doc.more = false;
+        self.doc.page_at = None;
+        let ws = cx.entity().downgrade();
+        self.doc.table.update(cx, |t, _| {
+            t.delegate_mut().on_load_more = Some(std::rc::Rc::new(move |window, cx| {
+                let _ = ws.update(cx, |this, cx| {
+                    if this.doc.id() == doc_id {
+                        this.fetch_page(PAGE_SIZE, window, cx);
+                    }
+                });
+            }));
+        });
         self.doc.error_at = None;
         self.clear_error_marks(cx);
         self.doc.run = RunState::Running {
@@ -2742,7 +2865,8 @@ impl Workspace {
         // The statements run in a spawned task; the UI only reads the mailbox.
         let _ = io::spawn(async move {
             let mut s = session.lock().await;
-            for sql in statements {
+            let last = statements.len().saturating_sub(1);
+            for (i, sql) in statements.into_iter().enumerate() {
                 let wrote = !olv_sql::is_read_only(&sql);
                 if need_begin && wrote {
                     if let Err(e) = s.begin().await {
@@ -2759,7 +2883,13 @@ impl Workspace {
                     out: out.clone(),
                     sent: 0,
                 };
-                let result = s.execute(&sql, &mut sink).await;
+                // The last statement's rows come a page at a time; earlier
+                // ones (Run all) come whole, since one session pages one.
+                let result = if i == last {
+                    s.execute_paged(&sql, PAGE_SIZE, &mut sink).await
+                } else {
+                    s.execute(&sql, &mut sink).await
+                };
                 let failed = result.is_err();
                 out.push(RunEvent::StatementDone { sql, result, wrote });
                 if failed {
@@ -2769,8 +2899,18 @@ impl Workspace {
             out.push(RunEvent::Finished);
         });
 
-        // Drain the mailbox once per frame. Also repaint every ~250 ms so the
-        // elapsed timer in the footer moves while a slow query runs.
+        self.watch_run(doc_id, mailbox, window, cx);
+    }
+
+    /// Drains the run's mailbox once per frame. Also repaints every ~250 ms
+    /// so the elapsed timer in the footer moves while a slow query runs.
+    fn watch_run(
+        &mut self,
+        doc_id: EntityId,
+        mailbox: Mailbox<RunEvent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.doc._ticker = Some(cx.spawn_in(window, async move |this, cx| {
             let mut ticks = 0u32;
             loop {
@@ -2863,6 +3003,10 @@ impl Workspace {
                         if !wrote {
                             self.doc.result_sql = Some(sql.clone());
                         }
+                        self.doc.more = summary.more;
+                        if summary.more {
+                            self.arm_page_idle(window, cx);
+                        }
                         self.doc.log.push(LogEntry {
                             sql,
                             connection,
@@ -2933,13 +3077,147 @@ impl Workspace {
                     }
                 }
             }
+            RunEvent::Fetched(result) => {
+                let loaded = self.doc.table.read(cx).delegate().result.rows.len() as u64;
+                match result {
+                    Ok(page) => {
+                        for n in &page.notices {
+                            self.info(Level::Info, n.clone());
+                        }
+                        self.doc.more = page.more;
+                        if page.more {
+                            self.arm_page_idle(window, cx);
+                        }
+                        // The footer counts the whole result, not this page.
+                        self.doc.run = RunState::Done(Summary {
+                            rows: loaded,
+                            ..page
+                        });
+                    }
+                    Err(e) => {
+                        self.doc.more = false;
+                        let level = if e.kind == ErrorKind::Cancelled {
+                            Level::Warning
+                        } else {
+                            Level::Error
+                        };
+                        self.info(level, format!("Fetching more rows stopped: {}", e.message));
+                        let lost = e.kind == ErrorKind::Connect;
+                        self.doc.run = RunState::Failed(e);
+                        if lost {
+                            self.connection_lost(Vec::new(), window, cx);
+                        }
+                    }
+                }
+            }
             RunEvent::Finished => {
                 if matches!(self.doc.run, RunState::Running { .. }) {
                     self.doc.run = RunState::Idle;
                 }
+                self.sync_more(cx);
             }
         }
         cx.notify();
+    }
+
+    // ---- paging -----------------------------------------------------------------------
+
+    /// Rows of the newest result still wait on the server, and it is the
+    /// one shown.
+    pub(crate) fn can_fetch_more(&self, cx: &App) -> bool {
+        self.doc.more
+            && self.doc.shown_result + 1 >= self.doc.result_tabs.len()
+            && !matches!(self.doc.run, RunState::Running { .. })
+            && matches!(self.doc.conn, ConnState::Connected { .. })
+            && self.doc.table.read(cx).delegate().result.rows.len() < FETCH_LIMIT
+    }
+
+    /// Lets scrolling near the end ask for the next page, when there is one.
+    fn sync_more(&mut self, cx: &mut Context<Self>) {
+        let on = self.can_fetch_more(cx);
+        self.doc.table.update(cx, |t, _| t.delegate_mut().has_more = on);
+    }
+
+    /// Loads up to `n` more rows of the paused query into the grid (never
+    /// past [`FETCH_LIMIT`]).
+    pub(crate) fn fetch_page(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_fetch_more(cx) {
+            return;
+        }
+        let ConnState::Connected { session, .. } = &self.doc.conn else {
+            return;
+        };
+        let session = session.clone();
+        let loaded = self.doc.table.read(cx).delegate().result.rows.len();
+        let n = n.min(FETCH_LIMIT - loaded);
+        let doc_id = self.doc.id();
+        self.doc.table.update(cx, |t, _| t.delegate_mut().has_more = false);
+        self.doc.run = RunState::Running {
+            started: Instant::now(),
+            cancelling: false,
+        };
+        let mailbox = Mailbox::new();
+        let out = mailbox.clone();
+        let _ = io::spawn(async move {
+            let mut s = session.lock().await;
+            let mut sink = MailboxSink {
+                out: out.clone(),
+                sent: loaded,
+            };
+            let result = s.fetch_more(n, &mut sink).await;
+            out.push(RunEvent::Fetched(result));
+            out.push(RunEvent::Finished);
+        });
+        self.watch_run(doc_id, mailbox, window, cx);
+        cx.notify();
+    }
+
+    fn fetch_next(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.fetch_page(PAGE_SIZE, window, cx);
+    }
+
+    fn fetch_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.fetch_page(FETCH_LIMIT, window, cx);
+    }
+
+    /// Closes the paused query once it has sat for [`PAGE_IDLE`].
+    fn arm_page_idle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let at = Instant::now();
+        self.doc.page_at = Some(at);
+        let doc_id = self.doc.id();
+        self.doc._page_idle = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(PAGE_IDLE).await;
+            let _ = this.update(cx, |this, cx| {
+                this.in_doc(doc_id, |this| {
+                    if this.doc.more && this.doc.page_at == Some(at) {
+                        this.close_paged(cx);
+                        this.info(
+                            Level::Info,
+                            "The paused query was closed after 10 minutes without use, \
+                             so it does not hold the server. Run it again to load more rows.",
+                        );
+                    }
+                });
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Ends the paused query on the server; the rows shown stay.
+    pub(crate) fn close_paged(&mut self, cx: &mut Context<Self>) {
+        if !self.doc.more {
+            return;
+        }
+        self.doc.more = false;
+        self.doc.page_at = None;
+        if let RunState::Done(s) = &mut self.doc.run {
+            s.more = false;
+        }
+        self.doc.table.update(cx, |t, _| t.delegate_mut().has_more = false);
+        if let ConnState::Connected { session, .. } = &self.doc.conn {
+            let session = session.clone();
+            let _ = io::spawn(async move { session.lock().await.close_paged().await });
+        }
     }
 
     /// The server dropped the session (restart, network, idle kill). Reconnect
@@ -3022,6 +3300,11 @@ impl Workspace {
         };
         let session = session.clone();
         let n = self.doc.tx_statements;
+        // Ending the transaction ends a paused query in it (the session
+        // closes it first either way).
+        self.doc.more = false;
+        self.doc.page_at = None;
+        self.doc.table.update(cx, |t, _| t.delegate_mut().has_more = false);
         let pending = io::spawn(async move {
             let mut s = session.lock().await;
             if commit {
@@ -6317,6 +6600,10 @@ impl Workspace {
             .map(|p| self.render_value_panel(p, cx).into_any_element());
         let has_rows = !self.doc.table.read(cx).delegate().result.rows.is_empty();
         let ws = cx.entity().downgrade();
+        // Export saves what is loaded. Only when that is part of the result
+        // does a second group offer every row, by running the query again.
+        let loaded = self.doc.table.read(cx).delegate().result.rows.len() as u64;
+        let partial = self.result_is_partial();
         let export_btn = (has_rows && self.doc.output_tab == OutputTab::Results).then(|| {
             button("export-menu")
                 .debug_selector(|| "export-menu".into())
@@ -6324,20 +6611,35 @@ impl Workspace {
                 .small()
                 .icon(icons::export())
                 .label("Export")
-                .tooltip("Save every row to a file: runs the query again on a second connection")
+                .tooltip(format!("Save the {} loaded to a file", rows_word(loaded)))
                 .dropdown_menu(move |mut menu, _, cx| {
-                    menu = crate::menu_state::track_menu(menu, cx).min_w(px(MENU_MIN_W));
-                    for (label, kind) in [
+                    menu = crate::menu_state::track_menu(menu, cx).min_w(px(MENU_MIN_W + 40.));
+                    let formats = [
                         ("CSV", ExportKind::Csv),
                         ("JSON", ExportKind::Json),
                         ("SQL INSERT statements", ExportKind::Sql),
-                    ] {
-                        let ws = ws.clone();
-                        menu =
-                            menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-                                let _ =
-                                    ws.update(cx, |this, cx| this.export_results(kind, window, cx));
-                            }));
+                    ];
+                    let group = |menu: PopupMenu, scope: ExportScope| {
+                        let mut menu = menu;
+                        for (label, kind) in formats {
+                            let ws = ws.clone();
+                            menu = menu.item(PopupMenuItem::new(label).on_click(
+                                move |_, window, cx| {
+                                    let _ = ws.update(cx, |this, cx| {
+                                        this.export_results(kind, scope, window, cx)
+                                    });
+                                },
+                            ));
+                        }
+                        menu
+                    };
+                    menu = menu.label(format!("The {} loaded", rows_word(loaded)));
+                    menu = group(menu, ExportScope::Loaded);
+                    if partial {
+                        menu = menu
+                            .separator()
+                            .label("All rows: runs the query again");
+                        menu = group(menu, ExportScope::Rerun);
                     }
                     menu
                 })
@@ -6587,6 +6889,7 @@ impl Workspace {
         };
 
         let rows_shown = self.doc.table.read(cx).delegate().result.rows.len() as u64;
+        let fetch_buttons = self.can_fetch_more(cx);
         // Icon + value pairs (design rules), not a dot-separated string.
         let footer: Vec<(Icon, String)> = match &self.doc.run {
             RunState::Running { started, cancelling } => vec![
@@ -6612,19 +6915,30 @@ impl Workspace {
                     _ => vec![(icons::results(), rows_word(s.rows))],
                 };
                 pairs.push((icons::history(), ms));
-                if s.stopped_early {
+                let at_limit = rows_shown >= FETCH_LIMIT as u64;
+                if s.stopped_early || (self.doc.more && at_limit) {
                     pairs.push((
-                        icons::warning(),
+                        icons::warning().text_color(colors::warn()),
                         format!("Stopped at {} rows", fmt_count(FETCH_LIMIT as u64)),
                     ));
+                } else if self.doc.more {
+                    pairs.push((icons::more_rows(), "More rows on the server".into()));
                 }
                 pairs
             }
             RunState::Failed(e) => {
                 let mut pairs = if e.kind == ErrorKind::Cancelled {
-                    vec![(icons::stop(), e.message.clone())]
+                    // Stopped on purpose (by you or the server's time
+                    // limit): amber stop sign, not the red of a failure.
+                    vec![(
+                        icons::stopped().text_color(colors::warn()),
+                        e.message.clone(),
+                    )]
                 } else {
-                    vec![(icons::error(), "Failed: see Messages".into())]
+                    vec![(
+                        icons::error().text_color(colors::error()),
+                        "Failed: see Messages".into(),
+                    )]
                 };
                 // Rows that came before the stop stay; say how many.
                 if rows_shown > 0 {
@@ -6700,7 +7014,38 @@ impl Workspace {
                                 .text_color(colors::text_muted())
                                 .child(icon.size(px(13.)))
                                 .child(small_text(value))
-                        })),
+                        }))
+                        .when(fetch_buttons, |d| {
+                            d.child(div().flex_1()).child(
+                                h_flex()
+                                    .gap_1()
+                                    .child(
+                                        button("fetch-next")
+                                            .debug_selector(|| "fetch-next".into())
+                                            .ghost()
+                                            .xsmall()
+                                            .label(format!("Fetch next {}", fmt_count(PAGE_SIZE as u64)))
+                                            .tooltip("Load the next rows of this query (scrolling to the end does it too)")
+                                            .on_click(cx.listener(|this, _, w, cx| {
+                                                this.fetch_next(w, cx)
+                                            })),
+                                    )
+                                    .child(
+                                        button("fetch-all")
+                                            .debug_selector(|| "fetch-all".into())
+                                            .ghost()
+                                            .xsmall()
+                                            .label("Fetch all")
+                                            .tooltip(format!(
+                                                "Load the rest of the rows, up to {} in the grid",
+                                                fmt_count(FETCH_LIMIT as u64)
+                                            ))
+                                            .on_click(cx.listener(|this, _, w, cx| {
+                                                this.fetch_all(w, cx)
+                                            })),
+                                    ),
+                            )
+                        }),
                 )
             })
     }

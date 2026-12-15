@@ -14,6 +14,7 @@ mysql = ["dep:mysql_async"]
 
 [dependencies]
 olv-core.workspace = true
+olv-sql.workspace = true
 async-trait.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

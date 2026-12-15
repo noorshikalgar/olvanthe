@@ -3143,3 +3143,286 @@ fn tooltips_stay_quiet_while_a_menu_is_open(cx: &mut TestAppContext) {
     f.cx.update(|_, _| {}); // releases happen when effects flush
     assert!(!menu_open(), "a menu dropped without a dismiss is closed too");
 }
+
+/// Export saves the rows in the grid, from memory: what you see is what
+/// you get, even when the table has changed since (nothing is run again).
+#[gpui::test]
+fn export_saves_the_loaded_rows_without_running_again(cx: &mut TestAppContext) {
+    use super::ExportKind;
+    let mut f = setup(cx, Environment::Local);
+    set_sql(&mut f, "select id, name from items order by id;");
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "rows", finished);
+    f.ws.read_with(&f.cx, |w, _| assert!(!w.result_is_partial(), "all rows came"));
+    {
+        let conn = rusqlite::Connection::open(&f.db).unwrap();
+        conn.execute("delete from items where id = 1", []).unwrap();
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("loaded.csv");
+    let path = out.clone();
+    f.ws.update(&mut f.cx, |w, cx| w.start_loaded_export(ExportKind::Csv, path, cx));
+    wait(&mut f, "export", export_done);
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        "id,name\r\n1,a\r\n2,b\r\n3,c\r\n",
+        "the grid's rows, not the table's rows now"
+    );
+    assert!(!dir.path().join("loaded.csv.part").exists());
+
+    // JSON and SQL come out the same way as the streamed export.
+    let sql_out = dir.path().join("loaded.sql");
+    let path = sql_out.clone();
+    f.ws.update(&mut f.cx, |w, cx| w.start_loaded_export(ExportKind::Sql, path, cx));
+    wait(&mut f, "sql export", export_done);
+    assert!(std::fs::read_to_string(&sql_out)
+        .unwrap()
+        .starts_with("INSERT INTO items (id, name) VALUES (1, 'a');\n"));
+}
+
+/// A cancelled run keeps its rows, counts as partial (so Export offers
+/// "All rows: runs the query again" too), and the loaded export saves
+/// exactly the rows on screen.
+#[gpui::test]
+fn export_after_cancel_saves_what_is_shown(cx: &mut TestAppContext) {
+    use super::ExportKind;
+    let mut f = setup(cx, Environment::Local);
+    set_sql(
+        &mut f,
+        "with recursive c(x) as (select 1 union all select x + 1 from c where x < 2000000000) select x from c;",
+    );
+    click(&mut f, "run");
+    for _ in 0..200 {
+        if rows(&f) > 0 {
+            break;
+        }
+        f.cx.executor().advance_clock(crate::io::TICK);
+        f.cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    click(&mut f, "cancel");
+    wait(&mut f, "stopped", finished);
+    let shown = rows(&f);
+    assert!(shown > 0);
+    f.ws.read_with(&f.cx, |w, _| assert!(w.result_is_partial()));
+
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("shown.csv");
+    let path = out.clone();
+    f.ws.update(&mut f.cx, |w, cx| w.start_loaded_export(ExportKind::Csv, path, cx));
+    wait(&mut f, "export", export_done);
+    let lines = std::fs::read_to_string(&out).unwrap().lines().count();
+    assert_eq!(lines, shown + 1, "header plus exactly the rows shown");
+}
+
+// ---- paging ---------------------------------------------------------------------------
+
+/// A server with 1,234 rows that pages like the Postgres cursor does.
+struct Pager {
+    total: usize,
+    next: usize,
+    open: bool,
+    log: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl Pager {
+    fn send(&mut self, n: usize, sink: &mut dyn olv_drivers::ResultSink) -> olv_drivers::Summary {
+        let end = (self.next + n).min(self.total);
+        let rows: Vec<Vec<olv_drivers::Value>> = (self.next..end)
+            .map(|i| vec![olv_drivers::Value::Int(i as i64 + 1)])
+            .collect();
+        let got = rows.len() as u64;
+        for chunk in rows.chunks(500) {
+            sink.rows(chunk.to_vec());
+        }
+        self.next = end;
+        self.open = end < self.total;
+        olv_drivers::Summary {
+            rows: got,
+            more: self.open,
+            ..Default::default()
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl olv_drivers::Session for Pager {
+    fn capabilities(&self) -> olv_drivers::Capabilities {
+        olv_drivers::Capabilities { transactions: true, cancel: true, explain: false, schemas: false }
+    }
+    async fn execute(
+        &mut self,
+        sql: &str,
+        sink: &mut dyn olv_drivers::ResultSink,
+    ) -> Result<olv_drivers::Summary, olv_drivers::DriverError> {
+        self.open = false;
+        self.log.lock().unwrap().push(format!("execute {sql}"));
+        sink.columns(vec![olv_drivers::Column::new("n", "int4")]);
+        Ok(olv_drivers::Summary { rows: 0, ..Default::default() })
+    }
+    async fn execute_paged(
+        &mut self,
+        sql: &str,
+        page: usize,
+        sink: &mut dyn olv_drivers::ResultSink,
+    ) -> Result<olv_drivers::Summary, olv_drivers::DriverError> {
+        self.log.lock().unwrap().push(format!("paged {sql}"));
+        self.next = 0;
+        sink.columns(vec![olv_drivers::Column::new("n", "int4")]);
+        Ok(self.send(page, sink))
+    }
+    async fn fetch_more(
+        &mut self,
+        n: usize,
+        sink: &mut dyn olv_drivers::ResultSink,
+    ) -> Result<olv_drivers::Summary, olv_drivers::DriverError> {
+        assert!(self.open, "fetch after close");
+        self.log.lock().unwrap().push(format!("fetch {n}"));
+        Ok(self.send(n, sink))
+    }
+    async fn close_paged(&mut self) -> Result<(), olv_drivers::DriverError> {
+        if self.open {
+            self.log.lock().unwrap().push("close".into());
+        }
+        self.open = false;
+        Ok(())
+    }
+    fn cancel_handle(&self) -> olv_drivers::CancelHandle {
+        olv_drivers::CancelHandle::new(|| {})
+    }
+    async fn begin(&mut self) -> Result<(), olv_drivers::DriverError> { Ok(()) }
+    async fn commit(&mut self) -> Result<(), olv_drivers::DriverError> { Ok(()) }
+    async fn rollback(&mut self) -> Result<(), olv_drivers::DriverError> { Ok(()) }
+    async fn list_tables(&mut self) -> Result<Vec<olv_drivers::TableRef>, olv_drivers::DriverError> {
+        Ok(Vec::new())
+    }
+    async fn describe_table(
+        &mut self,
+        _: &olv_drivers::TableRef,
+    ) -> Result<olv_drivers::TableDetail, olv_drivers::DriverError> {
+        Ok(Default::default())
+    }
+    async fn list_columns(&mut self) -> Result<Vec<olv_drivers::ColumnRef>, olv_drivers::DriverError> {
+        Ok(Vec::new())
+    }
+    async fn server_version(&mut self) -> Result<String, olv_drivers::DriverError> {
+        Ok("pager".into())
+    }
+}
+
+/// Puts a paging server behind the connected tab; returns its call log.
+fn use_pager(f: &mut Fixture) -> Arc<std::sync::Mutex<Vec<String>>> {
+    wait(f, "connected", |w| matches!(w.doc.conn, ConnState::Connected { .. }));
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let pager = Pager { total: 1234, next: 0, open: false, log: log.clone() };
+    let session = f.ws.read_with(&f.cx, |w, _| match &w.doc.conn {
+        ConnState::Connected { session, .. } => session.clone(),
+        _ => unreachable!(),
+    });
+    *session.blocking_lock() = Box::new(pager);
+    log
+}
+
+fn idle(w: &Workspace) -> bool {
+    !matches!(w.doc.run, RunState::Running { .. })
+}
+
+/// A read shows its first page and stops there; the footer says more
+/// waits and offers Fetch next / Fetch all; scrolling near the end loads
+/// the next page; Fetch all loads the rest; Export knows it was partial.
+#[gpui::test]
+fn reads_come_a_page_at_a_time(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let log = use_pager(&mut f);
+    set_sql(&mut f, "select n from big;");
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "first page", |w| idle(w) && w.doc.more);
+    assert_eq!(rows(&f), super::PAGE_SIZE);
+    f.ws.read_with(&f.cx, |w, cx| {
+        assert!(w.can_fetch_more(cx));
+        assert!(w.result_is_partial(), "Export offers all rows too");
+        assert!(w.doc.table.read(cx).delegate().has_more, "scrolling can load more");
+    });
+
+    // Fetch next: one more page.
+    click(&mut f, "fetch-next");
+    wait(&mut f, "second page", |w| matches!(&w.doc.run, RunState::Done(s) if s.rows == 1000));
+    assert_eq!(rows(&f), 1000);
+
+    // Scrolling near the end asks the grid for more: same as Fetch next.
+    f.cx.update(|window, cx| {
+        let table = f.ws.read(cx).doc.table.clone();
+        table.update(cx, |t, cx| {
+            use gpui_kit::component::table::TableDelegate;
+            t.delegate_mut().load_more(window, cx)
+        });
+    });
+    wait(&mut f, "the rest", |w| idle(w) && !w.doc.more);
+    assert_eq!(rows(&f), 1234, "the last page ends it");
+    f.ws.read_with(&f.cx, |w, cx| {
+        assert!(!w.can_fetch_more(cx));
+        assert!(!w.result_is_partial(), "everything is loaded");
+        match &w.doc.run {
+            RunState::Done(s) => assert_eq!(s.rows, 1234, "the footer counts all rows"),
+            _ => panic!("not done"),
+        }
+    });
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec!["paged select n from big", "fetch 500", "fetch 500"]
+    );
+
+    // Fetch all takes the rest in one go.
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "first page again", |w| idle(w) && w.doc.more);
+    click(&mut f, "fetch-all");
+    wait(&mut f, "all", |w| idle(w) && !w.doc.more);
+    assert_eq!(rows(&f), 1234);
+    assert_eq!(log.lock().unwrap().last().unwrap(), &format!("fetch {}", 200_000 - 500));
+}
+
+/// A paused query is closed by itself after ten idle minutes (a new run,
+/// commit or rollback close it in the session); the rows on screen stay.
+#[gpui::test]
+fn a_paused_query_is_closed_when_left(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let log = use_pager(&mut f);
+    set_sql(&mut f, "select n from big;");
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "first page", |w| idle(w) && w.doc.more);
+
+    // Ten idle minutes: closed, with a word in Messages.
+    f.cx.executor().advance_clock(super::PAGE_IDLE + Duration::from_secs(1));
+    wait(&mut f, "closed", |w| !w.doc.more);
+    f.cx.run_until_parked();
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(rows(&f), super::PAGE_SIZE, "the rows shown stay");
+    assert!(log.lock().unwrap().contains(&"close".to_string()));
+    f.ws.read_with(&f.cx, |w, cx| {
+        assert!(!w.can_fetch_more(cx));
+        assert!(!w.doc.table.read(cx).delegate().has_more);
+        assert!(w.doc.messages.iter().any(|m| m.text.contains("10 minutes")));
+    });
+
+    // Fetching keeps it alive: a page resets the clock.
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "first page", |w| idle(w) && w.doc.more);
+    f.cx.executor().advance_clock(super::PAGE_IDLE / 2);
+    click(&mut f, "fetch-next");
+    wait(&mut f, "page", |w| matches!(&w.doc.run, RunState::Done(s) if s.rows == 1000));
+    f.cx.executor().advance_clock(super::PAGE_IDLE / 2 + Duration::from_secs(5));
+    f.cx.run_until_parked();
+    f.ws.read_with(&f.cx, |w, _| assert!(w.doc.more, "still open: the clock restarted"));
+}
+
+/// The workspace menu scrolls to the one in use only when it would be out
+/// of sight: scrolling a short list made the menu jump up after opening.
+#[test]
+fn workspace_menu_scrolls_only_for_a_hidden_row() {
+    use super::workspaces_ui::below_fold;
+    assert!(!below_fold(0, 450.));
+    assert!(!below_fold(5, 450.), "a short list opens still");
+    assert!(below_fold(30, 450.), "row 31 needs the scroll");
+    assert!(below_fold(8, 300.), "a small window scrolls sooner");
+}
