@@ -919,7 +919,9 @@ mod tests {
         )
         .await
         .expect("connect must give up on its own");
-        let e = r.err().expect("no server, no session");
+        let Err(e) = r else {
+            panic!("no server, no session")
+        };
         assert_eq!(e.kind, ErrorKind::Connect);
         assert!(e.message.contains("did not answer"), "{}", e.message);
         assert!(t.elapsed() < Duration::from_secs(5));
