@@ -1255,7 +1255,7 @@ fn tree_opens_a_table_to_its_columns(cx: &mut TestAppContext) {
     f.cx.update(|window, cx| {
         f.ws.update(cx, |w, cx| w.toggle_table(items.clone(), window, cx))
     });
-    f.ws.read_with(&f.cx, |w, _| assert!(w.doc.expanded.is_empty()));
+    f.ws.read_with(&f.cx, |w, _| assert!(w.doc.open_tables.is_empty()));
 }
 
 // ---- query history ---------------------------------------------------------------
@@ -1982,6 +1982,7 @@ fn open_sql_editor_from_the_tree_opens_a_new_tab(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
     add_sqlite(&mut f, "warehouse");
     let first_sql = editor_text(&f);
+    click(&mut f, "conn-switcher");
     right_click(&mut f, "conn-warehouse");
     f.cx.simulate_keystrokes("down enter");
     wait(&mut f, "warehouse connected", |w| {
@@ -2012,12 +2013,14 @@ fn open_sql_editor_from_the_tree_opens_a_new_tab(cx: &mut TestAppContext) {
 fn clicking_a_connection_goes_to_its_tab(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
     add_sqlite(&mut f, "warehouse");
+    click(&mut f, "conn-switcher");
     click(&mut f, "conn-warehouse");
     wait(&mut f, "warehouse tab", |w| {
         matches!(w.doc.conn, ConnState::Connected { .. }) && w.query_docs().count() == 2
     });
     assert_eq!(front_connection(&f).as_deref(), Some("warehouse"));
 
+    click(&mut f, "conn-switcher");
     click(&mut f, "conn-test-db");
     f.ws.read_with(&f.cx, |w, _| {
         assert_eq!(w.query_docs().count(), 2, "no third tab");
@@ -2026,6 +2029,7 @@ fn clicking_a_connection_goes_to_its_tab(cx: &mut TestAppContext) {
 
     // A blank tab is simply used.
     f.cx.simulate_keystrokes("ctrl-t");
+    click(&mut f, "conn-switcher");
     click(&mut f, "conn-warehouse");
     f.ws.read_with(&f.cx, |w, _| assert_eq!(w.query_docs().count(), 3));
     assert_eq!(
@@ -2297,7 +2301,8 @@ fn history_row_opens_and_run_again_runs(cx: &mut TestAppContext) {
 #[gpui::test]
 fn plus_in_the_tree_opens_the_dialog(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
-    click(&mut f, "new-conn");
+    click(&mut f, "conn-switcher");
+    click(&mut f, "switcher-new");
     assert!(on_screen(&mut f, "form-save"));
     click(&mut f, "form-cancel");
     assert!(!on_screen(&mut f, "form-save"));
@@ -2388,6 +2393,7 @@ fn connections_can_be_edited_in_place(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
     let id = f.ws.read_with(&f.cx, |w, _| w.doc.active.unwrap());
     let before = connection_count(&f);
+    click(&mut f, "conn-switcher");
     right_click(&mut f, "conn-test-db");
     // Last two items: Edit…, Delete….
     f.cx.simulate_keystrokes("up up enter");
@@ -2505,4 +2511,170 @@ fn buttons_show_the_hand_unless_disabled() {
     );
     let mut off = super::button("y").off(true);
     assert_eq!(off.style().mouse_cursor, Some(gpui::CursorStyle::Arrow));
+}
+
+// ---- switcher and schema tree (design B, 2026-12-15) ------------------------
+
+/// The card opens the switcher; typing narrows it, arrows move, Enter opens
+/// the highlighted connection, Esc closes without changing anything.
+#[gpui::test]
+fn the_switcher_finds_and_opens_a_connection(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    add_sqlite(&mut f, "warehouse");
+    add_sqlite(&mut f, "archive");
+    click(&mut f, "conn-switcher");
+    assert!(on_screen(&mut f, "switcher"));
+    // Starts on the connection in use.
+    let at = f.ws.read_with(&f.cx, |w, cx| {
+        let items = w.switcher_items(cx);
+        items[w.switcher.as_ref().unwrap().highlight].name.clone()
+    });
+    assert_eq!(at, "test-db");
+    f.cx.simulate_keystrokes("escape");
+    assert!(!on_screen(&mut f, "switcher"));
+    assert_eq!(front_connection(&f).as_deref(), Some("test-db"));
+
+    click(&mut f, "conn-switcher");
+    f.cx.simulate_input("ware");
+    f.cx.run_until_parked();
+    let names = f.ws.read_with(&f.cx, |w, cx| {
+        w.switcher_items(cx)
+            .iter()
+            .map(|c| c.name.clone())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(names, ["warehouse"]);
+    f.cx.simulate_keystrokes("enter");
+    wait(&mut f, "warehouse open", |w| {
+        w.switcher.is_none()
+            && w.active_config().is_some_and(|c| c.name == "warehouse")
+            && matches!(w.doc.conn, ConnState::Connected { .. })
+    });
+}
+
+fn items_table(f: &Fixture) -> olv_drivers::TableRef {
+    f.ws.read_with(&f.cx, |w, _| {
+        w.doc
+            .tables
+            .iter()
+            .find(|t| t.name == "items")
+            .cloned()
+            .unwrap()
+    })
+}
+
+/// A click on a table selects it and runs nothing; the chevron opens it to
+/// its columns; a double-click on a column puts its name at the caret.
+#[gpui::test]
+fn clicking_the_tree_never_runs_sql(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    wait(&mut f, "tables", |w| !w.doc.tables.is_empty());
+    let before = editor_text(&f);
+    let runs = f.ws.read_with(&f.cx, |w, _| w.doc.log.len());
+    click(&mut f, "tbl-items");
+    f.cx.run_until_parked();
+    f.ws.read_with(&f.cx, |w, _| {
+        assert_eq!(w.doc.log.len(), runs, "a click ran SQL");
+        assert_eq!(w.doc.selected_table, Some((None, "items".to_string())));
+        assert!(w.doc.open_tables.is_empty(), "a click does not open it");
+    });
+    assert_eq!(editor_text(&f), before);
+
+    click(&mut f, "tbl-open-items");
+    wait(&mut f, "columns", |w| detail_columns(w).is_some());
+    assert!(on_screen(&mut f, "col-items-name"));
+    // Double-click the column: its name goes in at the caret.
+    let b = f.cx.debug_bounds("col-items-name").unwrap();
+    f.cx.simulate_event(gpui::MouseDownEvent {
+        position: b.center(),
+        button: gpui::MouseButton::Left,
+        modifiers: gpui::Modifiers::none(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    f.cx.simulate_event(gpui::MouseUpEvent {
+        position: b.center(),
+        button: gpui::MouseButton::Left,
+        modifiers: gpui::Modifiers::none(),
+        click_count: 2,
+    });
+    f.cx.run_until_parked();
+    assert!(editor_text(&f).contains("name"), "{}", editor_text(&f));
+    assert_eq!(editor_text(&f).len(), before.len() + "name".len());
+    f.ws.read_with(&f.cx, |w, _| assert_eq!(w.doc.log.len(), runs));
+}
+
+/// The filter narrows the tables and says "n of m"; Esc clears it.
+#[gpui::test]
+fn the_tree_filter_narrows_and_clears(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let conn = rusqlite::Connection::open(&f.db).unwrap();
+    conn.execute_batch("create table orders (id integer primary key);")
+        .unwrap();
+    drop(conn);
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.refresh_tables(window, cx)));
+    wait(&mut f, "two tables", |w| w.doc.tables.len() == 2);
+    assert!(on_screen(&mut f, "tbl-items"));
+    click(&mut f, "schema-filter");
+    f.cx.simulate_input("ord");
+    f.cx.run_until_parked();
+    assert!(!on_screen(&mut f, "tbl-items"));
+    assert!(on_screen(&mut f, "tbl-orders"));
+    f.cx.simulate_keystrokes("escape");
+    f.cx.run_until_parked();
+    assert!(on_screen(&mut f, "tbl-items"));
+    let text =
+        f.ws.read_with(&f.cx, |w, cx| w.schema_filter.read(cx).value().to_string());
+    assert_eq!(text, "");
+}
+
+/// Generate SQL writes a statement at the caret (loading the columns first
+/// if needed) and never runs it.
+#[gpui::test]
+fn generate_sql_writes_and_does_not_run(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    wait(&mut f, "tables", |w| !w.doc.tables.is_empty());
+    set_sql(&mut f, "");
+    let runs = f.ws.read_with(&f.cx, |w, _| w.doc.log.len());
+    let items = items_table(&f);
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| {
+        ws.update(cx, |w, cx| {
+            w.generate(items.clone(), super::sidebar::Generate::Update, window, cx)
+        })
+    });
+    wait(&mut f, "written", |w| w.doc.pending_generate.is_none());
+    f.cx.run_until_parked();
+    assert_eq!(
+        editor_text(&f),
+        "update items\nset name = /* name text */\nwhere id = /* id integer */;"
+    );
+    f.ws.read_with(&f.cx, |w, _| assert_eq!(w.doc.log.len(), runs));
+}
+
+#[test]
+fn generated_statements_name_every_column() {
+    use super::sidebar::{generate_sql, Generate};
+    let col = |name: &str, ty: &str, pk: bool| olv_drivers::ColumnInfo {
+        name: name.into(),
+        data_type: ty.into(),
+        nullable: !pk,
+        default: None,
+        primary_key: pk,
+    };
+    let cols = [col("id", "INTEGER", true), col("Label", "text", false)];
+    let q = |n: &str| olv_sql::quote_ident(n, olv_sql::QuoteStyle::Double);
+    assert_eq!(
+        generate_sql(Generate::Select, "t", &cols, q),
+        "select id, \"Label\"\nfrom t\nlimit 100;"
+    );
+    assert_eq!(
+        generate_sql(Generate::Insert, "t", &cols, q),
+        "insert into t (id, \"Label\")\nvalues (/* id integer */, /* Label text */);"
+    );
+    assert_eq!(
+        generate_sql(Generate::Delete, "t", &cols[1..], q),
+        "delete from t\nwhere /* condition */;"
+    );
 }

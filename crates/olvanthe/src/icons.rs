@@ -27,7 +27,6 @@ icons! {
     chevron_right => "chevron-right",
     chevron_up => "chevron-up",
     key => "key-round",
-    index => "list-tree",
     link => "link",
     table => "table-2",
     view => "eye",
@@ -71,4 +70,7 @@ icons! {
     edit => "pencil",
     delete => "trash",
     arrow_right => "arrow-right",
+    switcher => "chevrons-up-down",
+    generate => "wand-sparkles",
+    insert => "text-cursor-input",
 }

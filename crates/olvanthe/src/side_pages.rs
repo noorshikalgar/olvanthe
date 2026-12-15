@@ -248,7 +248,13 @@ impl Workspace {
                     false,
                 )
                 .debug_selector(move || format!("term-host-{name}"))
-                .on_click(cx.listener(move |this, _, w, cx| this.open_ssh_terminal(id, w, cx))),
+                .on_click(cx.listener(move |this, _, w, cx| this.open_ssh_terminal(id, w, cx)))
+                // Edit and delete live here now that hosts left the tree.
+                .context_menu(super::connection_menu(
+                    cx.entity().downgrade(),
+                    id,
+                    true,
+                )),
             );
         }
 

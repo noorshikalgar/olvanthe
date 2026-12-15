@@ -24,8 +24,7 @@ use olv_core::{
     CommitMode, ConnectionConfig, ConnectionStore, Engine, Environment, KeyringSecrets, SecretStore,
 };
 use olv_drivers::{
-    CancelHandle, Column, DriverError, ErrorKind, ResultSink, Session, Summary, TableKind,
-    TableRef, Value,
+    CancelHandle, Column, DriverError, ErrorKind, ResultSink, Session, Summary, TableRef, Value,
 };
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
@@ -202,8 +201,17 @@ pub(crate) struct Doc {
     active: Option<Uuid>,
     conn: ConnState,
     tables: Vec<TableRef>,
-    /// Tables opened in the tree, keyed by (schema, name); loaded on demand.
+    /// Columns, indexes and keys of tables looked at, keyed by (schema,
+    /// name); loaded on demand and reloaded after DDL.
     expanded: HashMap<TableKey, Detail>,
+    /// Tables open in the tree (their columns show under them).
+    open_tables: std::collections::HashSet<TableKey>,
+    /// The table last clicked in the tree.
+    selected_table: Option<TableKey>,
+    /// Tree groups flipped from their default (Tables open, the rest closed).
+    groups_open: std::collections::HashSet<String>,
+    /// "Generate SQL" waiting for this table's columns.
+    pending_generate: Option<(TableKey, sidebar::Generate)>,
     /// Tables and columns for autocomplete; shared with the editor's provider.
     schema: crate::completion::SharedSchema,
     editor: Entity<EditorState>,
@@ -307,6 +315,11 @@ pub struct Workspace {
     tunnel_form: Option<pages::TunnelForm>,
     /// "Delete …?" waiting for an answer.
     pub(crate) confirm: Option<ConfirmDialog>,
+    /// The connection switcher's list, while open.
+    switcher: Option<sidebar::Switcher>,
+    /// Narrows the schema tree to matching tables.
+    schema_filter: Entity<InputState>,
+    _schema_filter_changes: Subscription,
     /// Main-area tabs: the SQL tab first, then terminals.
     tabs: Vec<MainTab>,
     /// Open SSH sessions, shared by terminal tabs and tunnels.
@@ -670,6 +683,12 @@ impl Workspace {
     ) -> Self {
         let doc = Self::new_doc("Query 1".into(), DEMO_SQL, window, cx);
         let first = doc.id();
+        let schema_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter tables"));
+        let schema_filter_changes = cx.subscribe(&schema_filter, |_, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        });
         let focus = cx.focus_handle();
 
         let mut this = Self {
@@ -690,6 +709,9 @@ impl Workspace {
             tunnel_runs: HashMap::new(),
             tunnel_form: None,
             confirm: None,
+            switcher: None,
+            schema_filter: schema_filter.clone(),
+            _schema_filter_changes: schema_filter_changes,
             tabs: vec![MainTab::Query(first)],
             reveal: None,
             reveal_task: None,
@@ -879,6 +901,10 @@ impl Workspace {
             conn: ConnState::Disconnected,
             tables: Vec::new(),
             expanded: HashMap::new(),
+            open_tables: Default::default(),
+            selected_table: None,
+            groups_open: Default::default(),
+            pending_generate: None,
             schema,
             editor,
             table,
@@ -1052,6 +1078,8 @@ impl Workspace {
         self.doc.conn = ConnState::Connecting;
         self.doc.tables.clear();
         self.doc.expanded.clear();
+        self.doc.open_tables.clear();
+        self.doc.selected_table = None;
         *self.doc.schema.borrow_mut() = Default::default();
         self.doc.commit_mode = config.commit_mode();
         let secrets = self.secrets.clone();
@@ -1166,6 +1194,7 @@ impl Workspace {
                                 Some(t) => this.load_detail(t, window, cx),
                                 None => {
                                     this.doc.expanded.remove(&key);
+                                    this.doc.open_tables.remove(&key);
                                 }
                             }
                         }
@@ -2257,9 +2286,12 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let key = table_key(&table);
-        if self.doc.expanded.remove(&key).is_none() {
-            self.doc.expanded.insert(key, Detail::Loading);
-            self.load_detail(table, window, cx);
+        if !self.doc.open_tables.remove(&key) {
+            self.doc.open_tables.insert(key.clone());
+            if let std::collections::hash_map::Entry::Vacant(e) = self.doc.expanded.entry(key) {
+                e.insert(Detail::Loading);
+                self.load_detail(table, window, cx);
+            }
         }
         cx.notify();
     }
@@ -2279,11 +2311,12 @@ impl Workspace {
                 Ok(Err(e)) => Detail::Failed(e.message),
                 Err(e) => Detail::Failed(e.to_string()),
             };
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 let _ = this.in_doc(doc_id, |this| {
-                    // Only if the user has not closed it meanwhile.
+                    // Only if the connection was not reset meanwhile.
                     if let Some(slot) = this.doc.expanded.get_mut(&key) {
                         *slot = detail;
+                        this.detail_arrived(&key, window, cx);
                         cx.notify();
                     }
                 });
@@ -3776,152 +3809,6 @@ pub(crate) enum Detail {
     Failed(String),
 }
 
-/// Columns, then indexes, then foreign keys, indented under the table.
-fn render_detail(qualified: &str, detail: &Detail) -> Div {
-    let body = v_flex().pl_8().pr_2().pb_1();
-    let d = match detail {
-        Detail::Loading => return body.child(div().h(px(26.)).child(small_text("Loading…"))),
-        Detail::Failed(msg) => {
-            return body.child(
-                h_flex()
-                    .gap_2()
-                    .py_1()
-                    .text_color(colors::warn())
-                    .child(icons::warning().size(px(13.)))
-                    .child(
-                        div()
-                            .text_size(px(ts::SMALL))
-                            .child(format!("Could not load: {msg}")),
-                    ),
-            );
-        }
-        Detail::Ready(d) => d,
-    };
-    // One line per item: icon, name, then the quieter facts. The full text
-    // is in the tooltip when the panel is narrow.
-    let line = |id: String, icon: Option<Icon>, accent: bool, name: String, facts: Vec<String>| {
-        let tip = if facts.is_empty() {
-            name.clone()
-        } else {
-            format!("{name}: {}", facts.join(", "))
-        };
-        h_flex()
-            .id(SharedString::from(id))
-            .h(px(26.))
-            .gap_2()
-            .child(
-                div()
-                    .w(px(13.))
-                    .flex_shrink_0()
-                    .text_color(if accent {
-                        colors::accent()
-                    } else {
-                        colors::text_muted()
-                    })
-                    .when_some(icon, |d, i| d.child(i.size(px(13.)))),
-            )
-            .child(div().flex_shrink_0().max_w(px(170.)).truncate().child(name))
-            .child(
-                h_flex()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .gap_2()
-                    .text_color(colors::text_muted())
-                    .children(facts.into_iter().enumerate().map(|(i, f)| {
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .when(i == 0, |d| d.font_family(crate::fonts::mono()))
-                            .child(f)
-                    })),
-            )
-            .tooltip(move |window, cx| {
-                gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-            })
-    };
-    let heading = |text: &'static str| {
-        div()
-            .pt_2()
-            .pb_1()
-            .text_size(px(ts::SMALL))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(colors::text_muted())
-            .child(text)
-    };
-
-    let mut body = body;
-    if d.columns.is_empty() {
-        body = body.child(div().h(px(26.)).child(small_text("No columns.")));
-    }
-    for c in &d.columns {
-        let mut facts = vec![c.data_type.to_lowercase()];
-        if !c.nullable && !c.primary_key {
-            facts.push("not null".into());
-        }
-        if let Some(def) = &c.default {
-            facts.push(format!("default {def}"));
-        }
-        body = body.child(line(
-            format!("col-{qualified}-{}", c.name),
-            c.primary_key.then(icons::key),
-            true,
-            c.name.clone(),
-            facts,
-        ));
-    }
-    if !d.indexes.is_empty() {
-        body = body.child(heading("Indexes"));
-        for i in &d.indexes {
-            // Engines name the primary key's index after it; say it once.
-            let named_kind = i.name.eq_ignore_ascii_case("primary key")
-                || i.name.eq_ignore_ascii_case("primary");
-            let kind = if i.primary && named_kind {
-                ""
-            } else if i.primary {
-                "primary key"
-            } else if i.unique {
-                "unique"
-            } else {
-                ""
-            };
-            let cols = format!("({})", i.columns.join(", "));
-            body = body.child(line(
-                format!("idx-{qualified}-{}", i.name),
-                Some(icons::index()),
-                false,
-                i.name.clone(),
-                if kind.is_empty() {
-                    vec![cols]
-                } else {
-                    vec![cols, kind.into()]
-                },
-            ));
-        }
-    }
-    if !d.foreign_keys.is_empty() {
-        body = body.child(heading("Foreign keys"));
-        for f in &d.foreign_keys {
-            let target = match &f.ref_schema {
-                Some(s) if s != "public" => format!("{s}.{}", f.ref_table),
-                _ => f.ref_table.clone(),
-            };
-            let cols = if f.ref_columns.is_empty() {
-                String::new()
-            } else {
-                format!("({})", f.ref_columns.join(", "))
-            };
-            body = body.child(line(
-                format!("fk-{qualified}-{}", f.name),
-                Some(icons::link()),
-                false,
-                f.columns.join(", "),
-                vec![format!("→ {target}{cols}")],
-            ));
-        }
-    }
-    body
-}
-
 /// The connection dialog's height, the same for every kind so switching
 /// kinds does not make it jump. The longest form scrolls inside.
 const CONN_DIALOG_H: f32 = 740.;
@@ -4290,247 +4177,6 @@ impl Workspace {
                     true,
                 )
                 .on_click(cx.listener(|this, _, _, cx| this.show_page(SideView::Settings, cx))),
-            )
-    }
-
-    fn render_side_panel(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut list = v_flex().px_2();
-        for env in [
-            Environment::Prod,
-            Environment::Staging,
-            Environment::Dev,
-            Environment::Local,
-        ] {
-            let conns: Vec<&ConnectionConfig> = self
-                .store
-                .all()
-                .iter()
-                .filter(|c| c.environment == env)
-                .collect();
-            if conns.is_empty() {
-                continue;
-            }
-            list = list.child(
-                h_flex()
-                    .h(px(26.))
-                    .px_2()
-                    .mt_1()
-                    .text_size(px(ts::SMALL))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .gap_2()
-                    .text_color(colors::text_muted())
-                    .child(icons::chevron_down().size(px(12.)))
-                    .child(env.label()),
-            );
-            for c in conns {
-                let id = c.id;
-                // `active`: the SQL tab in front uses it. `connected`: some tab does.
-                let active = self.doc.active == Some(id) && self.front_is_query();
-                let connected = self.is_open(id);
-                let connecting = active && matches!(self.doc.conn, ConnState::Connecting);
-                list = list.child(
-                    h_flex()
-                        .id(SharedString::from(format!("conn-{id}")))
-                        .debug_selector({
-                            let name = c.name.clone();
-                            move || format!("conn-{name}")
-                        })
-                        .h(px(32.))
-                        .pl(px(28.))
-                        .pr_2()
-                        .gap_2()
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .text_size(px(ts::BODY))
-                        .when(active, |d| d.bg(colors::accent_soft()))
-                        .hover(|d| d.bg(colors::bg_elevated()))
-                        .border_1()
-                        .border_color(if self.reveal == Some(id) {
-                            colors::accent()
-                        } else {
-                            gpui_kit::transparent_black().into()
-                        })
-                        .child(env_dot(c.environment, connected))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .when(active || connected, |d| d.font_weight(FontWeight::SEMIBOLD))
-                                .child(c.name.clone()),
-                        )
-                        // The engine in words, quiet, where the eye ends the row.
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(ts::SMALL))
-                                .text_color(colors::text_muted())
-                                .child(if connecting {
-                                    "connecting…"
-                                } else {
-                                    engine_short(c.engine)
-                                }),
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_connection(id, window, cx)
-                        }))
-                        .context_menu(connection_menu(
-                            cx.entity().downgrade(),
-                            id,
-                            c.engine == Engine::Ssh,
-                        )),
-                );
-            }
-        }
-
-        let mut schema = v_flex().px_2().text_size(px(ts::SMALL));
-        if self.active_config().is_some() && matches!(self.doc.conn, ConnState::Connected { .. }) {
-            let (style, current_db) = match self.active_config() {
-                Some(c) if c.engine == Engine::Mysql => {
-                    (olv_sql::QuoteStyle::Backtick, c.database.clone())
-                }
-                _ => (olv_sql::QuoteStyle::Double, None),
-            };
-            for t in &self.doc.tables {
-                // Catalog names are data: quote them, never paste them raw.
-                let name = olv_sql::quote_ident(&t.name, style);
-                let qualified = match &t.schema {
-                    Some(s) if s != "public" && s != "main" && Some(s) != current_db.as_ref() => {
-                        format!("{}.{name}", olv_sql::quote_ident(s, style))
-                    }
-                    _ => name,
-                };
-                let sql = format!("select * from {qualified} limit 100;");
-                let detail = self.doc.expanded.get(&table_key(t));
-                let toggle = t.clone();
-                schema = schema.child(
-                    h_flex()
-                        .id(SharedString::from(format!("tbl-{qualified}")))
-                        .h(px(32.))
-                        .pl_2()
-                        .pr_2()
-                        .gap_1()
-                        .rounded(px(4.))
-                        .cursor_pointer()
-                        .hover(|d| d.bg(colors::bg_elevated()))
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("tbl-open-{qualified}")))
-                                .size(px(20.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded(px(4.))
-                                .text_color(colors::text_muted())
-                                .hover(|d| d.bg(colors::bg_selected()).text_color(colors::text()))
-                                .child(
-                                    if detail.is_some() {
-                                        icons::chevron_down()
-                                    } else {
-                                        icons::chevron_right()
-                                    }
-                                    .size(px(14.)),
-                                )
-                                .tooltip(move |window, cx| {
-                                    gpui_kit::component::tooltip::Tooltip::new(
-                                        "Columns, keys and indexes",
-                                    )
-                                    .build(window, cx)
-                                })
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.toggle_table(toggle.clone(), window, cx)
-                                })),
-                        )
-                        .child(
-                            div().text_color(colors::text_muted()).child(
-                                if t.kind == TableKind::View {
-                                    icons::view()
-                                } else {
-                                    icons::table()
-                                }
-                                .size(px(13.)),
-                            ),
-                        )
-                        .child(div().pl_1().truncate().child(qualified.clone()))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.preview(sql.clone(), window, cx)
-                        })),
-                );
-                if let Some(detail) = detail {
-                    schema = schema.child(render_detail(&qualified, detail));
-                }
-            }
-            if self.doc.tables.is_empty() {
-                schema = schema.child(div().px_2().child(small_text("No tables yet.")));
-            }
-        }
-
-        v_flex()
-            .size_full()
-            .h_full()
-            .flex_shrink_0()
-            .child(
-                h_flex()
-                    .h(px(36.))
-                    .pl_4()
-                    .pr_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_size(px(ts::SMALL))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(colors::text_muted())
-                            .child("Connections"),
-                    )
-                    .child(
-                        button("new-conn")
-                            .debug_selector(|| "new-conn".into())
-                            .ghost()
-                            .small()
-                            .icon(icons::plus())
-                            .tooltip(format!("New connection ({}+N)", mod_key()))
-                            .on_click(
-                                cx.listener(|this, _, w, cx| this.open_form(&NewConnection, w, cx)),
-                            ),
-                    ),
-            )
-            .child(list)
-            .child(
-                v_flex()
-                    .mt_3()
-                    .flex_1()
-                    .min_h_0()
-                    .border_t_1()
-                    .border_color(colors::border())
-                    .child(
-                        h_flex()
-                            .h(px(36.))
-                            .px_4()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(px(ts::SMALL))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(colors::text_muted())
-                                    .child("Schema"),
-                            )
-                            .children(self.active_config().map(|c| {
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_size(px(ts::SMALL))
-                                    .text_color(colors::text_soft())
-                                    .child(c.name.clone())
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id("schema-scroll")
-                            .flex_1()
-                            .overflow_y_scroll()
-                            .child(schema),
-                    ),
             )
     }
 
@@ -5925,6 +5571,8 @@ impl Workspace {
                 this.doc.conn = ConnState::Disconnected;
                 this.doc.tables.clear();
                 this.doc.expanded.clear();
+                this.doc.open_tables.clear();
+                this.doc.selected_table = None;
                 *this.doc.schema.borrow_mut() = Default::default();
             });
         }
@@ -6731,6 +6379,8 @@ impl Workspace {
     /// click a red "Not connected").
     fn reveal_connection(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         self.show_side = true;
+        self.side_view = SideView::Connections;
+        self.open_switcher(window, cx);
         self.reveal = Some(id);
         self.reveal_task = Some(cx.spawn_in(window, async move |this, cx| {
             cx.background_executor().timer(REVEAL).await;
@@ -6907,9 +6557,9 @@ impl Render for Workspace {
                                                 SideView::History => {
                                                     self.render_history(cx).into_any_element()
                                                 }
-                                                SideView::Connections => self
-                                                    .render_side_panel(window, cx)
-                                                    .into_any_element(),
+                                                SideView::Connections => {
+                                                    self.render_db_page(cx).into_any_element()
+                                                }
                                                 SideView::Terminal => {
                                                     self.render_terminal_page(cx).into_any_element()
                                                 }
@@ -7029,6 +6679,9 @@ impl Render for Workspace {
 
 #[path = "side_pages.rs"]
 mod pages;
+
+#[path = "sidebar.rs"]
+mod sidebar;
 
 #[cfg(test)]
 #[path = "workspace_tests.rs"]

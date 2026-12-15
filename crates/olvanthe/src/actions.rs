@@ -104,7 +104,12 @@ pub fn bind_keys(cx: &mut App) {
 
     // The command palette: arrows pick, Enter runs, Esc closes; also while
     // typing in its search field (whose own bindings are deeper).
-    for ctx in ["CommandPalette", "CommandPalette > Input"] {
+    for ctx in [
+        "CommandPalette",
+        "CommandPalette > Input",
+        "Switcher",
+        "Switcher > Input",
+    ] {
         cx.bind_keys([
             KeyBinding::new("up", PaletteUp, Some(ctx)),
             KeyBinding::new("down", PaletteDown, Some(ctx)),
@@ -115,6 +120,12 @@ pub fn bind_keys(cx: &mut App) {
 
     // The connection dialog: Esc closes, Enter saves and connects, also
     // from inside its fields.
+    cx.bind_keys([KeyBinding::new(
+        "escape",
+        PaletteClose,
+        Some("SchemaFilter > Input"),
+    )]);
+
     for ctx in [
         "ConnectionDialog",
         "ConnectionDialog > Input",
