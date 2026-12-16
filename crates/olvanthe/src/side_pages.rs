@@ -208,9 +208,15 @@ impl Workspace {
             .filter(|c| c.engine == Engine::Ssh)
             .map(|c| {
                 // The address only when the name does not already say it.
+                // A host behind others shows its chain instead: its address
+                // is as seen from inside, and the row has room for one.
                 let target = c.display_target();
                 let plain = target.trim_end_matches(":22");
-                let detail = (!c.name.contains(plain)).then(|| SharedString::from(target));
+                let detail = match route_names(self.store.all(), c) {
+                    Some(r) => Some(format!("via {r}")),
+                    None => (!c.name.contains(plain)).then_some(target),
+                }
+                .map(SharedString::from);
                 (c.id, c.name.clone(), detail)
             })
             .collect();
@@ -640,12 +646,24 @@ impl Workspace {
             cx.notify();
             return;
         };
+        // The host may itself sit behind others (a jump chain).
+        let chain = match olv_core::ssh_route(self.store.all(), &host) {
+            Ok(mut r) => {
+                r.push(host);
+                r
+            }
+            Err(why) => {
+                self.tunnel_runs.insert(id, TunnelRun::Failed(why));
+                cx.notify();
+                return;
+            }
+        };
         self.tunnel_runs.insert(id, TunnelRun::Starting);
         let secrets = self.secrets.clone();
         let pool = self.ssh_pool.clone();
         let known_hosts = self.known_hosts.clone();
         let pending = super::io::spawn(async move {
-            let ssh = crate::ssh::session_for(&host, &*secrets, &pool, &known_hosts).await?;
+            let ssh = crate::ssh::session_for(&chain, &*secrets, &pool, &known_hosts).await?;
             ssh.forward_on(t.local_port, &t.remote_host, t.remote_port)
                 .await
                 .map_err(|e| e.to_string())
@@ -1062,13 +1080,10 @@ impl Workspace {
             .store
             .all()
             .iter()
-            .filter(|c| c.via.is_some())
+            .filter(|c| c.via.is_some() && c.engine != Engine::Ssh)
             .map(|c| {
-                let host = c
-                    .via
-                    .and_then(|h| self.store.get(h))
-                    .map(|h| h.name.clone())
-                    .unwrap_or_else(|| "missing host".into());
+                let host =
+                    route_names(self.store.all(), c).unwrap_or_else(|| "missing host".into());
                 (c.id, c.name.clone(), host)
             })
             .collect();
@@ -1124,4 +1139,20 @@ impl Workspace {
                     .child(list),
             )
     }
+}
+
+/// "bastion → app-1": the SSH hosts a connection goes through, or `None`
+/// when it connects directly or its chain is broken.
+fn route_names(
+    all: &[olv_core::ConnectionConfig],
+    c: &olv_core::ConnectionConfig,
+) -> Option<String> {
+    let route = olv_core::ssh_route(all, c).ok()?;
+    (!route.is_empty()).then(|| {
+        route
+            .iter()
+            .map(|h| h.name.as_str())
+            .collect::<Vec<_>>()
+            .join(" → ")
+    })
 }

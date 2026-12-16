@@ -208,3 +208,165 @@ async fn local_forward_reaches_a_remote_port() {
     sock.write_all(b"SSH-2.0-olv-test\r\n").await.unwrap();
     drop(fwd);
 }
+
+/// Jump chains, against the jump lab (`tools/jump-lab.sh`): bastion A on
+/// `OLV_TEST_JUMP=olv:pw@127.0.0.1:2224`, B only reachable from it as
+/// `olv-jump-b:2222`, both taking the key `OLV_TEST_JUMP_KEY`.
+mod jump {
+    use super::*;
+
+    struct Lab {
+        a: SshTarget,
+        password: String,
+        key: PathBuf,
+    }
+
+    fn lab() -> Option<Lab> {
+        let spec = std::env::var("OLV_TEST_JUMP").ok()?;
+        let (auth, hostport) = spec.split_once('@')?;
+        let (user, password) = auth.split_once(':')?;
+        let (host, port) = hostport.split_once(':')?;
+        Some(Lab {
+            a: SshTarget::new(host, port.parse().ok()?, user),
+            password: password.into(),
+            key: std::env::var_os("OLV_TEST_JUMP_KEY")?.into(),
+        })
+    }
+
+    fn key(l: &Lab) -> Auth {
+        Auth::Key {
+            path: l.key.clone(),
+            passphrase: None,
+        }
+    }
+
+    /// Connects through `via` (or straight), trusting the host key the
+    /// first time like a user answering "y".
+    async fn trust(
+        via: Option<&SshSession>,
+        target: SshTarget,
+        auth: Auth,
+        kh: &std::path::Path,
+    ) -> SshSession {
+        let go = |policy| {
+            let (target, auth) = (target.clone(), auth.clone());
+            async move {
+                match via {
+                    Some(j) => SshSession::connect_via(j, target, auth, policy).await,
+                    None => SshSession::connect(target, auth, policy).await,
+                }
+            }
+        };
+        match go(HostKeyPolicy::KnownHosts(kh.into())).await {
+            Ok(s) => s,
+            Err(SshError::HostKeyUnknown { fingerprint, .. }) => {
+                go(HostKeyPolicy::TrustFingerprint {
+                    known_hosts: kh.into(),
+                    fingerprint,
+                })
+                .await
+                .expect("connect after trusting")
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+
+    async fn hostname(s: &SshSession) -> String {
+        s.exec("hostname")
+            .await
+            .unwrap()
+            .stdout_text()
+            .trim()
+            .to_owned()
+    }
+
+    #[tokio::test]
+    async fn a_host_behind_the_bastion() {
+        let Some(l) = lab() else {
+            eprintln!("OLV_TEST_JUMP not set; skipping");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let kh = dir.path().join("known_hosts");
+        let a = trust(None, l.a.clone(), Auth::Password(l.password.clone()), &kh).await;
+        assert_eq!(hostname(&a).await, "olv-jump-a");
+
+        // B is not reachable from here, only through A.
+        let b_target = SshTarget::new("olv-jump-b", 2222, l.a.user.clone());
+        let b = trust(Some(&a), b_target.clone(), key(&l), &kh).await;
+        assert_eq!(hostname(&b).await, "olv-jump-b");
+        assert_eq!(b.via().map(|v| v.target.host.as_str()), Some("127.0.0.1"));
+        // B's key is filed under B's own name, as OpenSSH does.
+        let known = std::fs::read_to_string(&kh).unwrap();
+        assert!(known.contains("[olv-jump-b]:2222"), "{known}");
+
+        // A second time: the key is known, no question.
+        SshSession::connect_via(&a, b_target, key(&l), HostKeyPolicy::KnownHosts(kh.clone()))
+            .await
+            .expect("known now");
+
+        // B keeps A open even when the caller lets go of A.
+        drop(a);
+        assert_eq!(hostname(&b).await, "olv-jump-b");
+    }
+
+    /// Any depth: here → A → B → A again (A is reachable from B by name).
+    #[tokio::test]
+    async fn two_hops_and_a_tunnel_at_the_end() {
+        let Some(l) = lab() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let kh = dir.path().join("known_hosts");
+        let a = trust(None, l.a.clone(), key(&l), &kh).await;
+        let b = trust(
+            Some(&a),
+            SshTarget::new("olv-jump-b", 2222, "olv"),
+            key(&l),
+            &kh,
+        )
+        .await;
+        let a2 = trust(
+            Some(&b),
+            SshTarget::new("olv-jump-a", 2222, "olv"),
+            key(&l),
+            &kh,
+        )
+        .await;
+        assert_eq!(hostname(&a2).await, "olv-jump-a");
+
+        // A database behind the last hop: PostgreSQL answers its TLS
+        // request byte through the whole chain.
+        let fwd = b.forward("olv-tls-pg", 5432).await.unwrap();
+        let mut sock = tokio::net::TcpStream::connect(fwd.local).await.unwrap();
+        // SSLRequest: length 8, code 80877103.
+        sock.write_all(&[0, 0, 0, 8, 4, 210, 22, 47]).await.unwrap();
+        let mut answer = [0u8; 1];
+        tokio::time::timeout(Duration::from_secs(5), sock.read_exact(&mut answer))
+            .await
+            .expect("answered")
+            .unwrap();
+        assert_eq!(answer[0], b'S', "the TLS lab's PostgreSQL offers TLS");
+    }
+
+    #[tokio::test]
+    async fn a_name_the_bastion_cannot_reach() {
+        let Some(l) = lab() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let kh = dir.path().join("known_hosts");
+        let a = trust(None, l.a.clone(), key(&l), &kh).await;
+        let err = SshSession::connect_via(
+            &a,
+            SshTarget::new("no-such-host", 22, "olv"),
+            key(&l),
+            HostKeyPolicy::KnownHosts(kh),
+        )
+        .await
+        .err()
+        .expect("must fail");
+        let text = err.to_string();
+        assert!(text.contains("could not reach no-such-host:22"), "{text}");
+        assert!(
+            text.contains("127.0.0.1 could not open a connection to it"),
+            "{text}"
+        );
+    }
+}

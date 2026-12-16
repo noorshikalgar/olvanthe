@@ -1386,19 +1386,15 @@ impl Workspace {
         *self.doc.schema.borrow_mut() = Default::default();
         self.doc.commit_mode = config.commit_mode();
         let secrets = self.secrets.clone();
-        let via = config.via.and_then(|h| self.store.get(h).cloned());
-        if config.via.is_some() && via.is_none() {
-            self.info(
-                Level::Error,
-                format!(
-                    "{}: its SSH host was deleted. Edit the connection.",
-                    config.name
-                ),
-            );
-            self.doc.conn = ConnState::Failed("SSH host missing".into());
-            cx.notify();
-            return;
-        }
+        let route = match olv_core::ssh_route(self.store.all(), &config) {
+            Ok(r) => r,
+            Err(why) => {
+                self.info(Level::Error, why.clone());
+                self.doc.conn = ConnState::Failed(why);
+                cx.notify();
+                return;
+            }
+        };
         let pool = self.ssh_pool.clone();
         let known_hosts = self.known_hosts.clone();
         let conn_name = config.name.clone();
@@ -1406,7 +1402,7 @@ impl Workspace {
             // Through an SSH host: forward a free local port to the database
             // and point the driver at it.
             let (target, tunnel) =
-                open_target(&config, via.as_ref(), &*secrets, &pool, &known_hosts).await?;
+                open_target(&config, &route, &*secrets, &pool, &known_hosts).await?;
             let connected = olv_drivers::connect(&target, &*secrets).await;
             let mut session = match connected {
                 Ok(s) => s,
@@ -4292,7 +4288,7 @@ impl Workspace {
             None => ConnectionConfig::new(name, form.engine),
         };
         config.environment = form.environment;
-        if form.engine != Engine::Sqlite && form.engine != Engine::Ssh {
+        if form.engine != Engine::Sqlite {
             config.via = form.via;
         }
         let port = read(&form.port, cx);
@@ -4373,6 +4369,20 @@ impl Workspace {
                 }
             }
         }
+        // A deleted or looping chain is said here, before saving.
+        if config.via.is_some() {
+            let mut all: Vec<ConnectionConfig> = self
+                .store
+                .all()
+                .iter()
+                .filter(|c| c.id != config.id)
+                .cloned()
+                .collect();
+            all.push(config.clone());
+            if let Err(why) = olv_core::ssh_route(&all, &config) {
+                return fail(form, &why);
+            }
+        }
         form.error = None;
         Some((config, read(&form.password, cx)))
     }
@@ -4400,6 +4410,21 @@ impl Workspace {
             return;
         }
         let edited = self.form.as_ref().is_some_and(|f| f.editing.is_some());
+        if edited && self.store.get(id).is_some_and(|c| c.engine == Engine::Ssh) {
+            // Its address, sign-in or jump host may have changed: the next
+            // use signs in afresh, also for the hosts that go through it.
+            let all = self.store.all();
+            let stale: Vec<Uuid> = all
+                .iter()
+                .filter(|c| {
+                    c.id == id
+                        || olv_core::ssh_route(all, c).is_ok_and(|r| r.iter().any(|h| h.id == id))
+                })
+                .map(|c| c.id)
+                .collect();
+            let pool = self.ssh_pool.clone();
+            let _ = io::spawn(async move { pool.forget(&stale).await });
+        }
         self.close_form(&ConnDialogClose, window, cx);
         if edited {
             // Tabs on it pick up the new settings now; open terminals keep
@@ -4434,7 +4459,7 @@ impl Workspace {
             cx.notify();
             return;
         };
-        let via = config.via.and_then(|h| self.store.get(h).cloned());
+        let route = olv_core::ssh_route(self.store.all(), &config);
         let secrets: Arc<dyn SecretStore> = Arc::new(TypedPassword {
             id: config.id,
             password: Some(password).filter(|p| !p.is_empty()),
@@ -4445,20 +4470,35 @@ impl Workspace {
         let pending = io::spawn(async move {
             let started = Instant::now();
             let done = |what: String| format!("{what} · {}", took(started.elapsed()));
+            let route = route.map_err(DriverError::connect)?;
             if config.engine == Engine::Ssh {
-                // Signs in only; nothing is kept for later.
-                crate::ssh::session_for(
-                    &config,
-                    &*secrets,
-                    &crate::ssh::SshPool::default(),
-                    &known_hosts,
-                )
-                .await
+                // Signs in only (the hops before it may come from the
+                // pool); the host itself is not kept for later.
+                let jump = match route.is_empty() {
+                    true => None,
+                    false => Some(
+                        crate::ssh::session_for(&route, &*secrets, &pool, &known_hosts)
+                            .await
+                            .map_err(DriverError::connect)?,
+                    ),
+                };
+                let me = crate::ssh::SshPool::default();
+                let chain: Vec<_> = std::iter::once(config.clone()).collect();
+                match jump {
+                    None => crate::ssh::session_for(&chain, &*secrets, &me, &known_hosts).await,
+                    Some(j) => {
+                        crate::ssh::session_through(&j, &config, &*secrets, &known_hosts).await
+                    }
+                }
                 .map_err(DriverError::connect)?;
-                return Ok(done("Signed in".into()));
+                return Ok(done(match route.last() {
+                    Some(h) => format!("Signed in through {}", h.name),
+                    None => "Signed in".into(),
+                }));
             }
+            let via = !route.is_empty();
             let (target, _tunnel) =
-                open_target(&config, via.as_ref(), &*secrets, &pool, &known_hosts).await?;
+                open_target(&config, &route, &*secrets, &pool, &known_hosts).await?;
             let mut session = olv_drivers::connect(&target, &*secrets).await?;
             let version = session.server_version().await.unwrap_or_default();
             let mut what = if version.is_empty() {
@@ -4467,7 +4507,7 @@ impl Workspace {
                 format!("Connected · {version}")
             };
             let host = config.host.as_deref().unwrap_or("localhost");
-            if let Some((_, words)) = transport_words(session.transport(), host, via.is_some()) {
+            if let Some((_, words)) = transport_words(session.transport(), host, via) {
                 what = format!("{what} · {words}");
             }
             Ok::<_, DriverError>(done(what))
@@ -4692,16 +4732,16 @@ impl Workspace {
 /// a copy of the config at it. Direct connections come back unchanged.
 async fn open_target(
     config: &ConnectionConfig,
-    via: Option<&ConnectionConfig>,
+    route: &[ConnectionConfig],
     secrets: &dyn SecretStore,
     pool: &crate::ssh::SshPool,
     known_hosts: &std::path::Path,
 ) -> Result<(ConnectionConfig, Option<Tunnel>), DriverError> {
     let mut target = config.clone();
-    let Some(host) = via else {
+    if route.is_empty() {
         return Ok((target, None));
-    };
-    let ssh = crate::ssh::session_for(host, secrets, pool, known_hosts)
+    }
+    let ssh = crate::ssh::session_for(route, secrets, pool, known_hosts)
         .await
         .map_err(DriverError::connect)?;
     let remote_host = config.host.clone().unwrap_or_else(|| "localhost".into());
@@ -4718,7 +4758,11 @@ async fn open_target(
         target,
         Some(Tunnel {
             forward: Arc::new(fwd),
-            host: host.name.clone(),
+            host: route
+                .iter()
+                .map(|h| h.name.as_str())
+                .collect::<Vec<_>>()
+                .join(" → "),
         }),
     ))
 }
@@ -5838,6 +5882,91 @@ impl Workspace {
             )
     }
 
+    /// "Connect through": directly, or through a saved SSH host. For an SSH
+    /// host this makes a jump chain, so the host itself and any host that
+    /// already goes through it are left out (a loop). Each choice names its
+    /// whole chain: "SSH: bastion → app-1".
+    fn render_via_row(&self, f: &ConnectionForm, cx: &mut Context<Self>) -> impl IntoElement {
+        let all = self.store.all();
+        let me = f.editing;
+        let hosts: Vec<(Uuid, String)> = all
+            .iter()
+            .filter(|c| c.engine == Engine::Ssh && Some(c.id) != me)
+            .filter_map(|c| {
+                let route = olv_core::ssh_route(all, c).ok()?;
+                // Going through `c` would come back to the host being edited.
+                if me.is_some_and(|me| route.iter().any(|r| r.id == me)) {
+                    return None;
+                }
+                let names: Vec<&str> = route
+                    .iter()
+                    .map(|r| r.name.as_str())
+                    .chain(std::iter::once(c.name.as_str()))
+                    .collect();
+                Some((c.id, names.join(" → ")))
+            })
+            .collect();
+        let no_hosts = hosts.is_empty();
+        // Hosts exist, but each goes through this one.
+        let all_loop = no_hosts
+            && all
+                .iter()
+                .any(|c| c.engine == Engine::Ssh && Some(c.id) != me);
+        let via_btn = |key: String, target: Option<Uuid>, text: String| {
+            let sel = key.clone();
+            button(SharedString::from(key))
+                .debug_selector(move || sel.clone())
+                .small()
+                .when(f.via == target, |b| b.primary())
+                .when(f.via != target, |b| b.outline())
+                .label(text)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(form) = &mut this.form {
+                        form.via = target;
+                        form.test = ConnTest::Idle;
+                    }
+                    cx.notify();
+                }))
+        };
+        let ssh = f.engine == Engine::Ssh;
+        v_flex()
+            .gap_1()
+            .child(
+                div()
+                    .text_size(px(ts::SMALL))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(colors::text_soft())
+                    .child("Connect through"),
+            )
+            // One choice is no choice: with no SSH hosts saved, say how it
+            // connects and how to change that.
+            .when(!no_hosts, |d| {
+                d.child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(via_btn("via-direct".into(), None, "Direct".into()))
+                        .children(hosts.into_iter().map(|(id, name)| {
+                            via_btn(format!("via-{id}"), Some(id), format!("SSH: {name}"))
+                        })),
+                )
+                .when(ssh && f.via.is_some(), |d| {
+                    d.child(small_text(
+                        "A jump host: its host name above is as seen from that server.",
+                    ))
+                })
+            })
+            .when(no_hosts, |d| {
+                d.child(small_text(if all_loop {
+                    "Directly. The other SSH hosts go through this one."
+                } else if ssh {
+                    "Directly. To reach it through another server, add that one as an SSH host first."
+                } else {
+                    "Directly. To go through a server, add it as an SSH host first."
+                }))
+            })
+    }
+
     /// The dialog's Security row: the TLS mode, what it does, and the
     /// files it may need.
     fn render_tls_fields(&self, f: &ConnectionForm, cx: &mut Context<Self>) -> impl IntoElement {
@@ -6086,48 +6215,7 @@ impl Workspace {
                 } else {
                     "The password goes in the OS keychain, never in a file."
                 }));
-            // Connect through: direct, or one of the saved SSH hosts.
-            let hosts: Vec<(Uuid, String)> = self
-                .store
-                .all()
-                .iter()
-                .filter(|c| c.engine == Engine::Ssh)
-                .map(|c| (c.id, c.name.clone()))
-                .collect();
-            let no_hosts = hosts.is_empty();
-            let via_btn = |key: String, target: Option<Uuid>, text: String| {
-                chip(key.into(), f.via == target)
-                    .label(text)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(form) = &mut this.form {
-                            form.via = target;
-                        }
-                        cx.notify();
-                    }))
-            };
-            body = body.child(
-                v_flex()
-                    .gap_1()
-                    .child(label("Connect through"))
-                    // One choice is no choice: with no SSH hosts saved, say
-                    // how it connects and how to change that.
-                    .when(!no_hosts, |d| {
-                        d.child(
-                            h_flex()
-                                .flex_wrap()
-                                .gap_1()
-                                .child(via_btn("via-direct".into(), None, "Direct".into()))
-                                .children(hosts.into_iter().map(|(id, name)| {
-                                    via_btn(format!("via-{id}"), Some(id), format!("SSH: {name}"))
-                                })),
-                        )
-                    })
-                    .when(no_hosts, |d| {
-                        d.child(small_text(
-                            "Directly. To go through a server, add it as an SSH host first.",
-                        ))
-                    }),
-            );
+            body = body.child(self.render_via_row(f, cx));
         }
         if sqlite {
             body = body.child(field("Name", input(&f.name))).child(
@@ -6182,7 +6270,9 @@ impl Workspace {
                                 "Leave it empty to be asked in the terminal."
                             })),
                     )
-                });
+                })
+                // A jump host (ProxyJump): reach this one through another.
+                .child(self.render_via_row(f, cx));
         }
         let env_btn = |e: Environment| {
             chip(format!("env-{}", e.label()).into(), f.environment == e)
@@ -7461,6 +7551,11 @@ impl Workspace {
         let Some(config) = self.store.get(id).cloned() else {
             return;
         };
+        // The hosts it is reached through, signed in to in the same tab.
+        let jumps = match olv_core::ssh_route(self.store.all(), &config) {
+            Ok(r) => r,
+            Err(why) => return self.say_in_messages(Level::Error, why, cx),
+        };
         let (cols, rows) = (120, 32);
         let (terminal, feed, input) = olv_term::Terminal::remote(cols, rows);
         let title = format!("{} · ssh", config.name);
@@ -7479,6 +7574,7 @@ impl Workspace {
         self.activate_tab(n, window, cx);
         let _ = io::spawn(crate::ssh::run_terminal(
             config,
+            jumps,
             self.secrets.clone(),
             self.ssh_pool.clone(),
             self.known_hosts.clone(),
@@ -7507,21 +7603,16 @@ impl Workspace {
             Err(e) => return self.say_in_messages(Level::Warning, e.to_string(), cx),
         };
         // A file database has no host to tunnel to.
-        let via = config
-            .via
-            .filter(|_| config.engine != Engine::Sqlite)
-            .map(|h| self.store.get(h).cloned());
-        let host = match via {
-            None => return self.open_cli_tab(id, direct, None, window, cx),
-            Some(None) => {
-                let text = format!(
-                    "{}: its SSH host was deleted. Edit the connection.",
-                    config.name
-                );
-                return self.say_in_messages(Level::Error, text, cx);
-            }
-            Some(Some(host)) => host,
+        let route = match config.engine {
+            Engine::Sqlite => Ok(Vec::new()),
+            _ => olv_core::ssh_route(self.store.all(), &config),
         };
+        let route = match route {
+            Ok(r) if r.is_empty() => return self.open_cli_tab(id, direct, None, window, cx),
+            Ok(r) => r,
+            Err(why) => return self.say_in_messages(Level::Error, why, cx),
+        };
+        let host = route.last().cloned().expect("not empty");
         self.info(
             Level::Info,
             format!("{}: opening the SSH tunnel via {}…", config.name, host.name),
@@ -7534,7 +7625,7 @@ impl Workspace {
         );
         let pending = io::spawn(async move {
             let (target, tunnel) =
-                open_target(&config, Some(&host), &*secrets, &pool, &known_hosts).await?;
+                open_target(&config, &route, &*secrets, &pool, &known_hosts).await?;
             let cmd = cli::command_for(&target, password.as_deref(), find)
                 .map_err(|e| DriverError::connect(e.to_string()))?;
             let route = format!(

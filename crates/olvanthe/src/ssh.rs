@@ -4,6 +4,10 @@
 //! Prompts happen inside the terminal, the way OpenSSH does it: a new host
 //! key shows its fingerprint and waits for "y"; a missing password is asked
 //! for without echo.
+//!
+//! Jump chains: an SSH host's `via` names the host it is reached through
+//! (any depth, [`olv_core::ssh_route`]). Every hop is pooled on its own, so
+//! a bastion shared by several hosts is signed in to once.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -36,6 +40,15 @@ impl SshPool {
 
     pub async fn insert(&self, id: Uuid, session: SshSession) {
         self.sessions.lock().await.insert(id, session);
+    }
+
+    /// Drops the pooled session without closing it: terminals that use it
+    /// keep it; the next tunnel or tab signs in afresh (after an edit).
+    pub async fn forget(&self, ids: &[Uuid]) {
+        let mut map = self.sessions.lock().await;
+        for id in ids {
+            map.remove(id);
+        }
     }
 
     pub async fn remove(&self, id: Uuid) {
@@ -114,10 +127,13 @@ impl Prompt<'_> {
 }
 
 /// Connects (or reuses the pooled session) and runs an interactive shell
-/// in the terminal until it ends.
+/// in the terminal until it ends. `jumps`: the hosts it is reached
+/// through, outermost first; each is signed in to here too, with the same
+/// prompts, unless it is already open.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_terminal(
     config: ConnectionConfig,
+    jumps: Vec<ConnectionConfig>,
     secrets: Arc<dyn SecretStore>,
     pool: SshPool,
     known_hosts: PathBuf,
@@ -128,16 +144,40 @@ pub async fn run_terminal(
 ) {
     let session = match pool.get(config.id).await {
         Some(s) => s,
-        None => match connect(&config, secrets, &known_hosts, &feed, &mut input).await {
-            Some(s) => {
-                pool.insert(config.id, s.clone()).await;
-                s
+        None => {
+            let mut prev: Option<SshSession> = None;
+            let of = jumps.len() + 1;
+            let chain = jumps.iter().chain(std::iter::once(&config));
+            for (i, hop) in chain.enumerate() {
+                let s = match pool.get(hop.id).await {
+                    Some(s) => s,
+                    None => {
+                        let made = connect(
+                            hop,
+                            prev.as_ref(),
+                            Hop {
+                                step: i + 1,
+                                of,
+                                through: i.checked_sub(1).map(|j| jumps[j].name.as_str()),
+                            },
+                            secrets.clone(),
+                            &known_hosts,
+                            &feed,
+                            &mut input,
+                        )
+                        .await;
+                        let Some(s) = made else {
+                            feed.exited(None);
+                            return;
+                        };
+                        pool.insert(hop.id, s.clone()).await;
+                        s
+                    }
+                };
+                prev = Some(s);
             }
-            None => {
-                feed.exited(None);
-                return;
-            }
-        },
+            prev.expect("the host itself is in the chain")
+        }
     };
     let shell = match session.open_shell(cols as u32, rows as u32).await {
         Ok(s) => s,
@@ -177,18 +217,57 @@ pub async fn run_terminal(
     }
 }
 
-/// The pooled session for a host, connecting without prompts if needed.
-/// Used by tunnels: the host key must already be trusted and the
-/// credentials saved, otherwise the error says what to do.
+/// The pooled session for the last host of `chain`, reached through the
+/// ones before it (outermost first), connecting without prompts where
+/// needed. Used by tunnels and database connections: host keys must
+/// already be trusted and credentials saved, otherwise the error says what
+/// to do and which hop it is.
 pub async fn session_for(
-    host: &ConnectionConfig,
+    chain: &[ConnectionConfig],
     secrets: &dyn SecretStore,
     pool: &SshPool,
     known_hosts: &std::path::Path,
 ) -> Result<SshSession, String> {
-    if let Some(s) = pool.get(host.id).await {
-        return Ok(s);
+    let mut prev: Option<SshSession> = None;
+    let mut prev_name: Option<&str> = None;
+    for host in chain {
+        let s = match pool.get(host.id).await {
+            Some(s) => s,
+            None => {
+                let s = sign_in(host, prev.as_ref(), secrets, known_hosts)
+                    .await
+                    .map_err(|e| match prev_name {
+                        Some(p) => format!("{e} (through {p})"),
+                        None => e,
+                    })?;
+                pool.insert(host.id, s.clone()).await;
+                s
+            }
+        };
+        prev = Some(s);
+        prev_name = Some(&host.name);
     }
+    prev.ok_or_else(|| "no SSH host to connect to".to_owned())
+}
+
+/// Signs in to `host` through an open session, with what is saved; the
+/// result is not pooled (Test connection).
+pub async fn session_through(
+    jump: &SshSession,
+    host: &ConnectionConfig,
+    secrets: &dyn SecretStore,
+    known_hosts: &std::path::Path,
+) -> Result<SshSession, String> {
+    sign_in(host, Some(jump), secrets, known_hosts).await
+}
+
+/// Signs in to one host with what is saved, without prompts.
+async fn sign_in(
+    host: &ConnectionConfig,
+    jump: Option<&SshSession>,
+    secrets: &dyn SecretStore,
+    known_hosts: &std::path::Path,
+) -> Result<SshSession, String> {
     let saved = secrets.get(host.id).ok().flatten();
     let auth = match host.ssh_auth.clone().unwrap_or_default() {
         SshAuth::Agent => Auth::Agent,
@@ -203,12 +282,11 @@ pub async fn session_for(
             )
         })?),
     };
-    let session = SshSession::connect(
-        target(host),
-        auth,
-        HostKeyPolicy::KnownHosts(known_hosts.to_path_buf()),
-    )
-    .await
+    let policy = HostKeyPolicy::KnownHosts(known_hosts.to_path_buf());
+    let session = match jump {
+        Some(j) => SshSession::connect_via(j, target(host), auth, policy).await,
+        None => SshSession::connect(target(host), auth, policy).await,
+    }
     .map_err(|e| match e {
         SshError::HostKeyUnknown { .. } => format!(
             "{} is not trusted yet. Open it once from the tree and accept its host key.",
@@ -216,12 +294,22 @@ pub async fn session_for(
         ),
         other => other.to_string(),
     })?;
-    pool.insert(host.id, session.clone()).await;
     Ok(session)
+}
+
+/// Where a hop sits in a chain, for the terminal's "Connecting…" line.
+struct Hop<'a> {
+    /// 1-based, of `of`.
+    step: usize,
+    of: usize,
+    /// The saved name of the host it goes through.
+    through: Option<&'a str>,
 }
 
 async fn connect(
     config: &ConnectionConfig,
+    jump: Option<&SshSession>,
+    hop: Hop<'_>,
     secrets: Arc<dyn SecretStore>,
     known_hosts: &std::path::Path,
     feed: &RemoteFeed,
@@ -229,10 +317,19 @@ async fn connect(
 ) -> Option<SshSession> {
     let mut p = Prompt { feed, input };
     let t = target(config);
-    p.say(&format!(
-        "Connecting to {}@{}:{}…\n",
-        t.user, t.host, t.port
-    ));
+    // Saved names, as the user knows them: "Connecting to app-1
+    // (olv@10.0.0.5:22) through bastion, step 2 of 2…".
+    let mut line = format!(
+        "Connecting to {} ({}@{}:{})",
+        config.name, t.user, t.host, t.port
+    );
+    if let Some(via) = hop.through {
+        line.push_str(&format!(" through {via}"));
+    }
+    if hop.of > 1 {
+        line.push_str(&format!(", step {} of {}", hop.step, hop.of));
+    }
+    p.say(&format!("{line}…\n"));
 
     let saved = secrets.get(config.id).ok().flatten();
     let mut auth = match config.ssh_auth.clone().unwrap_or_default() {
@@ -252,7 +349,11 @@ async fn connect(
     let mut policy = HostKeyPolicy::KnownHosts(known_hosts.to_path_buf());
     let mut password_tries = 0;
     loop {
-        match SshSession::connect(t.clone(), auth.clone(), policy.clone()).await {
+        let attempt = match jump {
+            Some(j) => SshSession::connect_via(j, t.clone(), auth.clone(), policy.clone()).await,
+            None => SshSession::connect(t.clone(), auth.clone(), policy.clone()).await,
+        };
+        match attempt {
             Ok(s) => {
                 p.say("\x1b[32mConnected.\x1b[0m\n");
                 return Some(s);

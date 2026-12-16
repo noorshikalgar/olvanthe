@@ -183,6 +183,9 @@ impl ExecOutput {
 pub struct SshSession {
     handle: Arc<Handle<Client>>,
     pub target: SshTarget,
+    /// The jump host this session runs through, kept open as long as this
+    /// session is.
+    via: Option<Arc<SshSession>>,
 }
 
 impl SshSession {
@@ -190,6 +193,33 @@ impl SshSession {
         target: SshTarget,
         auth: Auth,
         policy: HostKeyPolicy,
+    ) -> Result<Self, SshError> {
+        Self::connect_inner(target, auth, policy, None).await
+    }
+
+    /// Reaches `target` through `jump`, like OpenSSH's ProxyJump: `jump`
+    /// opens a connection to the target's SSH port and this session runs
+    /// inside it, end to end encrypted (the jump host sees only ciphertext).
+    /// The host key is checked for `target`'s own name and port.
+    pub async fn connect_via(
+        jump: &SshSession,
+        target: SshTarget,
+        auth: Auth,
+        policy: HostKeyPolicy,
+    ) -> Result<Self, SshError> {
+        Self::connect_inner(target, auth, policy, Some(jump)).await
+    }
+
+    /// The jump host this session goes through, if any.
+    pub fn via(&self) -> Option<&SshSession> {
+        self.via.as_deref()
+    }
+
+    async fn connect_inner(
+        target: SshTarget,
+        auth: Auth,
+        policy: HostKeyPolicy,
+        jump: Option<&SshSession>,
     ) -> Result<Self, SshError> {
         let config = Arc::new(client::Config {
             keepalive_interval: Some(Duration::from_secs(30)),
@@ -208,10 +238,35 @@ impl SshSession {
             verdict: verdict.clone(),
         };
         let addr = format!("{}:{}", target.host, target.port);
-        let connect = tokio::time::timeout(
-            Duration::from_secs(15),
-            client::connect(config, addr.clone(), handler),
-        );
+        let open = async {
+            match jump {
+                None => Ok(client::connect(config, addr.clone(), handler).await),
+                Some(j) => {
+                    // "AllowTcpForwarding no" on the jump host, or the
+                    // target is not reachable from it.
+                    let channel = j
+                        .handle
+                        .channel_open_direct_tcpip(
+                            target.host.clone(),
+                            target.port as u32,
+                            "127.0.0.1",
+                            0,
+                        )
+                        .await
+                        .map_err(|e| SshError::Connect {
+                            addr: addr.clone(),
+                            message: format!(
+                                "{} could not open a connection to it ({e}). Check that \
+                                 the name is right as seen from {0}, and that \
+                                 AllowTcpForwarding is on there",
+                                j.target.host
+                            ),
+                        })?;
+                    Ok(client::connect_stream(config, channel.into_stream(), handler).await)
+                }
+            }
+        };
+        let connect = tokio::time::timeout(Duration::from_secs(15), open);
         let mut handle = match connect.await {
             Err(_) => {
                 return Err(SshError::Connect {
@@ -219,8 +274,9 @@ impl SshSession {
                     message: "timed out after 15 s".into(),
                 })
             }
-            Ok(Ok(h)) => h,
-            Ok(Err(e)) => {
+            Ok(Err(e)) => return Err(e),
+            Ok(Ok(Ok(h))) => h,
+            Ok(Ok(Err(e))) => {
                 let verdict = verdict.lock().unwrap().clone();
                 return Err(match verdict {
                     Some(KeyVerdict::Unknown(fingerprint)) => SshError::HostKeyUnknown {
@@ -275,6 +331,7 @@ impl SshSession {
         Ok(Self {
             handle: Arc::new(handle),
             target,
+            via: jump.map(|j| Arc::new(j.clone())),
         })
     }
 

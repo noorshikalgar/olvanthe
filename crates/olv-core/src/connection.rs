@@ -247,7 +247,8 @@ pub struct ConnectionConfig {
     /// For SSH hosts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_auth: Option<SshAuth>,
-    /// For databases: reach the server through this saved SSH host.
+    /// Reach the server through this saved SSH host (databases and SSH
+    /// hosts alike; an SSH host's own `via` makes a jump chain).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<Uuid>,
     /// For PostgreSQL and MySQL. Missing: [`TlsMode::Prefer`].
@@ -383,6 +384,119 @@ mod tests {
         c.host = Some("db-1.internal".into());
         c.database = Some("orders".into());
         assert_eq!(c.display_target(), "app_rw@db-1.internal:5432/orders");
+    }
+}
+
+/// The longest jump chain followed (OpenSSH has no limit; a longer one is
+/// almost surely a mistake, and each hop adds a round trip).
+pub const MAX_HOPS: usize = 8;
+
+/// The SSH hosts `start` goes through, outermost first: a database (or an
+/// SSH host) with `via = C`, where C goes via B and B via A, gives
+/// `[A, B, C]`. Empty when it connects directly. Refuses a deleted host, a
+/// hop that is not an SSH host, a loop, and chains past [`MAX_HOPS`].
+pub fn ssh_route(
+    all: &[ConnectionConfig],
+    start: &ConnectionConfig,
+) -> Result<Vec<ConnectionConfig>, String> {
+    let mut route: Vec<ConnectionConfig> = Vec::new();
+    let mut from = start;
+    while let Some(id) = from.via {
+        let Some(hop) = all.iter().find(|c| c.id == id) else {
+            return Err(format!(
+                "{}: its SSH host was deleted. Edit it to pick another.",
+                from.name
+            ));
+        };
+        if hop.engine != Engine::Ssh {
+            return Err(format!("{}: {} is not an SSH host.", from.name, hop.name));
+        }
+        if hop.id == start.id || route.iter().any(|r| r.id == hop.id) {
+            let mut names: Vec<&str> = std::iter::once(start.name.as_str())
+                .chain(route.iter().map(|r| r.name.as_str()))
+                .collect();
+            names.push(&hop.name);
+            return Err(format!(
+                "The SSH hosts go round in a circle: {}. Edit one of them.",
+                names.join(" → ")
+            ));
+        }
+        route.push(hop.clone());
+        if route.len() > MAX_HOPS {
+            return Err(format!(
+                "{} goes through more than {MAX_HOPS} SSH hosts.",
+                start.name
+            ));
+        }
+        from = hop;
+    }
+    route.reverse();
+    Ok(route)
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+
+    fn host(name: &str, via: Option<&ConnectionConfig>) -> ConnectionConfig {
+        let mut c = ConnectionConfig::ssh(name, format!("{name}.lan"), "me");
+        c.via = via.map(|v| v.id);
+        c
+    }
+
+    #[test]
+    fn routes_run_outermost_first() {
+        let a = host("bastion", None);
+        let b = host("app-1", Some(&a));
+        let mut db = ConnectionConfig::new("orders", Engine::Postgres);
+        db.via = Some(b.id);
+        let all = vec![a.clone(), b.clone(), db.clone()];
+        let names = |r: Vec<ConnectionConfig>| r.into_iter().map(|c| c.name).collect::<Vec<_>>();
+        assert_eq!(names(ssh_route(&all, &db).unwrap()), ["bastion", "app-1"]);
+        assert_eq!(names(ssh_route(&all, &b).unwrap()), ["bastion"]);
+        assert!(ssh_route(&all, &a).unwrap().is_empty(), "direct");
+    }
+
+    #[test]
+    fn loops_missing_hosts_and_non_ssh_hops_are_refused() {
+        let mut a = host("a", None);
+        let b = host("b", Some(&a));
+        a.via = Some(b.id);
+        let all = vec![a.clone(), b.clone()];
+        let e = ssh_route(&all, &a).unwrap_err();
+        assert!(e.contains("circle: a → b → a"), "{e}");
+
+        let mut lone = host("lone", None);
+        lone.via = Some(Uuid::new_v4());
+        assert!(ssh_route(&[lone.clone()], &lone)
+            .unwrap_err()
+            .contains("was deleted"));
+
+        let pg = ConnectionConfig::new("pg", Engine::Postgres);
+        let mut x = host("x", None);
+        x.via = Some(pg.id);
+        assert!(ssh_route(&[pg, x.clone()], &x)
+            .unwrap_err()
+            .contains("is not an SSH host"));
+
+        let mut me = host("me", None);
+        me.via = Some(me.id);
+        assert!(ssh_route(&[me.clone()], &me)
+            .unwrap_err()
+            .contains("circle"));
+    }
+
+    #[test]
+    fn long_chains_stop() {
+        let mut all: Vec<ConnectionConfig> = vec![host("h0", None)];
+        for i in 1..=MAX_HOPS + 1 {
+            let prev = all.last().unwrap().clone();
+            all.push(host(&format!("h{i}"), Some(&prev)));
+        }
+        let last = all.last().unwrap().clone();
+        assert!(ssh_route(&all, &last).unwrap_err().contains("more than 8"));
+        let ok = all[MAX_HOPS].clone();
+        assert_eq!(ssh_route(&all, &ok).unwrap().len(), MAX_HOPS);
     }
 }
 

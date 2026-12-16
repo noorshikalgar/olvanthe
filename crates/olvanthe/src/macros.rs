@@ -252,17 +252,7 @@ impl olv_macro::Host for AppHost {
                 summary: "already connected".into(),
             });
         }
-        let via = match config.via {
-            None => None,
-            Some(h) => Some(
-                self.parts
-                    .configs
-                    .iter()
-                    .find(|c| c.id == h)
-                    .cloned()
-                    .ok_or_else(|| format!("{}: its SSH host was deleted", config.name))?,
-            ),
-        };
+        let route = olv_core::ssh_route(&self.parts.configs, &config)?;
         let (secrets, pool, known) = (
             self.parts.secrets.clone(),
             self.parts.pool.clone(),
@@ -272,8 +262,7 @@ impl olv_macro::Host for AppHost {
         let never = CancelHandle::new(|| {});
         let (session, version, tunnel) = self
             .block(&never, async move {
-                let (target, tunnel) =
-                    open_target(&cfg, via.as_ref(), &*secrets, &pool, &known).await?;
+                let (target, tunnel) = open_target(&cfg, &route, &*secrets, &pool, &known).await?;
                 let mut s = olv_drivers::connect(&target, &*secrets).await?;
                 let version = s.server_version().await.unwrap_or_default();
                 Ok::<_, DriverError>((s, version, tunnel))

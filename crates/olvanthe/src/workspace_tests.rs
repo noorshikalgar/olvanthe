@@ -1610,6 +1610,210 @@ fn postgres_behind_a_bastion_in_one_click(cx: &mut TestAppContext) {
     });
 }
 
+// ---- SSH jump chains (needs the jump lab: tools/jump-lab.sh) -----------------
+
+/// Bastion A (published) and B (only reachable from A), both signing in
+/// with the lab key; B goes through A. Their host keys are trusted into
+/// `kh` first, as after opening each once from the Terminal page.
+fn jump_lab(kh: &std::path::Path) -> Option<(ConnectionConfig, ConnectionConfig)> {
+    let spec = std::env::var("OLV_TEST_JUMP").ok()?;
+    let key = std::env::var("OLV_TEST_JUMP_KEY").ok()?;
+    let (auth, hostport) = spec.split_once('@')?;
+    let user = auth.split_once(':').map_or(auth, |(u, _)| u);
+    let (host, port) = hostport.split_once(':')?;
+    let mut a = ConnectionConfig::ssh("bastion", host, user);
+    a.port = port.parse().ok();
+    a.ssh_auth = Some(olv_core::SshAuth::Key { path: key.clone() });
+    let mut b = ConnectionConfig::ssh("app-1", "olv-jump-b", user);
+    b.port = Some(2222);
+    b.ssh_auth = Some(olv_core::SshAuth::Key { path: key.clone() });
+    b.via = Some(a.id);
+    let auth = || olv_ssh::Auth::Key {
+        path: key.clone().into(),
+        passphrase: None,
+    };
+    crate::runtime::rt().block_on(async {
+        let trust = |via: Option<olv_ssh::SshSession>, t: olv_ssh::SshTarget| {
+            let auth = auth();
+            async move {
+                let go = |policy| {
+                    let (t, auth, via) = (t.clone(), auth.clone(), via.clone());
+                    async move {
+                        match &via {
+                            Some(j) => olv_ssh::SshSession::connect_via(j, t, auth, policy).await,
+                            None => olv_ssh::SshSession::connect(t, auth, policy).await,
+                        }
+                    }
+                };
+                match go(olv_ssh::HostKeyPolicy::KnownHosts(kh.into())).await {
+                    Ok(s) => s,
+                    Err(olv_ssh::SshError::HostKeyUnknown { fingerprint, .. }) => {
+                        go(olv_ssh::HostKeyPolicy::TrustFingerprint {
+                            known_hosts: kh.into(),
+                            fingerprint,
+                        })
+                        .await
+                        .unwrap()
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        };
+        let sa = trust(None, olv_ssh::SshTarget::new(host, a.port.unwrap(), user)).await;
+        trust(Some(sa), olv_ssh::SshTarget::new("olv-jump-b", 2222, user)).await;
+    });
+    Some((a, b))
+}
+
+/// A database behind two SSH hosts: one click connects through bastion
+/// then app-1; the status bar names the chain; a query runs.
+#[gpui::test]
+fn a_database_through_a_jump_chain(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let kh = f._dir.path().join("known_hosts");
+    let Some((a, b)) = jump_lab(&kh) else {
+        eprintln!("OLV_TEST_JUMP not set; skipping");
+        return;
+    };
+    let Ok(url) = std::env::var("OLV_TEST_PG_TLS") else {
+        return;
+    };
+    let (mut pg, password) = pg_config(&url);
+    // As seen from app-1, on the lab's private network.
+    pg.name = "orders behind app-1".into();
+    pg.host = Some("olv-tls-pg".into());
+    pg.port = Some(5432);
+    pg.via = Some(b.id);
+    let secrets = Arc::new(MemorySecrets::default());
+    olv_core::SecretStore::set(&*secrets, pg.id, &password).unwrap();
+    let id = pg.id;
+    f.ws.update(&mut f.cx, |w, _| {
+        w.store.upsert(a).unwrap();
+        w.store.upsert(b).unwrap();
+        w.store.upsert(pg).unwrap();
+        w.known_hosts = kh.clone();
+        w.secrets = secrets;
+    });
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_connection(id, window, cx)));
+    wait(&mut f, "connected through the chain", |w| {
+        matches!(
+            w.doc.conn,
+            ConnState::Connected { .. } | ConnState::Failed(_)
+        )
+    });
+    f.ws.read_with(&f.cx, |w, _| match &w.doc.conn {
+        ConnState::Connected {
+            tunnel: Some(t), ..
+        } => assert_eq!(t.host, "bastion → app-1"),
+        ConnState::Failed(e) => panic!("{e}"),
+        _ => panic!("no tunnel"),
+    });
+    set_sql(
+        &mut f,
+        "select inet_client_addr() is not null as remote, 40 + 2",
+    );
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "query finished", finished);
+    f.ws.read_with(&f.cx, |w, cx| {
+        let r = &w.doc.table.read(cx).delegate().result;
+        assert_eq!(r.rows[0][1], olv_drivers::Value::Int(42));
+    });
+}
+
+/// An SSH terminal on a host behind a bastion: the tab signs in to both,
+/// saying which one it is at, and the shell runs on the far host.
+#[gpui::test]
+fn an_ssh_terminal_through_a_jump_host(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let kh = f._dir.path().join("known_hosts");
+    let Some((a, b)) = jump_lab(&kh) else { return };
+    let id = b.id;
+    f.ws.update(&mut f.cx, |w, _| {
+        w.store.upsert(a).unwrap();
+        w.store.upsert(b).unwrap();
+        w.known_hosts = kh.clone();
+        w.secrets = Arc::new(MemorySecrets::default());
+    });
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_ssh_terminal(id, window, cx)));
+    let t = f.ws.read_with(&f.cx, |w, _| match w.tabs.last() {
+        Some(super::MainTab::Terminal(t)) => t.clone(),
+        _ => panic!("no terminal tab"),
+    });
+    let wait_text = |f: &mut Fixture, needle: &str| {
+        for _ in 0..800 {
+            f.cx.executor().advance_clock(crate::io::TICK);
+            f.cx.run_until_parked();
+            if terminal_text(f, &t).contains(needle) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("never saw {needle:?}; screen:\n{}", terminal_text(f, &t));
+    };
+    wait_text(
+        &mut f,
+        "Connecting to app-1 (olv@olv-jump-b:2222) through bastion, step 2 of 2…",
+    );
+    f.cx.simulate_keystrokes("h o s t n a m e enter");
+    wait_text(&mut f, "\nolv-jump-b\n");
+    // Both hops are pooled: a tunnel through app-1 needs no new sign-in.
+    let pool = f.ws.read_with(&f.cx, |w, _| w.ssh_pool.clone());
+    assert_eq!(crate::runtime::rt().block_on(pool.len()), 2);
+}
+
+/// The dialog offers SSH hosts to go through, never the host itself or
+/// one that already goes through it, and names each chain. A loop forced
+/// in anyway is refused on Save.
+#[gpui::test]
+fn the_dialog_offers_jump_hosts_without_loops(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let a = ConnectionConfig::ssh("bastion", "bastion.lan", "me");
+    let mut b = ConnectionConfig::ssh("app-1", "app-1.internal", "me");
+    b.via = Some(a.id);
+    let (a_id, b_id) = (a.id, b.id);
+    f.ws.update(&mut f.cx, |w, _| {
+        w.store.upsert(a).unwrap();
+        w.store.upsert(b).unwrap();
+    });
+    let ws = f.ws.clone();
+    let chips = |f: &mut Fixture| {
+        f.ws.read_with(&f.cx, |w, _| {
+            w.store.all().iter().map(|c| c.id).collect::<Vec<_>>()
+        })
+        .into_iter()
+        .filter(|id| {
+            f.cx.debug_bounds(Box::leak(format!("via-{id}").into_boxed_str()))
+                .is_some()
+        })
+        .collect::<Vec<_>>()
+    };
+    // A new SSH host may go through either.
+    f.cx.update(|window, cx| {
+        ws.update(cx, |w, cx| {
+            w.open_form(&crate::actions::NewConnection, window, cx);
+            w.pick_engine(olv_core::Engine::Ssh, window, cx);
+        })
+    });
+    f.cx.run_until_parked();
+    assert_eq!(chips(&mut f).len(), 2);
+    click(&mut f, "form-cancel");
+
+    // Editing the bastion: app-1 goes through it, so it is not offered.
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.edit_connection(a_id, window, cx)));
+    f.cx.run_until_parked();
+    assert!(chips(&mut f).is_empty(), "neither itself nor app-1");
+    assert!(!on_screen(&mut f, "via-direct"), "one choice is no choice");
+    // Forced anyway (an old file, say): Save says why and keeps the dialog.
+    f.ws.update(&mut f.cx, |w, _| w.form.as_mut().unwrap().via = Some(b_id));
+    click(&mut f, "form-save");
+    f.ws.read_with(&f.cx, |w, _| {
+        let e = w.form.as_ref().expect("still open").error.clone().unwrap();
+        assert!(e.contains("go round in a circle"), "{e}");
+    });
+}
+
 // ---- intent audit -----------------------------------------------------------
 
 fn editor_text(f: &Fixture) -> String {
