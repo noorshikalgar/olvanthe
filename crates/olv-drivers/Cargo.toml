@@ -18,6 +18,7 @@ mssql = ["dep:tiberius", "dep:tokio-util"]
 clickhouse = [
     "dep:hyper",
     "dep:hyper-util",
+    "dep:tower-service",
     "dep:hyper-rustls",
     "tls",
     "dep:http-body-util",
@@ -40,6 +41,7 @@ tiberius = { workspace = true, optional = true }
 tokio-util = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }
+tower-service = { workspace = true, optional = true }
 hyper-rustls = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }
 rustls-native-certs = { workspace = true, optional = true }

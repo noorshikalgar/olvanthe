@@ -29,6 +29,7 @@ use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::header::HeaderValue;
 use hyper::{Request, Response};
+use hyper_util::client::legacy::connect::dns::{GaiResolver, Name};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
@@ -42,7 +43,7 @@ use crate::{
     TableKind, TableRef, Value,
 };
 
-type Http = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
+type Http = Client<hyper_rustls::HttpsConnector<HttpConnector<LocalFirst>>, Full<Bytes>>;
 
 const BATCH: usize = 500;
 /// The whole sign-in (TCP, TLS, first answer) gets this long.
@@ -1325,6 +1326,41 @@ fn encode_header(s: &str) -> HeaderValue {
     HeaderValue::from_bytes(s.as_bytes()).unwrap_or_else(|_| HeaderValue::from_static(""))
 }
 
+/// Names as the system resolves them, but `localhost` is 127.0.0.1 before
+/// ::1. Windows lists ::1 first, and when nothing listens there (Docker
+/// publishes on 127.0.0.1 only) the client waits 300 ms before it tries
+/// IPv4. ::1 is still tried when 127.0.0.1 refuses.
+#[derive(Clone)]
+struct LocalFirst(GaiResolver);
+
+type Addrs = std::vec::IntoIter<std::net::SocketAddr>;
+
+impl tower_service::Service<Name> for LocalFirst {
+    type Response = Addrs;
+    type Error = std::io::Error;
+    type Future =
+        std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<Addrs>> + Send>>;
+
+    fn poll_ready(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.0.poll_ready(cx)
+    }
+
+    fn call(&mut self, name: Name) -> Self::Future {
+        if name.as_str().eq_ignore_ascii_case("localhost") {
+            let both = vec![
+                std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
+                std::net::SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0)),
+            ];
+            return Box::pin(async move { Ok(both.into_iter()) });
+        }
+        let found = self.0.call(name);
+        Box::pin(async move { Ok(found.await?.collect::<Vec<_>>().into_iter()) })
+    }
+}
+
 /// The HTTP client. Off this PC: certificates this PC trusts. On it: any
 /// certificate (a local Docker or a tunnel's far end names another host).
 fn client(local: bool) -> Result<Http, DriverError> {
@@ -1345,7 +1381,7 @@ fn client(local: bool) -> Result<Http, DriverError> {
             .with_provider_and_native_roots(provider)
             .map_err(|e| tls_err(&e))?
     };
-    let mut http = HttpConnector::new();
+    let mut http = HttpConnector::new_with_resolver(LocalFirst(GaiResolver::new()));
     http.enforce_http(false);
     http.set_nodelay(true);
     http.set_connect_timeout(Some(CONNECT_WAIT));
@@ -1455,6 +1491,36 @@ mod tests {
         assert_eq!(first_word("-- note\n/* x */ INSERT into t"), "insert");
     }
 
+    /// A server on ::1 only is still found by `localhost`.
+    #[tokio::test]
+    async fn localhost_falls_back_to_ipv6() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await else {
+            eprintln!("no IPv6 on this PC; skipping");
+            return;
+        };
+        let port = listener.local_addr().unwrap().port();
+        let serve = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await;
+        });
+        let http = client(true).unwrap();
+        let url = format!("http://localhost:{port}/");
+        let got = tokio::time::timeout(
+            Duration::from_secs(5),
+            http.request(Request::get(url).body(Full::new(Bytes::new())).unwrap()),
+        )
+        .await
+        .expect("must not hang")
+        .expect("::1 must be tried when 127.0.0.1 refuses");
+        assert_eq!(got.status(), 200);
+        serve.abort();
+    }
+
     #[tokio::test]
     async fn a_silent_server_times_out() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1476,6 +1542,20 @@ mod tests {
         assert_eq!(err.kind, ErrorKind::Connect);
         assert!(err.message.contains("did not answer"), "{}", err.message);
         assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    /// Windows lists ::1 first for `localhost`; the client waited 300 ms
+    /// on it before trying 127.0.0.1, where Docker publishes.
+    #[tokio::test]
+    async fn localhost_does_not_wait_for_ipv6() {
+        let Some((mut c, pass)) = config() else {
+            return;
+        };
+        c.host = Some("localhost".into());
+        let started = std::time::Instant::now();
+        ChSession::connect(&c, Some(&pass)).await.unwrap();
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(250), "took {took:?}");
     }
 
     #[tokio::test]

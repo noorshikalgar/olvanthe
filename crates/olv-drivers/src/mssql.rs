@@ -862,7 +862,7 @@ async fn open(c: &Config) -> Result<Conn, DriverError> {
 async fn open_within(c: &Config, wait: Duration) -> Result<Conn, DriverError> {
     let addr = c.get_addr();
     let sign_in = async {
-        let tcp = TcpStream::connect(&addr)
+        let tcp = dial(&addr)
             .await
             .map_err(|e| DriverError::connect(format!("Could not reach {addr}: {e}")))?;
         let _ = tcp.set_nodelay(true);
@@ -888,6 +888,25 @@ async fn open_within(c: &Config, wait: Duration) -> Result<Conn, DriverError> {
              Is it a SQL Server, and is the port right?",
             wait.as_secs()
         ))),
+    }
+}
+
+/// `localhost` dials 127.0.0.1 first and ::1 only when that is refused:
+/// Windows tries ::1 first and takes 2 s to give up on it, and Docker
+/// publishes ports on 127.0.0.1 only. The TLS name stays "localhost".
+async fn dial(addr: &str) -> std::io::Result<TcpStream> {
+    let local_port = addr
+        .rsplit_once(':')
+        .filter(|(host, _)| host.eq_ignore_ascii_case("localhost"))
+        .and_then(|(_, port)| port.parse::<u16>().ok());
+    let Some(port) = local_port else {
+        return TcpStream::connect(addr).await;
+    };
+    match TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port)).await {
+        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
+            TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, port)).await
+        }
+        r => r,
     }
 }
 
@@ -1178,6 +1197,22 @@ mod tests {
         hold.abort();
     }
 
+    /// A server on ::1 only is still found by `localhost`.
+    #[tokio::test]
+    async fn localhost_falls_back_to_ipv6() {
+        let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await else {
+            eprintln!("no IPv6 on this PC; skipping");
+            return;
+        };
+        let port = listener.local_addr().unwrap().port();
+        let tcp = dial(&format!("localhost:{port}")).await.unwrap();
+        assert!(tcp.peer_addr().unwrap().is_ipv6());
+        let v4 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = v4.local_addr().unwrap().port();
+        let tcp = dial(&format!("LocalHost:{port}")).await.unwrap();
+        assert!(tcp.peer_addr().unwrap().is_ipv4());
+    }
+
     fn config() -> Option<(ConnectionConfig, Option<String>)> {
         let url = std::env::var("OLV_TEST_MSSQL").ok()?;
         let rest = url.strip_prefix("mssql://")?;
@@ -1202,6 +1237,20 @@ mod tests {
             return None;
         };
         Some(MsSqlSession::connect(&cfg, pass.as_deref()).await.unwrap())
+    }
+
+    /// Windows tries ::1 first for `localhost` and takes 2 s to give up
+    /// on it; Docker publishes on 127.0.0.1 only.
+    #[tokio::test]
+    async fn localhost_does_not_wait_for_ipv6() {
+        let Some((mut cfg, pass)) = config() else {
+            return;
+        };
+        cfg.host = Some("localhost".into());
+        let started = std::time::Instant::now();
+        MsSqlSession::connect(&cfg, pass.as_deref()).await.unwrap();
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(1500), "took {took:?}");
     }
 
     async fn one(s: &mut MsSqlSession, sql: &str) -> Vec<Vec<Value>> {
