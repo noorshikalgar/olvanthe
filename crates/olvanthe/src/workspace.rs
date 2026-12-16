@@ -4046,12 +4046,9 @@ impl Workspace {
                 let (p, v) = (placeholder.to_owned(), value.to_owned());
                 cx.new(|cx| InputState::new(window, cx).placeholder(p).default_value(v))
             };
-        let url = field(
-            "postgres://user:password@host:5432/database",
-            "",
-            window,
-            cx,
-        );
+        // A saved connection shows its own engine's hints, not PostgreSQL's.
+        let hints = EngineDefaults::of(saved.as_ref().map_or(Engine::Postgres, |c| c.engine));
+        let url = field(hints.url_hint, "", window, cx);
         let url_changes =
             cx.subscribe_in(&url, window, |this, url, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::Change) {
@@ -4069,8 +4066,13 @@ impl Workspace {
         let (host, database, user, path) = match s {
             Some(c) => (
                 field("localhost", &or(c.host.as_ref(), ""), window, cx),
-                field("postgres", &or(c.database.as_ref(), ""), window, cx),
-                field("postgres", &or(c.user.as_ref(), ""), window, cx),
+                field(
+                    hints.database_hint,
+                    &or(c.database.as_ref(), ""),
+                    window,
+                    cx,
+                ),
+                field(hints.user, &or(c.user.as_ref(), ""), window, cx),
                 field(
                     "C:\\data\\app.sqlite",
                     &or(c.path.as_ref().or(key_path.as_ref()), ""),
@@ -6017,8 +6019,6 @@ impl Workspace {
                 }))
         };
         let mode = f.tls_mode;
-        let mysql_waits =
-            f.engine == Engine::Mysql && !matches!(mode, TlsMode::Off | TlsMode::Prefer);
         v_flex()
             .gap_2()
             .child(
@@ -6031,11 +6031,7 @@ impl Workspace {
                             .gap_1()
                             .children(TlsMode::ALL.map(mode_btn)),
                     )
-                    .child(small_text(if mysql_waits {
-                        "TLS for MySQL is not available yet: this setting will refuse to connect."
-                    } else {
-                        mode.explain()
-                    })),
+                    .child(small_text(mode.explain())),
             )
             .when(mode.checks_ca(), |d| d.child(file("CA file", &f.ca_file)))
             .when(mode != TlsMode::Off, |d| {

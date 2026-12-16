@@ -3178,6 +3178,85 @@ fn the_status_bar_says_tls(cx: &mut TestAppContext) {
     );
 }
 
+/// Editing a saved MySQL connection shows MySQL's hints, not PostgreSQL's
+/// (the URL hint said postgres://…:5432 and the database hint "postgres").
+#[gpui::test]
+fn the_edit_dialog_shows_the_engines_own_hints(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let my = ConnectionConfig::new("shop", olv_core::Engine::Mysql);
+    let id = my.id;
+    f.ws.update(&mut f.cx, |w, _| w.store.upsert(my).unwrap());
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.edit_connection(id, window, cx)));
+    f.cx.run_until_parked();
+    f.ws.read_with(&f.cx, |w, cx| {
+        let form = w.form.as_ref().unwrap();
+        let hint = |e: &Entity<gpui_kit::component::input::InputState>| {
+            e.read(cx).presentation().placeholder().to_string()
+        };
+        assert!(
+            hint(&form.url).starts_with("mysql://"),
+            "{}",
+            hint(&form.url)
+        );
+        assert_ne!(hint(&form.database), "postgres");
+        assert_ne!(hint(&form.user), "postgres");
+    });
+}
+
+/// MySQL is encrypted by default now: "TLS, not verified" in the status
+/// bar. Verify full against a server whose certificate it made for itself
+/// says why it refuses, in the dialog. Needs `OLV_TEST_MYSQL`.
+#[gpui::test]
+fn mysql_uses_tls_and_says_when_it_cannot_check(cx: &mut TestAppContext) {
+    let Ok(url) = std::env::var("OLV_TEST_MYSQL") else {
+        eprintln!("OLV_TEST_MYSQL not set; skipping");
+        return;
+    };
+    let (mut my, password) = pg_config(&url.replacen("mysql://", "postgres://", 1));
+    my.engine = olv_core::Engine::Mysql;
+    my.name = "lab-mysql".into();
+    my.database = None;
+    let secrets = Arc::new(MemorySecrets::default());
+    olv_core::SecretStore::set(&*secrets, my.id, &password).unwrap();
+    let id = my.id;
+    let mut f = setup(cx, Environment::Local);
+    f.ws.update(&mut f.cx, |w, _| {
+        w.store.upsert(my).unwrap();
+        w.secrets = secrets;
+    });
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.connect(id, window, cx)));
+    wait(&mut f, "connected", |w| {
+        matches!(
+            w.doc.conn,
+            ConnState::Connected { .. } | ConnState::Failed(_)
+        )
+    });
+    f.ws.read_with(&f.cx, |w, _| match &w.doc.conn {
+        ConnState::Connected { transport, .. } => {
+            assert_eq!(*transport, olv_drivers::Transport::Tls { verified: false })
+        }
+        ConnState::Failed(e) => panic!("{e}"),
+        _ => panic!("not connected"),
+    });
+    assert!(on_screen(&mut f, "status-tls"), "the status bar says so");
+
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.edit_connection(id, window, cx)));
+    f.cx.run_until_parked();
+    click(&mut f, "tls-verify-full");
+    click(&mut f, "form-test");
+    wait(&mut f, "test failed", |w| {
+        matches!(&w.form.as_ref().unwrap().test, ConnTest::Failed(_))
+    });
+    f.ws.read_with(&f.cx, |w, _| {
+        let ConnTest::Failed(m) = &w.form.as_ref().unwrap().test else {
+            unreachable!()
+        };
+        assert!(m.contains("not signed by a CA this PC trusts"), "{m}");
+    });
+}
+
 // ---- SQL tabs: many editors, each on its own connection --------------------------------
 
 /// A second SQLite database next to the fixture's, saved as a connection.

@@ -1,6 +1,7 @@
-//! TLS set-up shared by the drivers that bring their own (PostgreSQL now,
-//! ClickHouse's certificate check): which certificates to trust, the CA and
-//! client files, and plain words for what went wrong.
+//! TLS set-up shared by the drivers: which certificates to trust, the CA
+//! and client files, and plain words for what went wrong. PostgreSQL and
+//! ClickHouse use the rustls config built here; MySQL's driver builds its
+//! own from the bytes in [`TlsFiles`].
 
 use std::error::Error as StdError;
 use std::io;
@@ -184,6 +185,54 @@ fn key_from(path: &str) -> Result<PrivateKeyDer<'static>, DriverError> {
         DriverError::connect(format!(
             "{path} holds no PEM private key (a block starting \"-----BEGIN PRIVATE KEY-----\")"
         ))
+    })
+}
+
+/// The bytes behind a connection's TLS files, for a driver that builds its
+/// own TLS (mysql_async). Checked exactly as for PostgreSQL first, so a
+/// moved file or a key that does not match says so before any traffic.
+pub(crate) struct TlsFiles {
+    /// The CA file (PEM), when one is set.
+    pub ca: Option<Vec<u8>>,
+    /// The CAs this PC trusts (DER), when a verify mode has no CA file.
+    pub this_pc: Vec<Vec<u8>>,
+    /// Client certificate chain and key (PEM).
+    pub identity: Option<(Vec<u8>, Vec<u8>)>,
+}
+
+pub(crate) fn files(tls: &TlsSettings) -> Result<TlsFiles, DriverError> {
+    client_config(tls)?;
+    let ca = nonempty(&tls.ca_file);
+    let this_pc = match (&ca, tls.mode.checks_ca()) {
+        (None, true) => rustls_native_certs::load_native_certs()
+            .certs
+            .into_iter()
+            .map(|c| c.to_vec())
+            .collect(),
+        _ => Vec::new(),
+    };
+    let identity = match (nonempty(&tls.cert_file), nonempty(&tls.key_file)) {
+        (Some(c), Some(k)) => Some((read(&c, "certificate file")?, read(&k, "key file")?)),
+        _ => None,
+    };
+    Ok(TlsFiles {
+        ca: ca.map(|f| read(&f, "CA file")).transpose()?,
+        this_pc,
+        identity,
+    })
+}
+
+/// A name the certificate is for, usable as a TLS server name: the first of
+/// `presented` (as rustls lists them). A wildcard `*.example.com` gives
+/// `x.example.com`, which it covers.
+pub(crate) fn a_name_on_it(presented: &[String]) -> Option<String> {
+    presented.iter().find_map(|p| {
+        let bare = bare_name(p);
+        let name = match bare.strip_prefix("*.") {
+            Some(rest) => format!("x.{rest}"),
+            None => bare.to_owned(),
+        };
+        ServerName::try_from(name.clone()).ok().map(|_| name)
     })
 }
 
@@ -432,6 +481,24 @@ mod tests {
             ..Default::default()
         });
         c
+    }
+
+    #[test]
+    fn a_name_on_the_certificate() {
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            a_name_on_it(&names(&["DnsName(\"db.internal\")", "IpAddress(10.0.0.5)"])).as_deref(),
+            Some("db.internal")
+        );
+        assert_eq!(
+            a_name_on_it(&names(&["DnsName(\"*.rds.example.com\")"])).as_deref(),
+            Some("x.rds.example.com")
+        );
+        assert_eq!(
+            a_name_on_it(&names(&["IpAddress(10.0.0.5)"])).as_deref(),
+            Some("10.0.0.5")
+        );
+        assert_eq!(a_name_on_it(&[]), None);
     }
 
     #[test]

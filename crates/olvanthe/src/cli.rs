@@ -140,6 +140,10 @@ pub fn command_for(
             if let Some(db) = &config.database {
                 args.push(format!("--database={db}"));
             }
+            let mariadb = mysql
+                .file_stem()
+                .is_some_and(|s| s.to_string_lossy().eq_ignore_ascii_case("mariadb"));
+            args.extend(mysql_tls_args(config, mariadb));
             let mut opts = SpawnOptions::new(mysql.to_string_lossy(), args);
             // The password never goes on the command line, where other
             // users could read it in the process list.
@@ -212,6 +216,58 @@ fn is_file(p: &Path) -> bool {
 }
 
 /// libpq's name for a mode.
+/// The Security setting as mysql / mariadb client flags. The two clients
+/// spell it differently: MySQL has `--ssl-mode`, MariaDB `--ssl` plus
+/// `--ssl-verify-server-cert` (and checks by default since 11.4). Through a
+/// tunnel the MySQL client dials 127.0.0.1 and has no way to check the real
+/// name, so Verify full becomes Verify CA there (the CA is still checked).
+/// MariaDB's client has no CA-only check: both verify modes check the CA
+/// and the name there, stricter rather than silently weaker.
+fn mysql_tls_args(config: &ConnectionConfig, mariadb: bool) -> Vec<String> {
+    let tls = config.tls();
+    let tunnelled = config.tls_name.is_some();
+    let mode = match tls.mode {
+        TlsMode::VerifyFull if tunnelled && !mariadb => TlsMode::VerifyCa,
+        m => m,
+    };
+    let mut args: Vec<String> = match (mariadb, mode) {
+        (false, m) => vec![format!(
+            "--ssl-mode={}",
+            match m {
+                TlsMode::Off => "DISABLED",
+                TlsMode::Prefer => "PREFERRED",
+                TlsMode::Require => "REQUIRED",
+                TlsMode::VerifyCa => "VERIFY_CA",
+                TlsMode::VerifyFull => "VERIFY_IDENTITY",
+            }
+        )],
+        (true, TlsMode::Off) => vec!["--skip-ssl".into()],
+        (true, TlsMode::Prefer | TlsMode::Require) => {
+            vec!["--ssl".into(), "--disable-ssl-verify-server-cert".into()]
+        }
+        (true, TlsMode::VerifyCa | TlsMode::VerifyFull) => {
+            vec!["--ssl".into(), "--ssl-verify-server-cert".into()]
+        }
+    };
+    if tls.mode != TlsMode::Off {
+        if tls.mode.checks_ca() {
+            if let Some(ca) = file(&tls.ca_file) {
+                args.push(format!("--ssl-ca={ca}"));
+            }
+        }
+        if let (Some(c), Some(k)) = (file(&tls.cert_file), file(&tls.key_file)) {
+            args.push(format!("--ssl-cert={c}"));
+            args.push(format!("--ssl-key={k}"));
+        }
+    }
+    args
+}
+
+/// A file field that holds a path, trimmed.
+fn file(f: &Option<String>) -> Option<&str> {
+    f.as_deref().map(str::trim).filter(|f| !f.is_empty())
+}
+
 fn pg_sslmode(mode: TlsMode) -> &'static str {
     match mode {
         TlsMode::Off => "disable",
@@ -328,6 +384,46 @@ mod tests {
         assert_eq!(opts.env["PGSSLMODE"], "verify-full");
         assert_eq!(opts.env["PGSSLROOTCERT"], "C:/My Certs/ca.pem");
         assert_eq!(opts.env["PGSSLKEY"], "me.key");
+    }
+
+    #[test]
+    fn tls_settings_reach_the_mysql_client() {
+        let mut c = ConnectionConfig::new("shop", Engine::Mysql);
+        c.host = Some("db.example.com".into());
+        let args = |c: &ConnectionConfig, client: &str| {
+            let find =
+                |name: &str| (name == client).then(|| PathBuf::from(format!("C:/x/{name}.exe")));
+            command_for(c, None, find).unwrap().1.args
+        };
+        assert!(args(&c, "mysql").contains(&"--ssl-mode=PREFERRED".to_owned()));
+        c.tls = Some(TlsSettings {
+            mode: TlsMode::VerifyFull,
+            ca_file: Some("C:/certs/ca.pem".into()),
+            cert_file: Some("me.crt".into()),
+            key_file: Some("me.key".into()),
+        });
+        let a = args(&c, "mysql");
+        for want in [
+            "--ssl-mode=VERIFY_IDENTITY",
+            "--ssl-ca=C:/certs/ca.pem",
+            "--ssl-cert=me.crt",
+            "--ssl-key=me.key",
+        ] {
+            assert!(a.contains(&want.to_owned()), "{want} in {a:?}");
+        }
+        // MariaDB's client spells it its own way.
+        let a = args(&c, "mariadb");
+        assert!(a.contains(&"--ssl-verify-server-cert".to_owned()), "{a:?}");
+        assert!(!a.iter().any(|x| x.starts_with("--ssl-mode")), "{a:?}");
+        // Through a tunnel the name cannot be checked by the client.
+        c.host = Some("127.0.0.1".into());
+        c.tls_name = Some("db.example.com".into());
+        assert!(args(&c, "mysql").contains(&"--ssl-mode=VERIFY_CA".to_owned()));
+        c.tls.as_mut().unwrap().mode = TlsMode::Off;
+        let a = args(&c, "mysql");
+        assert!(a.contains(&"--ssl-mode=DISABLED".to_owned()));
+        assert!(!a.iter().any(|x| x.starts_with("--ssl-ca")), "{a:?}");
+        assert!(args(&c, "mariadb").contains(&"--skip-ssl".to_owned()));
     }
 
     fn pg() -> ConnectionConfig {

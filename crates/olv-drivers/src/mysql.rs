@@ -30,6 +30,7 @@ pub struct MySqlSession {
     paged: Option<Paged>,
     /// A second connection for the schema tree while a query is paused.
     side: Option<Conn>,
+    transport: Transport,
 }
 
 /// A paged query: the session's connection, moved into a task that reads
@@ -65,27 +66,48 @@ impl MySqlSession {
         config: &ConnectionConfig,
         password: Option<&str>,
     ) -> Result<Self, DriverError> {
-        // TLS for MySQL waits on one more crate (webpki-roots, for the
-        // mysql_async rustls feature). Never connect in plain text when
-        // the user asked for TLS.
-        let mode = config.tls().mode;
-        if !matches!(mode, olv_core::TlsMode::Off | olv_core::TlsMode::Prefer) {
-            return Err(DriverError::connect(format!(
-                "TLS for MySQL is not available yet, and Security is set to {}. Set it to \
-                 Prefer or Off to connect without encryption, or connect through an SSH host",
-                mode.label()
-            )));
-        }
-        let opts: Opts = OptsBuilder::default()
+        let base = OptsBuilder::default()
             .ip_or_hostname(config.host.as_deref().unwrap_or("localhost"))
             .tcp_port(config.port.unwrap_or(3306))
             .user(config.user.clone())
             .pass(password.map(str::to_owned))
             .db_name(config.database.clone())
             .prefer_socket(false)
-            .wait_timeout(None)
-            .into();
-        let conn = open(opts.clone()).await?;
+            .wait_timeout(None);
+        let (conn, opts, transport) = match mysql_tls::setup(config).await? {
+            None => {
+                let opts: Opts = base.into();
+                (open(opts.clone()).await?, opts, Transport::Plain)
+            }
+            Some(tls) => {
+                let opts: Opts = base.clone().ssl_opts(Some(tls.ssl.clone())).into();
+                match dial(opts.clone(), CONNECT_WAIT).await? {
+                    Ok(conn) => (conn, opts, tls.transport),
+                    Err(e) if mysql_tls::not_offered(&e) => {
+                        let mode = config.tls().mode;
+                        if mode != olv_core::TlsMode::Prefer {
+                            return Err(DriverError::connect(format!(
+                                "the server does not offer TLS, and Security is set to {}. Turn \
+                                 TLS on at the server, or set Security to Prefer or Off",
+                                mode.label()
+                            )));
+                        }
+                        // Prefer: plain only when the server has no TLS at
+                        // all, never after a failed handshake.
+                        let opts: Opts = base.into();
+                        (open(opts.clone()).await?, opts, Transport::Plain)
+                    }
+                    Err(e) => {
+                        let mut err = match mysql_tls::rustls_in(&e) {
+                            Some(r) => DriverError::connect(tls.why.say(r)),
+                            None => map_err(&e),
+                        };
+                        err.kind = ErrorKind::Connect;
+                        return Err(err);
+                    }
+                }
+            }
+        };
         let mut session = Self {
             id: conn.id(),
             conn: Some(conn),
@@ -93,6 +115,7 @@ impl MySqlSession {
             runtime: Handle::current(),
             paged: None,
             side: None,
+            transport,
         };
         if config.is_read_only() {
             // Enforced by the server, not just the UI (MySQL 5.6.5+, MariaDB 10.0+).
@@ -191,6 +214,10 @@ impl MySqlSession {
 
 #[async_trait]
 impl Session for MySqlSession {
+    fn transport(&self) -> Transport {
+        self.transport
+    }
+
     async fn namespaces(&mut self) -> Result<Option<Namespaces>, DriverError> {
         let current = self
             .rows("select database()")
@@ -811,19 +838,191 @@ async fn open(opts: Opts) -> Result<Conn, DriverError> {
 }
 
 async fn open_within(opts: Opts, wait: Duration) -> Result<Conn, DriverError> {
+    dial(opts, wait).await?.map_err(|e| {
+        let mut err = map_err(&e);
+        err.kind = ErrorKind::Connect;
+        err
+    })
+}
+
+/// Connects, giving the driver's own error back (TLS needs a closer look);
+/// the outer error is a server that never answered.
+async fn dial(opts: Opts, wait: Duration) -> Result<Result<Conn, mysql_async::Error>, DriverError> {
     let at = format!("{}:{}", opts.ip_or_hostname(), opts.tcp_port());
-    match tokio::time::timeout(wait, Conn::new(opts)).await {
-        Ok(Ok(c)) => Ok(c),
-        Ok(Err(e)) => {
-            let mut err = map_err(&e);
-            err.kind = ErrorKind::Connect;
-            Err(err)
+    tokio::time::timeout(wait, Conn::new(opts))
+        .await
+        .map_err(|_| {
+            DriverError::connect(format!(
+                "{at} took the connection but did not answer within {} s. \
+                 Is it a MySQL or MariaDB server, and is the port right?",
+                wait.as_secs()
+            ))
+        })
+}
+
+/// TLS for MySQL and MariaDB, from the connection's Security setting.
+///
+/// mysql_async builds the rustls config itself, so two of its gaps are
+/// worked around here: it needs a process-wide crypto provider (ring, as
+/// the rest of the app), and its "skip the name check" looks for text that
+/// rustls 0.23 no longer prints. So Verify CA first learns a name the
+/// certificate is for (a short TLS handshake that stops at the
+/// certificate), then connects fully verified against that name: the CA is
+/// checked on the real connection, never trusted from the probe.
+mod mysql_tls {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use mysql_async::{ClientIdentity, SslOpts};
+    use olv_core::{ConnectionConfig, TlsMode};
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, ServerName};
+    use rustls::{CertificateError, ClientConfig, RootCertStore};
+
+    use crate::tls::{Explain, TlsFiles};
+    use crate::{DriverError, Transport};
+
+    pub(super) struct Tls {
+        pub ssl: SslOpts,
+        pub why: Explain,
+        pub transport: Transport,
+    }
+
+    pub(super) async fn setup(config: &ConnectionConfig) -> Result<Option<Tls>, DriverError> {
+        let tls = config.tls();
+        if tls.mode == TlsMode::Off {
+            return Ok(None);
         }
-        Err(_) => Err(DriverError::connect(format!(
-            "{at} took the connection but did not answer within {} s. \
-             Is it a MySQL or MariaDB server, and is the port right?",
-            wait.as_secs()
-        ))),
+        // mysql_async calls ClientConfig::builder(), which needs this.
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let files = crate::tls::files(&tls)?;
+        let host = config.tls_server_name();
+        let why = Explain {
+            host: host.clone(),
+            ca_file: tls.ca_file.clone().filter(|f| !f.trim().is_empty()),
+            cert_file: tls.cert_file.clone().filter(|f| !f.trim().is_empty()),
+        };
+        // The same CAs as PostgreSQL: the CA file, else this PC's store.
+        let roots: Vec<Vec<u8>> = match &files.ca {
+            Some(pem) => vec![pem.clone()],
+            None => files.this_pc.clone(),
+        };
+        let name = match tls.mode {
+            TlsMode::VerifyCa => {
+                let dialled = config.host.as_deref().unwrap_or("localhost");
+                let port = config.port.unwrap_or(3306);
+                name_on_certificate(dialled, port, &files)
+                    .await
+                    .unwrap_or(host)
+            }
+            _ => host,
+        };
+        let mut ssl = SslOpts::default()
+            .with_root_certs(roots.into_iter().map(Into::into).collect())
+            // Only the CAs above when checking; mysql_async refuses an empty
+            // list even when it checks nothing (Prefer, Require).
+            .with_disable_built_in_roots(tls.mode.checks_ca())
+            .with_danger_tls_hostname_override(Some(name))
+            .with_client_identity(
+                files
+                    .identity
+                    .map(|(cert, key)| ClientIdentity::new(cert.into(), key.into())),
+            );
+        if !tls.mode.checks_ca() {
+            ssl = ssl.with_danger_accept_invalid_certs(true);
+        }
+        Ok(Some(Tls {
+            ssl,
+            why,
+            transport: Transport::Tls {
+                verified: tls.mode.checks_ca(),
+            },
+        }))
+    }
+
+    /// The server has no TLS at all (it did not offer it in its greeting).
+    pub(super) fn not_offered(e: &mysql_async::Error) -> bool {
+        matches!(
+            e,
+            mysql_async::Error::Driver(mysql_async::DriverError::NoClientSslFlagFromServer)
+        )
+    }
+
+    pub(super) fn rustls_in(e: &mysql_async::Error) -> Option<&rustls::Error> {
+        use mysql_async::{IoError, TlsError};
+        match e {
+            mysql_async::Error::Io(IoError::Tls(TlsError::Tls(r))) => Some(r),
+            mysql_async::Error::Io(IoError::Io(io)) => crate::tls::find_rustls(io),
+            other => crate::tls::find_rustls(other),
+        }
+    }
+
+    /// A name on the server's certificate, when it chains to a trusted CA.
+    /// Greets the server, asks for TLS and checks the certificate against a
+    /// name it cannot have: the refusal lists the names it does have. Sends
+    /// nothing else; `None` on any trouble (the real connect says why).
+    pub(super) async fn name_on_certificate(
+        host: &str,
+        port: u16,
+        files: &TlsFiles,
+    ) -> Option<String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut roots = RootCertStore::empty();
+        match &files.ca {
+            Some(pem) => {
+                let certs = CertificateDer::pem_slice_iter(pem).filter_map(Result::ok);
+                roots.add_parsable_certificates(certs);
+            }
+            None => {
+                let certs = files
+                    .this_pc
+                    .iter()
+                    .map(|d| CertificateDer::from(d.clone()));
+                roots.add_parsable_certificates(certs);
+            }
+        }
+        let config = ClientConfig::builder_with_provider(crate::tls::ring())
+            .with_safe_default_protocol_versions()
+            .ok()?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let probe = async {
+            let mut sock = tokio::net::TcpStream::connect((host, port)).await.ok()?;
+            // The server speaks first: one packet (3-byte length, sequence).
+            let mut head = [0u8; 4];
+            sock.read_exact(&mut head).await.ok()?;
+            let len = u32::from_le_bytes([head[0], head[1], head[2], 0]) as usize;
+            let mut greeting = vec![0u8; len];
+            sock.read_exact(&mut greeting).await.ok()?;
+            if greeting.first() == Some(&0xff) {
+                return None; // an error packet, e.g. this host is blocked
+            }
+            // SSLRequest: capabilities (LONG_PASSWORD, PROTOCOL_41, SSL,
+            // SECURE_CONNECTION), max packet size, utf8mb4, 23 zero bytes.
+            let caps: u32 = 0x1 | 0x200 | 0x800 | 0x8000;
+            let mut req = vec![32, 0, 0, 1];
+            req.extend(caps.to_le_bytes());
+            req.extend((16u32 << 20).to_le_bytes());
+            req.push(45);
+            req.extend([0u8; 23]);
+            sock.write_all(&req).await.ok()?;
+            let nobody = ServerName::try_from("olvanthe.invalid").ok()?;
+            let err = tokio_rustls::TlsConnector::from(Arc::new(config))
+                .connect(nobody, sock)
+                .await
+                .err()?;
+            match crate::tls::find_rustls(&err)? {
+                rustls::Error::InvalidCertificate(CertificateError::NotValidForNameContext {
+                    presented,
+                    ..
+                }) => crate::tls::a_name_on_it(presented),
+                _ => None,
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), probe)
+            .await
+            .ok()
+            .flatten()
     }
 }
 
@@ -1590,5 +1789,173 @@ mod tests {
     #[tokio::test]
     async fn mariadb_paging() {
         paging("OLV_TEST_MARIADB").await;
+    }
+}
+
+#[cfg(test)]
+mod tls_tests {
+    //! TLS against the LAN lab's servers (`OLV_TEST_MYSQL`, `OLV_TEST_MARIADB`:
+    //! their own self-signed certificates), and the Verify CA name probe
+    //! against a stand-in server using the TLS lab's files
+    //! (`tools/tls-lab.sh`, `target/tls-lab`).
+    use super::*;
+    use olv_core::{Engine, TlsMode, TlsSettings};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    fn config(var: &str, mode: TlsMode) -> Option<(ConnectionConfig, Option<String>)> {
+        let url = std::env::var(var).ok()?;
+        let rest = url.strip_prefix("mysql://")?;
+        let (auth, hostpart) = rest.split_once('@')?;
+        let (user, pass) = auth.split_once(':')?;
+        let (hostport, _) = hostpart.split_once('/').unwrap_or((hostpart, ""));
+        let (host, port) = hostport.split_once(':').unwrap_or((hostport, "3306"));
+        let mut c = ConnectionConfig::new("tls", Engine::Mysql);
+        c.host = Some(host.into());
+        c.port = port.parse().ok();
+        c.user = Some(user.into());
+        c.tls = Some(TlsSettings {
+            mode,
+            ..Default::default()
+        });
+        Some((c, Some(pass.to_owned())))
+    }
+
+    async fn cipher(s: &mut MySqlSession) -> String {
+        let rows: Vec<(String, String)> = s
+            .main()
+            .unwrap()
+            .query("SHOW SESSION STATUS LIKE 'Ssl_version'")
+            .await
+            .unwrap();
+        rows.first().map(|r| r.1.clone()).unwrap_or_default()
+    }
+
+    async fn prefer_encrypts_off_does_not(var: &str) {
+        let Some((cfg, pass)) = config(var, TlsMode::Prefer) else {
+            eprintln!("{var} not set; skipping");
+            return;
+        };
+        let mut s = MySqlSession::connect(&cfg, pass.as_deref()).await.unwrap();
+        assert_eq!(s.transport(), Transport::Tls { verified: false });
+        assert!(cipher(&mut s).await.starts_with("TLSv1."), "encrypted");
+        // A side connection (cancel, schema tree) uses TLS too.
+        let mut side = open(s.opts.clone()).await.unwrap();
+        let v: Option<(String, String)> = side
+            .query_first("SHOW SESSION STATUS LIKE 'Ssl_version'")
+            .await
+            .unwrap();
+        assert!(v.unwrap().1.starts_with("TLSv1."));
+
+        let (cfg, pass) = config(var, TlsMode::Off).unwrap();
+        let mut s = MySqlSession::connect(&cfg, pass.as_deref()).await.unwrap();
+        assert_eq!(s.transport(), Transport::Plain);
+        assert_eq!(cipher(&mut s).await, "");
+
+        let (cfg, pass) = config(var, TlsMode::Require).unwrap();
+        let mut s = MySqlSession::connect(&cfg, pass.as_deref()).await.unwrap();
+        assert!(cipher(&mut s).await.starts_with("TLSv1."));
+    }
+
+    #[tokio::test]
+    async fn mysql_prefer_encrypts() {
+        prefer_encrypts_off_does_not("OLV_TEST_MYSQL").await;
+    }
+
+    #[tokio::test]
+    async fn mariadb_prefer_encrypts() {
+        prefer_encrypts_off_does_not("OLV_TEST_MARIADB").await;
+    }
+
+    /// The lab servers use the certificate the server made for itself, so
+    /// a verify mode refuses, in words.
+    #[tokio::test]
+    async fn verify_says_when_no_trusted_ca_signed_it() {
+        for var in ["OLV_TEST_MYSQL", "OLV_TEST_MARIADB"] {
+            let Some((cfg, pass)) = config(var, TlsMode::VerifyFull) else {
+                continue;
+            };
+            let e = MySqlSession::connect(&cfg, pass.as_deref())
+                .await
+                .err()
+                .expect("must refuse");
+            assert_eq!(e.kind, ErrorKind::Connect);
+            assert!(
+                e.message.contains("not signed by a CA this PC trusts"),
+                "{var}: {}",
+                e.message
+            );
+        }
+    }
+
+    fn lab(file: &str) -> Option<PathBuf> {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tls-lab")
+            .join(file);
+        p.exists().then_some(p)
+    }
+
+    /// A stand-in server: greets like MySQL, takes the SSLRequest, then
+    /// shows the TLS lab's certificate (issued for localhost only).
+    async fn stand_in() -> Option<u16> {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let chain = CertificateDer::pem_file_iter(lab("server.crt")?)
+            .ok()?
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        let key = PrivateKeyDer::from_pem_file(lab("server.key")?).ok()?;
+        let config = rustls::ServerConfig::builder_with_provider(crate::tls::ring())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(chain, key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let greeting = b"\x0a8.4.0-standin\0";
+                    let mut packet = vec![greeting.len() as u8, 0, 0, 0];
+                    packet.extend(greeting);
+                    sock.write_all(&packet).await.unwrap();
+                    let mut req = [0u8; 36];
+                    sock.read_exact(&mut req).await.unwrap();
+                    assert_eq!(req[3], 1, "sequence 1");
+                    let caps = u32::from_le_bytes([req[4], req[5], req[6], req[7]]);
+                    assert!(caps & 0x800 != 0, "asks for SSL");
+                    let _ = acceptor.accept(sock).await;
+                });
+            }
+        });
+        Some(port)
+    }
+
+    fn files(ca: &str) -> crate::tls::TlsFiles {
+        crate::tls::TlsFiles {
+            ca: Some(std::fs::read(lab(ca).unwrap()).unwrap()),
+            this_pc: Vec::new(),
+            identity: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_ca_learns_the_name_on_the_certificate() {
+        let Some(port) = stand_in().await else {
+            eprintln!("target/tls-lab missing (tools/tls-lab.sh); skipping");
+            return;
+        };
+        // Dialled as 127.0.0.1; the certificate is for localhost.
+        let name = mysql_tls::name_on_certificate("127.0.0.1", port, &files("ca.crt")).await;
+        assert_eq!(name.as_deref(), Some("localhost"));
+        // Signed by a CA the user did not pick: no name, so the real
+        // connect checks the CA and says so.
+        let none = mysql_tls::name_on_certificate("127.0.0.1", port, &files("other-ca.crt")).await;
+        assert_eq!(none, None);
     }
 }
