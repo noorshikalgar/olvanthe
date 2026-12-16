@@ -4,6 +4,7 @@ description = "Terminal emulation (alacritty_terminal) on a PTY, with a render-r
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 authors.workspace = true
 
 [dependencies]

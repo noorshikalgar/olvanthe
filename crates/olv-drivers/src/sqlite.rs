@@ -41,7 +41,7 @@ impl SqliteSession {
                     | OpenFlags::SQLITE_OPEN_CREATE
                     | OpenFlags::SQLITE_OPEN_URI
             };
-            let conn = Connection::open_with_flags(&path, flags)
+            let mut conn = Connection::open_with_flags(&path, flags)
                 .map_err(|e| DriverError::connect(format!("could not open {path}: {e}")))?;
             if read_only {
                 conn.pragma_update(None, "query_only", true)
@@ -56,7 +56,8 @@ impl SqliteSession {
             conn.progress_handler(
                 1000,
                 Some(move || flag.swap(false, std::sync::atomic::Ordering::Relaxed)),
-            );
+            )
+            .map_err(map_err)?;
             Ok(Self {
                 conn: Arc::new(Mutex::new(conn)),
                 cancel,
@@ -120,7 +121,6 @@ fn send_columns(
 ) -> Result<usize, DriverError> {
     let columns: Vec<Column> = stmt
         .columns()
-        .iter()
         .map(|c| Column::new(c.name(), c.decl_type().unwrap_or("")))
         .collect();
     let width = columns.len();

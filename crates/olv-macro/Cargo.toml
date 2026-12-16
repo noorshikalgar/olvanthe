@@ -4,6 +4,7 @@ description = "Rhai macro engine (v0.4)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 authors.workspace = true
 
 [dependencies]

@@ -4,6 +4,7 @@ description = "Data models, settings, history store and the event bus"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 authors.workspace = true
 
 [dependencies]

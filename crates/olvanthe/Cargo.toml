@@ -4,6 +4,7 @@ description = "Database client and SSH terminal in one native window"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 authors.workspace = true
 
 [dependencies]

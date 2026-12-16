@@ -4,6 +4,7 @@ description = "SSH sessions, host key checks, shells and port forwards"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 authors.workspace = true
 
 [dependencies]
