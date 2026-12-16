@@ -1139,13 +1139,20 @@ impl Workspace {
                     this.refresh_target(cx);
                 }
             }),
-            // Typing schedules an autosave; a big script stops wrapping.
-            cx.subscribe_in(&editor, window, |this, _, ev: &InputEvent, window, cx| {
-                if matches!(ev, InputEvent::Change) {
-                    this.fit_wrap_to_size(window, cx);
-                    this.save_session_soon(window, cx);
-                }
-            }),
+            // Typing schedules an autosave; a big script stops wrapping. The
+            // editor drops an error's squiggle on an edit but not its hover
+            // box, so that goes here.
+            cx.subscribe_in(
+                &editor,
+                window,
+                |this, editor, ev: &InputEvent, window, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        editor.update(cx, |e, cx| e.clear_diagnostic_popover(cx));
+                        this.fit_wrap_to_size(window, cx);
+                        this.save_session_soon(window, cx);
+                    }
+                },
+            ),
             cx.subscribe_in(
                 &table,
                 window,
@@ -3299,16 +3306,21 @@ impl Workspace {
                     Diagnostic::new(start..end, message).with_severity(DiagnosticSeverity::Error),
                 );
             }
+            // A box still up for the last error would point at old text.
+            e.clear_diagnostic_popover(cx);
             cx.notify();
         });
     }
 
+    /// Takes the squiggles away, and the hover box with them: the editor
+    /// keeps that box separately and would leave it floating.
     fn clear_error_marks(&mut self, cx: &mut Context<Self>) {
         self.doc.editor.update(cx, |e, cx| {
             if let Some(d) = e.diagnostics_mut().filter(|d| !d.is_empty()) {
                 d.clear();
                 cx.notify();
             }
+            e.clear_diagnostic_popover(cx);
         });
     }
 

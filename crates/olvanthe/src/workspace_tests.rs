@@ -1996,6 +1996,50 @@ fn sql_errors_jump_to_their_position(cx: &mut TestAppContext) {
     assert_eq!(cursor, 17);
 }
 
+/// The error's hover box goes with the error: a stale "syntax error at or
+/// near" box stayed over the editor after the text was fixed and run.
+#[gpui::test]
+fn an_error_popup_goes_with_its_error(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let ws = f.ws.clone();
+    let shown = |f: &mut Fixture| {
+        f.ws.read_with(&f.cx, |w, cx| {
+            w.doc.editor.read(cx).diagnostic_popover().is_some()
+        })
+    };
+    let hover_the_error = |f: &mut Fixture| {
+        let ws = f.ws.clone();
+        f.cx.update(|_, cx| {
+            ws.update(cx, |w, cx| {
+                w.mark_error(7..11, "column \"nope\" does not exist".into(), cx);
+                w.doc.editor.update(cx, |e, cx| {
+                    let entry = e
+                        .diagnostics_mut()
+                        .and_then(|d| d.iter().next().cloned())
+                        .expect("marked");
+                    // What the mouse resting on the squiggle does.
+                    e.present_diagnostic(entry, cx);
+                });
+            })
+        });
+        f.cx.run_until_parked();
+        assert!(shown(f), "the hover box is up");
+    };
+
+    // Run again (here: the marks cleared as a run starts).
+    set_sql(&mut f, "select nope from items");
+    hover_the_error(&mut f);
+    f.cx.update(|_, cx| ws.update(cx, |w, cx| w.clear_error_marks(cx)));
+    f.cx.run_until_parked();
+    assert!(!shown(&mut f), "a new run takes the old box away");
+
+    // Type in the editor: it drops the squiggle, and the box goes with it.
+    hover_the_error(&mut f);
+    f.cx.simulate_keystrokes("end space");
+    f.cx.run_until_parked();
+    assert!(!shown(&mut f), "an edit takes the box away");
+}
+
 #[gpui::test]
 fn tooltips_warm_up_while_exploring(cx: &mut TestAppContext) {
     let _f = setup(cx, Environment::Local);
