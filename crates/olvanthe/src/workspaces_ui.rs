@@ -532,7 +532,7 @@ impl Workspace {
                 terms.push((v.clone(), info));
                 false
             }
-            MainTab::Query(_) => true,
+            MainTab::Query(_) | MainTab::Macro(_) => true,
         });
         self.active_tab = self.active_tab.min(self.tabs.len().saturating_sub(1));
         let tunnels = std::mem::take(&mut self.tunnel_runs)

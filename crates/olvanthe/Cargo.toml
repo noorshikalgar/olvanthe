@@ -20,6 +20,7 @@ olv-sql.workspace = true
 olv-grid.workspace = true
 olv-term.workspace = true
 olv-ssh.workspace = true
+olv-macro.workspace = true
 tokio.workspace = true
 futures.workspace = true
 uuid.workspace = true

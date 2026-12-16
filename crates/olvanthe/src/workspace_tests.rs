@@ -5264,3 +5264,436 @@ fn terminal_follows_the_window_size(cx: &mut TestAppContext) {
     assert!(c2 < cols && r2 < rows, "{cols}x{rows} → {c2}x{r2}");
     assert_eq!(last_resize(&mut rx), Some((c2, r2)), "the program is told");
 }
+
+// ---- macros -------------------------------------------------------------------------
+
+/// Writes `<data>/macros/<name>.rhai` and reads the folder again.
+fn write_macro(f: &mut Fixture, name: &str, text: &str) {
+    let dir = f._dir.path().join("macros");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{name}.rhai")), text).unwrap();
+    f.ws.update(&mut f.cx, |w, cx| w.refresh_macros(cx));
+}
+
+fn macro_view(w: &Workspace, name: &str, cx: &gpui_kit::App) -> Option<Entity<super::MacroView>> {
+    w.tabs.iter().find_map(|t| match t {
+        super::MainTab::Macro(m) if m.read(cx).name == name => Some(m.clone()),
+        _ => None,
+    })
+}
+
+/// Waits for a macro run to end and returns its log as "name status" lines.
+fn macro_done(f: &mut Fixture, name: &str) -> (olv_macro::Outcome, Vec<String>) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        f.cx.executor().advance_clock(crate::io::TICK);
+        f.cx.run_until_parked();
+        let out = f.cx.update(|_, cx| {
+            let w = f.ws.read(cx);
+            let v = macro_view(w, name, cx)?;
+            let run = v.read(cx).run.as_ref()?;
+            let o = run.outcome.clone()?;
+            let log = run
+                .rows
+                .iter()
+                .map(|r| format!("{} {:?}", r.name, r.status))
+                .collect::<Vec<_>>();
+            Some((o, log))
+        });
+        if let Some(o) = out {
+            return o;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "macro {name} did not end"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Waits until a run of `name` asks the user something.
+fn macro_waiting(f: &mut Fixture, name: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        f.cx.executor().advance_clock(crate::io::TICK);
+        f.cx.run_until_parked();
+        let asking = f.cx.update(|_, cx| {
+            let w = f.ws.read(cx);
+            macro_view(w, name, cx)
+                .and_then(|v| v.read(cx).run.as_ref().map(|r| r.waiting.is_some()))
+                .unwrap_or(false)
+        });
+        if asking {
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            let state = f.cx.update(|_, cx| {
+                let w = f.ws.read(cx);
+                macro_view(w, name, cx).map(|v| {
+                    let v = v.read(cx);
+                    let run = v.run.as_ref();
+                    format!(
+                        "{:?} {:?}",
+                        run.map(|r| r
+                            .rows
+                            .iter()
+                            .map(|r| (r.name, r.status, r.output.clone()))
+                            .collect::<Vec<_>>()),
+                        run.and_then(|r| r.outcome.clone())
+                    )
+                })
+            });
+            panic!("macro {name} never asked: {state:?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn run_macro(f: &mut Fixture, name: &str) {
+    let a = super::RunMacro { name: name.into() };
+    f.cx.dispatch_action(a);
+}
+
+#[gpui::test]
+fn a_macro_runs_its_steps_and_logs_each(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let out = f._dir.path().join("out").join("items-{date}.csv");
+    let out = out.to_string_lossy().replace('\\', "/");
+    write_macro(
+        &mut f,
+        "report",
+        &format!(
+            "//! description: count the items, add one, save a CSV\n\
+             let db = connect(\"test-db\");\n\
+             let r = run_sql(db, \"select * from items order by id\");\n\
+             assert(r.count == 3, \"three items\");\n\
+             run_sql(db, \"insert into items (name) values ('d')\");\n\
+             save(r, \"csv\", \"{out}\");\n\
+             print(`saved ${{r.count}}`);\n"
+        ),
+    );
+    // The palette lists it, by name.
+    f.cx.simulate_keystrokes("ctrl-shift-r");
+    f.cx.run_until_parked();
+    let names = f.ws.read_with(&f.cx, |w, _| {
+        w.palette_entries()
+            .into_iter()
+            .map(|e| e.0)
+            .collect::<Vec<_>>()
+    });
+    assert!(names.iter().any(|n| n == "Run macro: report"), "{names:?}");
+    assert!(names.iter().any(|n| n == "Dry run macro: report"));
+    f.cx.simulate_keystrokes("escape");
+
+    run_macro(&mut f, "report");
+    let (outcome, log) = macro_done(&mut f, "report");
+    assert!(
+        matches!(outcome, olv_macro::Outcome::Finished { .. }),
+        "{outcome:?} {log:?}"
+    );
+    assert_eq!(
+        log,
+        [
+            "connect Ok",
+            "run_sql Ok",
+            "assert Ok",
+            "run_sql Ok",
+            "save Ok",
+            "print Ok"
+        ]
+    );
+    assert_eq!(count_items(&f), 4, "the insert ran");
+    let saved = std::fs::read_dir(f._dir.path().join("out"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let csv = std::fs::read_to_string(saved).unwrap();
+    assert!(csv.starts_with("id,name"), "{csv}");
+    assert_eq!(csv.lines().count(), 4);
+    // The macro tab is in front, its end said in Messages and a notice.
+    f.ws.read_with(&f.cx, |w, cx| {
+        assert!(matches!(w.tabs[w.active_tab], super::MainTab::Macro(_)));
+        assert!(w
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.contains("report finished")));
+        assert_eq!(w.macro_status.get("report"), Some(&olv_macro::Status::Ok));
+        let _ = cx;
+    });
+}
+
+#[gpui::test]
+fn a_dry_run_lists_the_steps_and_runs_nothing(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    write_macro(
+        &mut f,
+        "cleanup",
+        "let db = connect(\"test-db\");\n\
+         let n = run_sql(db, \"select count(*) from items\");\n\
+         run_sql(db, \"delete from items\");\n\
+         let t = open_terminal(\"local\");\n\
+         run_shell(t, \"echo hi\");\n",
+    );
+    f.cx.dispatch_action(super::DryRunMacro {
+        name: "cleanup".into(),
+    });
+    f.cx.run_until_parked();
+    let steps = f.cx.update(|_, cx| {
+        let v = macro_view(f.ws.read(cx), "cleanup", cx).expect("the macro tab opened");
+        let dry = v
+            .read(cx)
+            .dry
+            .clone()
+            .expect("a dry run")
+            .expect("it compiles");
+        dry.iter()
+            .map(|s| format!("{} {} {}", s.line, s.name, s.kind.word()))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        steps,
+        [
+            "1 connect connect",
+            "2 run_sql reads",
+            "3 run_sql writes",
+            "4 open_terminal connect",
+            "5 run_shell shell"
+        ]
+    );
+    assert_eq!(count_items(&f), 3, "nothing ran");
+    assert!(on_screen(&mut f, "dry-step-2"));
+    // A broken script says where.
+    write_macro(&mut f, "broken", "let x = ;\n");
+    f.cx.dispatch_action(super::DryRunMacro {
+        name: "broken".into(),
+    });
+    f.cx.run_until_parked();
+    let err = f.cx.update(|_, cx| {
+        let v = macro_view(f.ws.read(cx), "broken", cx).unwrap();
+        v.read(cx).dry.clone().unwrap().unwrap_err()
+    });
+    assert!(err.contains("line 1"), "{err}");
+}
+
+#[gpui::test]
+fn a_macro_asks_before_writing_on_prod(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Prod);
+    let script = "let db = connect(\"test-db\");\n\
+                  run_sql(db, \"insert into items (name) values ('p')\");\n\
+                  run_sql(db, \"insert into items (name) values ('q')\");\n";
+    write_macro(&mut f, "fix", script);
+    // No: nothing is written and the macro stops.
+    run_macro(&mut f, "fix");
+    macro_waiting(&mut f, "fix");
+    assert!(on_screen(&mut f, "macro-confirm"));
+    f.cx.simulate_keystrokes("escape");
+    let (outcome, _) = macro_done(&mut f, "fix");
+    assert!(
+        matches!(outcome, olv_macro::Outcome::Stopped { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(count_items(&f), 3);
+
+    // Yes, with the connection's name typed: the first write asks, the
+    // second does not.
+    run_macro(&mut f, "fix");
+    f.cx.run_until_parked();
+    macro_waiting(&mut f, "fix");
+    f.cx.simulate_keystrokes("enter");
+    f.cx.run_until_parked();
+    assert_eq!(count_items(&f), 3, "Enter alone does not confirm on Prod");
+    f.cx.simulate_input("test-db");
+    f.cx.simulate_keystrokes("enter");
+    let (outcome, log) = macro_done(&mut f, "fix");
+    assert!(
+        matches!(outcome, olv_macro::Outcome::Finished { .. }),
+        "{outcome:?} {log:?}"
+    );
+    assert_eq!(count_items(&f), 5);
+}
+
+#[gpui::test]
+fn a_macro_refuses_writes_on_a_read_only_connection(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    f.ws.update(&mut f.cx, |w, _| {
+        let mut c = w.store.all()[0].clone();
+        c.read_only = Some(true);
+        w.store.upsert(c).unwrap();
+    });
+    write_macro(
+        &mut f,
+        "ro",
+        "let db = connect(\"test-db\");\nrun_sql(db, \"delete from items\");\n",
+    );
+    run_macro(&mut f, "ro");
+    let (outcome, log) = macro_done(&mut f, "ro");
+    match outcome {
+        olv_macro::Outcome::Failed { error, line, .. } => {
+            assert!(error.contains("read-only"), "{error}");
+            assert_eq!(line, Some(2));
+        }
+        o => panic!("{o:?}"),
+    }
+    assert_eq!(log, ["connect Ok", "run_sql Failed"]);
+    assert_eq!(count_items(&f), 3);
+    assert!(on_screen(&mut f, "macro-error"));
+}
+
+#[gpui::test]
+fn a_macro_prompt_and_its_answer(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    write_macro(
+        &mut f,
+        "ask",
+        "let db = connect(\"test-db\");\n\
+         let n = prompt(\"Name of the new item?\");\n\
+         run_sql(db, `insert into items (name) values ('${n}')`);\n",
+    );
+    run_macro(&mut f, "ask");
+    macro_waiting(&mut f, "ask");
+    assert!(on_screen(&mut f, "macro-prompt"));
+    f.cx.simulate_input("zed");
+    f.cx.simulate_keystrokes("enter");
+    let (outcome, _) = macro_done(&mut f, "ask");
+    assert!(
+        matches!(outcome, olv_macro::Outcome::Finished { .. }),
+        "{outcome:?}"
+    );
+    let conn = rusqlite::Connection::open(&f.db).unwrap();
+    let last: String = conn
+        .query_row("select name from items order by id desc limit 1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(last, "zed");
+}
+
+#[gpui::test]
+fn stop_ends_a_running_macro(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    write_macro(&mut f, "spin", "let x = 0;\nloop { x += 1; }\n");
+    run_macro(&mut f, "spin");
+    f.cx.run_until_parked();
+    let running = f.cx.update(|_, cx| {
+        macro_view(f.ws.read(cx), "spin", cx).is_some_and(|v| v.read(cx).running())
+    });
+    assert!(running);
+    // A running macro's tab stays open.
+    let ix = f.ws.read_with(&f.cx, |w, _| w.active_tab);
+    f.cx.update(|window, cx| f.ws.update(cx, |w, cx| w.close_tab(ix, window, cx)));
+    assert!(f
+        .cx
+        .update(|_, cx| macro_view(f.ws.read(cx), "spin", cx).is_some()));
+    f.cx.simulate_keystrokes("ctrl-.");
+    let (outcome, _) = macro_done(&mut f, "spin");
+    assert!(
+        matches!(outcome, olv_macro::Outcome::Stopped { .. }),
+        "{outcome:?}"
+    );
+}
+
+#[gpui::test]
+fn a_macro_shortcut_and_on_connect(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    write_macro(
+        &mut f,
+        "keyed",
+        "//! key: ctrl-alt-9\nlet db = connect(\"test-db\");\nrun_sql(db, \"insert into items (name) values ('k')\");\n",
+    );
+    f.cx.simulate_keystrokes("ctrl-alt-9");
+    let (outcome, _) = macro_done(&mut f, "keyed");
+    assert!(
+        matches!(outcome, olv_macro::Outcome::Finished { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(count_items(&f), 4);
+
+    // on_connect: runs when test-db connects, behind the SQL tab.
+    write_macro(
+        &mut f,
+        "hello",
+        "//! on_connect: test-db\nlet db = connect(\"test-db\");\nrun_sql(db, \"insert into items (name) values ('h')\");\n",
+    );
+    let id = f.ws.read_with(&f.cx, |w, _| w.store.all()[0].id);
+    // A new SQL tab connecting to it.
+    f.cx.update(|window, cx| {
+        f.ws.update(cx, |w, cx| {
+            w.open_query_tab(None, "", window, cx);
+            w.connect(id, window, cx);
+        })
+    });
+    let (outcome, _) = macro_done(&mut f, "hello");
+    // It ran behind the SQL tab, which stays in front.
+    f.ws.read_with(&f.cx, |w, _| {
+        assert!(matches!(w.tabs[w.active_tab], super::MainTab::Query(_)));
+    });
+    assert!(
+        matches!(outcome, olv_macro::Outcome::Finished { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(count_items(&f), 5);
+}
+
+#[gpui::test]
+fn new_macro_writes_the_template_and_saves(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    f.cx.dispatch_action(super::NewMacro);
+    f.cx.run_until_parked();
+    let path = f._dir.path().join("macros").join("new-macro.rhai");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("connect(\"test-db\")"), "{text}");
+    // Typing marks it unsaved; Ctrl+S writes it.
+    f.cx.simulate_input("// more\n");
+    f.cx.run_until_parked();
+    let dirty = f.cx.update(|_, cx| {
+        macro_view(f.ws.read(cx), "new-macro", cx).is_some_and(|v| v.read(cx).dirty(cx))
+    });
+    assert!(dirty);
+    f.cx.simulate_keystrokes("ctrl-s");
+    f.cx.run_until_parked();
+    assert!(std::fs::read_to_string(&path).unwrap().contains("// more"));
+    // The Macros page lists it.
+    f.cx.dispatch_action(super::ShowMacros);
+    assert!(on_screen(&mut f, "macro-row-0"));
+}
+
+#[gpui::test]
+fn a_macro_opens_a_terminal_and_a_results_tab(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    write_macro(
+        &mut f,
+        "tabs",
+        "let db = connect(\"test-db\");\n\
+         let r = run_sql(db, \"select * from items order by id\");\n\
+         let t = open_terminal(\"local\");\n\
+         run_shell(t, \"echo olv-$((40+2))\");\n\
+         open_tab(r, \"Items\");\n\
+         notify(\"all done\");\n",
+    );
+    run_macro(&mut f, "tabs");
+    let (outcome, log) = macro_done(&mut f, "tabs");
+    assert!(
+        matches!(outcome, olv_macro::Outcome::Finished { .. }),
+        "{outcome:?} {log:?}"
+    );
+    f.ws.read_with(&f.cx, |w, cx| {
+        // The macro stays in front; the terminal and the rows wait beside it.
+        assert!(
+            matches!(&w.tabs[w.active_tab], super::MainTab::Macro(m) if m.read(cx).name == "tabs")
+        );
+        assert!(w
+            .tabs
+            .iter()
+            .any(|t| matches!(t, super::MainTab::Terminal(_))));
+        let items = w
+            .parked
+            .iter()
+            .chain(std::iter::once(&w.doc))
+            .find(|d| d.title == "Items")
+            .expect("a results tab");
+        assert_eq!(items.table.read(cx).delegate().result.rows.len(), 3);
+        assert!(w.toast.as_ref().is_some_and(|t| t.contains("tabs")));
+    });
+}

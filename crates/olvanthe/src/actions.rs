@@ -38,6 +38,10 @@ actions!(
         ExportTsv,
         ExportNdjson,
         ExportMarkdown,
+        SaveMacro,
+        PickMacro,
+        NewMacro,
+        ShowMacros,
         OpenCommandPalette,
         PaletteUp,
         PaletteDown,
@@ -49,6 +53,20 @@ actions!(
         ToggleFocus,
     ]
 );
+
+/// Runs a macro by its name (palette, a macro's own shortcut).
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = olvanthe, no_json)]
+pub struct RunMacro {
+    pub name: String,
+}
+
+/// Lists a macro's steps without running them.
+#[derive(Clone, PartialEq, Debug, gpui_kit::Action)]
+#[action(namespace = olvanthe, no_json)]
+pub struct DryRunMacro {
+    pub name: String,
+}
 
 /// The editor binds Ctrl+Enter and Ctrl+. itself, so our bindings are also
 /// registered in its "Input" context. Bindings added later win.
@@ -101,6 +119,7 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new(m!("shift-p"), OpenCommandPalette, ctx),
             KeyBinding::new("f1", OpenCommandPalette, ctx),
             KeyBinding::new(m!("shift-h"), ShowHistory, ctx),
+            KeyBinding::new(m!("shift-r"), PickMacro, ctx),
         ]);
     }
 
@@ -112,6 +131,12 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new(m!("shift-c"), CopyRow, ctx),
         ]);
     }
+
+    // A macro tab: Ctrl+S saves the file.
+    cx.bind_keys([
+        KeyBinding::new(m!("s"), SaveMacro, Some("MacroView")),
+        KeyBinding::new(m!("s"), SaveMacro, Some("MacroView > Input")),
+    ]);
 
     // The danger guard: Enter and Esc, also while typing the name (the
     // name field's own Enter binding is deeper, so ours names it too).

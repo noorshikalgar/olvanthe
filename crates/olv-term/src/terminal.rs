@@ -210,6 +210,66 @@ pub struct Terminal {
     exited: bool,
 }
 
+/// A terminal as a script sees it (macros): types into it and reads its
+/// text, from any thread, while the tab keeps showing it.
+#[derive(Clone)]
+pub struct Tap {
+    term: Arc<FairMutex<Term<Listener>>>,
+    sink: Sink,
+}
+
+impl Tap {
+    /// Types `text` as if from the keyboard.
+    pub fn write(&self, text: &str) {
+        self.term.lock().scroll_display(Scroll::Bottom);
+        self.sink.send_bytes(Cow::Owned(text.as_bytes().to_vec()));
+    }
+
+    /// Where the cursor's line is, counted from the oldest line kept. Text
+    /// written after this point is what [`Tap::text_since`] returns. Once
+    /// the history is full ([`SCROLLBACK`] lines) old marks drift by the
+    /// lines dropped since.
+    pub fn mark(&self) -> u64 {
+        let term = self.term.lock();
+        let grid = term.grid();
+        (grid.history_size() as i64 + grid.cursor.point.line.0 as i64).max(0) as u64
+    }
+
+    /// The text from the line at `mark` to the cursor, wrapped lines joined,
+    /// trailing spaces trimmed.
+    pub fn text_since(&self, mark: u64) -> String {
+        use alacritty_terminal::term::cell::Flags;
+        let term = self.term.lock();
+        let grid = term.grid();
+        let history = grid.history_size() as i64;
+        let first = (mark as i64 - history).max(-history) as i32;
+        let last = grid.cursor.point.line.0.max(first);
+        let cols = grid.columns();
+        let mut out = String::new();
+        for l in first..=last {
+            let row = &grid[Line(l)];
+            let mut text = String::new();
+            for c in 0..cols {
+                let cell = &row[Column(c)];
+                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                    continue;
+                }
+                text.push(cell.c);
+            }
+            let wrapped = row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
+            if wrapped {
+                out.push_str(&text);
+            } else {
+                out.push_str(text.trim_end());
+                if l < last {
+                    out.push('\n');
+                }
+            }
+        }
+        out
+    }
+}
+
 /// The output side of a remote terminal: the SSH task feeds received bytes
 /// here, and they go through the same parser a local PTY uses.
 #[derive(Clone)]
@@ -333,6 +393,14 @@ impl Terminal {
 
     pub fn rows(&self) -> usize {
         self.size.rows
+    }
+
+    /// A handle for scripts: type and read from another thread.
+    pub fn tap(&self) -> Tap {
+        Tap {
+            term: self.term.clone(),
+            sink: self.sink.clone(),
+        }
     }
 
     /// Sends bytes to the program (keys, pasted text).
@@ -547,6 +615,32 @@ mod tests {
             }
         }
         (titles, back)
+    }
+
+    /// Macros: a tap types into the terminal and reads only what came after
+    /// its mark, wrapped lines joined and across a scroll.
+    #[test]
+    fn a_tap_types_and_reads_what_came_after() {
+        let (t, feed, mut rx) = Terminal::remote(20, 4);
+        feed.feed(b"old ERROR\r\n$ ");
+        let tap = t.tap();
+        let mark = tap.mark();
+        tap.write("ls\r");
+        let mut typed = Vec::new();
+        while let Ok(RemoteInput::Bytes(b)) = rx.try_recv() {
+            typed.extend(b);
+        }
+        assert_eq!(typed, b"ls\r");
+        feed.feed(b"ls\r\none\r\ntwo\r\nthree\r\nfour\r\n");
+        feed.feed(b"a line much longer than twenty columns\r\nERROR new\r\n$ ");
+        let text = tap.text_since(mark);
+        assert!(text.starts_with("$ ls\none\ntwo"), "{text:?}");
+        assert!(
+            text.contains("a line much longer than twenty columns\n"),
+            "{text:?}"
+        );
+        assert!(text.ends_with("ERROR new\n$"), "{text:?}");
+        assert!(!text.contains("old ERROR"));
     }
 
     /// S4: a server must not be able to type into the shell by asking the

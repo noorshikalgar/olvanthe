@@ -93,6 +93,7 @@ pub(crate) enum SideView {
     History,
     Terminal,
     Tunnels,
+    Macros,
     Settings,
 }
 
@@ -396,6 +397,16 @@ pub struct Workspace {
     reveal_task: Option<Task<()>>,
     /// `session.toml`: restored at start, saved as the user works.
     session_path: std::path::PathBuf,
+    /// `<data folder>/macros`: one `.rhai` file per macro.
+    pub(crate) macros_dir: std::path::PathBuf,
+    pub(crate) macro_list: Vec<olv_macro::MacroFile>,
+    /// Shortcuts already bound, as (keys, macro name).
+    macro_keys: Vec<(String, String)>,
+    /// How each macro's last run ended, for the Macros page.
+    macro_status: HashMap<String, olv_macro::Status>,
+    /// A notice in the corner that goes by itself.
+    toast: Option<String>,
+    toast_gen: u64,
     /// The workspace list; this window shows its current one.
     workspaces: olv_core::Workspaces,
     ws_form: Option<workspaces_ui::WorkspaceForm>,
@@ -567,6 +578,8 @@ enum MainTab {
     /// A SQL tab, by its Doc id.
     Query(EntityId),
     Terminal(Entity<TerminalView>),
+    /// A macro file: editor, dry run and run log.
+    Macro(Entity<MacroView>),
 }
 
 /// How a terminal tab was opened, so a closed one can be opened again.
@@ -654,18 +667,24 @@ pub(crate) fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
 
 /// Indexes into `commands()` whose name has every typed word in it (any
 /// order, any case); names starting with the query come first.
+#[cfg(test)]
 pub(crate) fn palette_matches(query: &str) -> Vec<usize> {
+    let names: Vec<String> = commands().into_iter().map(|c| c.0.to_owned()).collect();
+    matches_in(&names, query)
+}
+
+/// As [`palette_matches`], over any list of names.
+pub(crate) fn matches_in(names: &[String], query: &str) -> Vec<usize> {
     let q = query.trim().to_lowercase();
     let words: Vec<&str> = q.split_whitespace().collect();
-    let all = commands();
-    let mut hits: Vec<(bool, usize)> = all
+    let mut hits: Vec<(bool, usize)> = names
         .iter()
         .enumerate()
-        .filter(|(_, (name, _))| {
+        .filter(|(_, name)| {
             let n = name.to_lowercase();
             words.iter().all(|w| n.contains(w))
         })
-        .map(|(i, (name, _))| (!name.to_lowercase().starts_with(&q), i))
+        .map(|(i, name)| (!name.to_lowercase().starts_with(&q), i))
         .collect();
     hits.sort();
     hits.into_iter().map(|(_, i)| i).collect()
@@ -924,6 +943,12 @@ impl Workspace {
             reveal: None,
             reveal_task: None,
             session_path: std::path::PathBuf::new(),
+            macros_dir: std::path::PathBuf::new(),
+            macro_list: Vec::new(),
+            macro_keys: Vec::new(),
+            macro_status: HashMap::new(),
+            toast: None,
+            toast_gen: 0,
             workspaces: olv_core::Workspaces::load(&root),
             ws_form: None,
             save_task: None,
@@ -952,6 +977,7 @@ impl Workspace {
             active_tab: 0,
         };
         this.settings_path = root.join("settings.toml");
+        this.macros_dir = root.join("macros");
         let ws_dir = this
             .store
             .path()
@@ -1037,6 +1063,8 @@ impl Workspace {
         } else {
             this.doc.want.take()
         };
+        // Macros first: one may run when this connection connects.
+        this.refresh_macros(cx);
         if let Some(id) = start.filter(|id| this.store.get(*id).is_some()) {
             this.connect(id, window, cx);
         }
@@ -1278,7 +1306,7 @@ impl Workspace {
     fn query_docs(&self) -> impl Iterator<Item = &Doc> {
         self.tabs.iter().filter_map(|t| match t {
             MainTab::Query(id) => self.doc_ref(*id),
-            MainTab::Terminal(_) => None,
+            MainTab::Terminal(_) | MainTab::Macro(_) => None,
         })
     }
 
@@ -1361,6 +1389,7 @@ impl Workspace {
         }
         let pool = self.ssh_pool.clone();
         let known_hosts = self.known_hosts.clone();
+        let conn_name = config.name.clone();
         let pending = io::spawn(async move {
             // Through an SSH host: forward a free local port to the database
             // and point the driver at it.
@@ -1402,11 +1431,12 @@ impl Workspace {
                 .await
                 .map_err(DriverError::connect)
                 .and_then(|r| r);
-            let _ = this.update(cx, |this, cx| {
-                let _ = this.in_doc(doc_id, |this| {
+            let _ = this.update_in(cx, |this, window, cx| {
+                let connected = this.in_doc(doc_id, |this| {
                     if this.doc.active != Some(id) {
-                        return; // the user picked another connection meanwhile
+                        return false; // the user picked another connection meanwhile
                     }
+                    let ok = result.is_ok();
                     match result {
                         Ok((session, version, role, tables, columns, cancel, tunnel, ns)) => {
                             this.doc.namespaces = ns;
@@ -1427,7 +1457,12 @@ impl Workspace {
                         }
                     }
                     cx.notify();
+                    ok
                 });
+                // Macros set to run when this connection connects.
+                if connected == Some(true) {
+                    this.macros_on_connect(&conn_name, window, cx);
+                }
             });
         })
         .detach();
@@ -2475,9 +2510,40 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Everything the palette offers: the commands, then each macro.
+    pub(crate) fn palette_entries(&self) -> Vec<(String, Box<dyn Action>)> {
+        let mut all: Vec<(String, Box<dyn Action>)> = commands()
+            .into_iter()
+            .map(|(n, a)| (n.to_owned(), a))
+            .collect();
+        for m in &self.macro_list {
+            all.push((
+                format!("Run macro: {}", m.name),
+                Box::new(RunMacro {
+                    name: m.name.clone(),
+                }),
+            ));
+            all.push((
+                format!("Dry run macro: {}", m.name),
+                Box::new(DryRunMacro {
+                    name: m.name.clone(),
+                }),
+            ));
+        }
+        all
+    }
+
+    fn palette_hits(&self, cx: &App) -> Vec<usize> {
+        let Some(p) = &self.palette else {
+            return Vec::new();
+        };
+        let names: Vec<String> = self.palette_entries().into_iter().map(|e| e.0).collect();
+        matches_in(&names, &p.input.read(cx).value())
+    }
+
     fn palette_move(&mut self, down: bool, cx: &mut Context<Self>) {
+        let n = self.palette_hits(cx).len();
         let Some(p) = &mut self.palette else { return };
-        let n = palette_matches(&p.input.read(cx).value()).len();
         if n == 0 {
             return;
         }
@@ -2499,8 +2565,9 @@ impl Workspace {
 
     fn palette_run(&mut self, _: &PaletteRun, window: &mut Window, cx: &mut Context<Self>) {
         let Some(p) = &self.palette else { return };
-        let hits = palette_matches(&p.input.read(cx).value());
-        if let Some(&ix) = hits.get(p.selected) {
+        let selected = p.selected;
+        let hits = self.palette_hits(cx);
+        if let Some(&ix) = hits.get(selected) {
             self.run_command(ix, window, cx);
         }
     }
@@ -2508,7 +2575,7 @@ impl Workspace {
     /// Closes the palette, puts focus back, then runs the command there, as
     /// if its shortcut had been pressed.
     pub(crate) fn run_command(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((_, action)) = commands().into_iter().nth(ix) else {
+        let Some((_, action)) = self.palette_entries().into_iter().nth(ix) else {
             return;
         };
         self.close_palette(&PaletteClose, window, cx);
@@ -2531,8 +2598,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let query = p.input.read(cx).value().to_string();
-        let hits = palette_matches(&query);
-        let all = commands();
+        let hits = self.palette_hits(cx);
+        let all = self.palette_entries();
         let mut list = v_flex().p_1();
         for (row, &ix) in hits.iter().enumerate() {
             let (name, action) = &all[ix];
@@ -2557,7 +2624,7 @@ impl Workspace {
                     .cursor_pointer()
                     .when(selected, |d| d.bg(colors::bg_selected()))
                     .when(!selected, |d| d.hover(|d| d.bg(colors::bg_elevated())))
-                    .child(div().flex_1().truncate().child(*name))
+                    .child(div().flex_1().truncate().child(name.clone()))
                     .child(
                         div()
                             .flex_shrink_0()
@@ -5434,6 +5501,7 @@ impl Workspace {
             SideView::Connections => self.render_db_page(cx).into_any_element(),
             SideView::Terminal => self.render_terminal_page(cx).into_any_element(),
             SideView::Tunnels => self.render_tunnels_page(window, cx).into_any_element(),
+            SideView::Macros => self.render_macros_page(cx),
             SideView::Settings => self.render_settings_page(window, cx).into_any_element(),
         }
     }
@@ -5618,14 +5686,20 @@ impl Workspace {
                     this.focus_peek(w, cx);
                 })),
             )
-            .child(item(
-                "act-macros",
-                icons::macros(),
-                "Macros",
-                "Macros arrive in v0.4".into(),
-                false,
-                false,
-            ))
+            .child(
+                item(
+                    "act-macros",
+                    icons::macros(),
+                    "Macros",
+                    format!("Scripts that run SQL and terminal steps (run one: {m}+Shift+R)"),
+                    self.show_side && self.side_view == SideView::Macros,
+                    true,
+                )
+                .on_click(cx.listener(|this, _, w, cx| {
+                    this.show_macros_action(&ShowMacros, w, cx);
+                    this.focus_peek(w, cx);
+                })),
+            )
             .child(
                 item(
                     "act-history",
@@ -6451,11 +6525,21 @@ impl Workspace {
                     }
                     (title, None, true)
                 }
+                MainTab::Macro(m) => {
+                    let m = m.read(cx);
+                    running = m.running();
+                    let mut title = m.name.clone();
+                    if m.dirty(cx) {
+                        title.push_str(" •");
+                    }
+                    (title, None, true)
+                }
             };
             let icon = match tab {
                 _ if running => icons::spinner(),
                 MainTab::Query(_) => icons::sql_file(),
                 MainTab::Terminal(_) => icons::terminal(),
+                MainTab::Macro(_) => icons::macros(),
             };
             let pinned = self.is_pinned(ix);
             let tab_id = self.tab_id(ix);
@@ -6590,6 +6674,7 @@ impl Workspace {
                     (conn, d.map(|d| d.title.clone()).unwrap_or_default())
                 }
                 MainTab::Terminal(t) => ("Terminals".into(), t.read(cx).title.clone()),
+                MainTab::Macro(m) => ("Macros".into(), m.read(cx).name.clone()),
             };
             let entry = (ix, label, ix == self.active_tab);
             match groups.iter_mut().find(|(g, _)| *g == group) {
@@ -6800,6 +6885,10 @@ impl Workspace {
                 let handle = t.read(cx).focus_handle(cx);
                 handle.focus(window, cx);
             }
+            MainTab::Macro(m) => {
+                let editor = m.read(cx).editor.clone();
+                editor.update(cx, |e, cx| e.focus(window, cx));
+            }
         }
         cx.notify();
     }
@@ -6807,6 +6896,27 @@ impl Workspace {
     fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let closed = match self.tabs.get(ix) {
             None => return,
+            Some(MainTab::Macro(m)) => {
+                let m = m.clone();
+                if m.read(cx).running() {
+                    let name = m.read(cx).name.clone();
+                    self.activate_tab(ix, window, cx);
+                    return self.say_in_messages(
+                        Level::Warning,
+                        format!(
+                            "{name} stays open while it runs. Stop it first ({}+.).",
+                            mod_key()
+                        ),
+                        cx,
+                    );
+                }
+                // Edits are kept: closing saves the file.
+                if m.read(cx).dirty(cx) && !m.update(cx, |m, cx| m.save(cx)) {
+                    self.activate_tab(ix, window, cx);
+                    return;
+                }
+                None
+            }
             Some(MainTab::Terminal(t)) => {
                 let title = t.read(cx).title.clone();
                 self.term_info
@@ -6969,6 +7079,7 @@ impl Workspace {
         match self.tabs.get(ix)? {
             MainTab::Terminal(t) => Some(t.entity_id()),
             MainTab::Query(id) => Some(*id),
+            MainTab::Macro(m) => Some(m.entity_id()),
         }
     }
 
@@ -7134,6 +7245,10 @@ impl Workspace {
 
     /// Whether the results panel is drawn for the tab in front.
     pub(crate) fn output_shown(&self) -> bool {
+        // A macro tab has its own run log.
+        if matches!(self.tabs.get(self.active_tab), Some(MainTab::Macro(_))) {
+            return false;
+        }
         if self.front_is_terminal() {
             self.term_output
         } else {
@@ -8429,8 +8544,9 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::startup::first_frame();
-        let active_terminal = match self.tabs.get(self.active_tab) {
-            Some(MainTab::Terminal(t)) => Some(t.clone()),
+        let active_terminal: Option<AnyView> = match self.tabs.get(self.active_tab) {
+            Some(MainTab::Terminal(t)) => Some(t.clone().into()),
+            Some(MainTab::Macro(m)) => Some(m.clone().into()),
             _ => None,
         };
         let query_active = self.front_is_query();
@@ -8470,6 +8586,11 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::export_tsv))
             .on_action(cx.listener(Self::export_ndjson))
             .on_action(cx.listener(Self::export_markdown))
+            .on_action(cx.listener(Self::run_macro_action))
+            .on_action(cx.listener(Self::dry_run_macro_action))
+            .on_action(cx.listener(Self::pick_macro_action))
+            .on_action(cx.listener(Self::new_macro_action))
+            .on_action(cx.listener(Self::show_macros_action))
             .on_action(cx.listener(Self::export_json))
             .on_action(cx.listener(Self::export_sql_action))
             .relative()
@@ -8629,6 +8750,7 @@ impl Render for Workspace {
             .when_some(self.confirm.as_ref(), |d, c| {
                 d.child(self.render_confirm(c, cx))
             })
+            .children(self.render_toast())
             .when_some(self.palette.as_ref(), |d, p| {
                 d.child(self.render_palette(p, window, cx))
             })
@@ -8661,6 +8783,10 @@ mod details;
 
 #[path = "workspaces_ui.rs"]
 mod workspaces_ui;
+
+#[path = "macros.rs"]
+mod macros;
+use macros::MacroView;
 
 #[cfg(test)]
 #[path = "workspace_tests.rs"]

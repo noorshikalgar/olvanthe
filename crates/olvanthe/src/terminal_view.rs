@@ -90,6 +90,11 @@ impl TerminalView {
         }
     }
 
+    /// For macros: type into this terminal and read it from another thread.
+    pub fn tap(&self) -> Option<olv_term::Tap> {
+        self.terminal.as_ref().map(|t| t.tap())
+    }
+
     pub fn focus(&self, window: &mut Window, cx: &mut App) {
         self.focus.focus(window, cx);
     }

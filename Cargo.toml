@@ -16,6 +16,7 @@ olv-sql = { path = "crates/olv-sql" }
 olv-grid = { path = "crates/olv-grid" }
 olv-term = { path = "crates/olv-term" }
 olv-ssh = { path = "crates/olv-ssh" }
+olv-macro = { path = "crates/olv-macro" }
 
 gpui-kit = "=0.10.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
