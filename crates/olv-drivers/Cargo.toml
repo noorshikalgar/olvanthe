@@ -10,14 +10,16 @@ authors.workspace = true
 [features]
 default = ["sqlite", "postgres", "mysql", "mssql", "clickhouse"]
 sqlite = ["dep:rusqlite"]
-postgres = ["dep:tokio-postgres"]
+postgres = ["dep:tokio-postgres", "tls"]
+# Shared rustls set-up (certificate checks, CA and client files, messages).
+tls = ["dep:rustls", "dep:tokio-rustls", "dep:rustls-native-certs"]
 mysql = ["dep:mysql_async"]
 mssql = ["dep:tiberius", "dep:tokio-util"]
 clickhouse = [
     "dep:hyper",
     "dep:hyper-util",
     "dep:hyper-rustls",
-    "dep:rustls",
+    "tls",
     "dep:http-body-util",
     "dep:bytes",
     "dep:serde_json",
@@ -39,6 +41,8 @@ tokio-util = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true }
 hyper-util = { workspace = true, optional = true }
 hyper-rustls = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
+rustls-native-certs = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }

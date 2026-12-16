@@ -298,6 +298,10 @@ impl SqliteSession {
 
 #[async_trait]
 impl Session for SqliteSession {
+    fn transport(&self) -> Transport {
+        Transport::File
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             transactions: true,

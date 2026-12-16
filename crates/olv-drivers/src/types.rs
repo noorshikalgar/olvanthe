@@ -306,10 +306,26 @@ pub enum NamespaceKind {
     Database,
 }
 
+/// How a session's bytes travel, for the status bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    /// A file on this PC (SQLite).
+    File,
+    /// Not encrypted.
+    Plain,
+    /// Encrypted. `verified`: the server's certificate was checked.
+    Tls { verified: bool },
+}
+
 /// A live connection. One statement runs at a time.
 #[async_trait]
 pub trait Session: Send {
     fn capabilities(&self) -> Capabilities;
+
+    /// Whether the link to the server is encrypted.
+    fn transport(&self) -> Transport {
+        Transport::Plain
+    }
 
     /// Runs one statement and streams its output into `sink`.
     async fn execute(

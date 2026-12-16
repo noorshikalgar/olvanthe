@@ -22,6 +22,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::tls::AnyCertificate;
 use async_trait::async_trait;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -32,12 +33,9 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use olv_core::ConnectionConfig;
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::crypto::CryptoProvider;
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{DigitallySignedStruct, SignatureScheme};
 use tokio::sync::{mpsc, watch};
 
+use crate::{is_loopback, Transport};
 use crate::{
     pageable, CancelHandle, Capabilities, Column, ColumnInfo, ColumnRef, DriverError, ErrorKind,
     IndexInfo, NamespaceKind, Namespaces, ResultSink, Role, Session, Summary, TableDetail,
@@ -66,6 +64,8 @@ pub struct ChSession {
     /// The session's current database, for questions asked outside it.
     database: String,
     budget: usize,
+    /// On this PC any certificate is taken.
+    trusts_any: bool,
 }
 
 /// Where requests go and how they sign in. Shared with a running query,
@@ -141,6 +141,7 @@ impl ChSession {
             paged: None,
             database: String::new(),
             budget: PAUSE_BUDGET,
+            trusts_any: local,
         };
         let db = config.database.clone().filter(|d| !d.is_empty());
         let first = tokio::time::timeout(wait, session.hello(db.as_deref())).await;
@@ -486,6 +487,16 @@ impl Server {
 
 #[async_trait]
 impl Session for ChSession {
+    fn transport(&self) -> Transport {
+        if self.server.base.starts_with("https") {
+            Transport::Tls {
+                verified: !self.trusts_any,
+            }
+        } else {
+            Transport::Plain
+        }
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             transactions: false,
@@ -1282,13 +1293,6 @@ fn quote(name: &str) -> String {
     olv_sql::quote_ident(name, olv_sql::QuoteStyle::Backtick)
 }
 
-fn is_loopback(host: &str) -> bool {
-    let h = host.trim_start_matches('[').trim_end_matches(']');
-    h.eq_ignore_ascii_case("localhost")
-        || h.parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
-}
-
 /// HTTPS on the HTTPS ports and anywhere off this PC.
 fn https_first(host: &str, port: u16) -> bool {
     matches!(port, 443 | 8443) || !is_loopback(host)
@@ -1324,7 +1328,7 @@ fn encode_header(s: &str) -> HeaderValue {
 /// The HTTP client. Off this PC: certificates this PC trusts. On it: any
 /// certificate (a local Docker or a tunnel's far end names another host).
 fn client(local: bool) -> Result<Http, DriverError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = crate::tls::ring();
     let tls_err =
         |e: &dyn std::fmt::Display| DriverError::connect(format!("TLS setup failed: {e}"));
     let builder = hyper_rustls::HttpsConnectorBuilder::new();
@@ -1349,56 +1353,6 @@ fn client(local: bool) -> Result<Http, DriverError> {
     Ok(Client::builder(TokioExecutor::new())
         .pool_idle_timeout(Duration::from_secs(30))
         .build(connector))
-}
-
-/// Takes any certificate but still checks the handshake signatures: used
-/// only for servers on this PC.
-#[derive(Debug)]
-struct AnyCertificate(Arc<CryptoProvider>);
-
-impl ServerCertVerifier for AnyCertificate {
-    fn verify_server_cert(
-        &self,
-        _: &CertificateDer<'_>,
-        _: &[CertificateDer<'_>],
-        _: &ServerName<'_>,
-        _: &[u8],
-        _: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.0.signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.0.signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
-    }
 }
 
 #[cfg(test)]

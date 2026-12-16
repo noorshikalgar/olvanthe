@@ -9,7 +9,9 @@ mod store;
 mod tunnel;
 mod workspaces;
 
-pub use connection::{CommitMode, ConnectionConfig, Engine, Environment, SshAuth};
+pub use connection::{
+    CommitMode, ConnectionConfig, Engine, Environment, SshAuth, TlsMode, TlsSettings,
+};
 pub use history::{History, HistoryEntry};
 pub use secrets::{KeyringSecrets, MemorySecrets, SecretError, SecretStore};
 pub use session::{SavedTab, SessionState};

@@ -24,6 +24,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
+use crate::{is_loopback, Transport};
 use crate::{
     pageable, CancelHandle, Capabilities, CheckInfo, Column, ColumnInfo, ColumnRef, DriverError,
     ErrorKind, ForeignKey, IndexInfo, NamespaceKind, Namespaces, ResultSink, Role, Session,
@@ -48,6 +49,8 @@ pub struct MsSqlSession {
     paged: Option<Paged>,
     side: Option<Conn>,
     read_only: bool,
+    /// On this PC any certificate is taken (a local Docker's own one).
+    trusts_any: bool,
 }
 
 /// A query running in its own task, which owns the connection while it
@@ -117,6 +120,7 @@ impl MsSqlSession {
             paged: None,
             side: None,
             read_only,
+            trusts_any: is_loopback(host),
         };
         if let Some(sql) = &config.init_sql {
             session.batch(sql).await?;
@@ -255,6 +259,13 @@ impl MsSqlSession {
 
 #[async_trait]
 impl Session for MsSqlSession {
+    /// Always encrypted; the certificate is checked off this PC.
+    fn transport(&self) -> Transport {
+        Transport::Tls {
+            verified: !self.trusts_any,
+        }
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             transactions: true,
@@ -878,13 +889,6 @@ async fn open_within(c: &Config, wait: Duration) -> Result<Conn, DriverError> {
             wait.as_secs()
         ))),
     }
-}
-
-fn is_loopback(host: &str) -> bool {
-    let h = host.trim_start_matches('[').trim_end_matches(']');
-    h.eq_ignore_ascii_case("localhost")
-        || h.parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Errors that end the session: the app reconnects and says so.

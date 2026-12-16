@@ -373,7 +373,14 @@ impl Workspace {
             .on_action(cx.listener(|this, _: &PaletteDown, _, cx| this.switcher_move(1, cx)))
             .on_action(cx.listener(|this, _: &PaletteRun, w, cx| this.switcher_enter(w, cx)))
             .on_action(cx.listener(|this, _: &PaletteClose, w, cx| this.close_switcher(w, cx)))
-            .on_mouse_down_out(cx.listener(|this, _, window, cx| this.close_switcher(window, cx)))
+            // A row's right-click menu draws outside the list: a press on
+            // it must not close the list (that would take the menu with it
+            // before its item runs).
+            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                if !crate::menu_state::menu_open() {
+                    this.close_switcher(window, cx)
+                }
+            }))
             .absolute()
             .top(px(58.))
             .left_2()

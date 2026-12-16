@@ -50,6 +50,7 @@ icons! {
     rollback => "undo-2",
     commit_mode => "git-commit-horizontal",
     lock => "lock",
+    lock_open => "lock-open",
     // Output panel
     results => "rows-3",
     // Status

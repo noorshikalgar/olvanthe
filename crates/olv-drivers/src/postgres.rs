@@ -4,8 +4,8 @@
 //! `BEGIN`, `SET`, …) and rows stream in as the server sends them. Column
 //! types come from a cheap `prepare` of the same statement, when it parses.
 //!
-//! TLS is not wired yet (planned with the connection dialog); v0.1 connects
-//! without TLS, which suits local databases and SSH tunnels.
+//! TLS goes through rustls ([`pg_tls`]), set by the connection's Security
+//! mode: Off, Prefer (the default), Require, Verify CA, Verify full.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,9 +14,11 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use futures::StreamExt;
 use olv_core::ConnectionConfig;
+use olv_core::TlsMode;
 use tokio::runtime::Handle;
+use tokio_postgres::config::SslMode;
 use tokio_postgres::error::ErrorPosition;
-use tokio_postgres::{AsyncMessage, Client, NoTls, SimpleQueryMessage};
+use tokio_postgres::{AsyncMessage, Client, SimpleQueryMessage};
 
 use crate::types::*;
 
@@ -31,6 +33,10 @@ pub struct PgSession {
     /// Set by Cancel. A FETCH loop checks it between chunks: a cancel
     /// that reaches the server between two FETCHes stops nothing there.
     cancel_asked: Arc<AtomicBool>,
+    /// The TLS connector, kept for cancel requests (a new connection that
+    /// must be as secure as this one).
+    tls: pg_tls::MakeRustls,
+    transport: Transport,
 }
 
 /// A read query paused on a cursor, between pages.
@@ -84,7 +90,8 @@ impl PgSession {
         password: Option<&str>,
     ) -> Result<Self, DriverError> {
         let mut pg = tokio_postgres::Config::new();
-        pg.host(config.host.as_deref().unwrap_or("localhost"))
+        let host = config.host.as_deref().unwrap_or("localhost");
+        pg.host(host)
             .port(config.port.unwrap_or(5432))
             .application_name("olvanthe")
             .connect_timeout(Duration::from_secs(10));
@@ -97,10 +104,55 @@ impl PgSession {
         if let Some(p) = password {
             pg.password(p);
         }
+        let mode = config.tls().mode;
+        pg.ssl_mode(match mode {
+            TlsMode::Off => SslMode::Disable,
+            TlsMode::Prefer => SslMode::Prefer,
+            _ => SslMode::Require,
+        });
+        let tls = pg_tls::MakeRustls::new(crate::tls::setup(config)?);
 
-        let (client, mut connection) = pg.connect(NoTls).await.map_err(|e| {
+        let attempt = |ip: Option<std::net::IpAddr>| {
+            let mut pg = pg.clone();
+            if let Some(ip) = ip {
+                pg.hostaddr(ip);
+            }
+            let tls = tls.clone();
+            async move { pg.connect(tls).await }
+        };
+        let connected = if host.eq_ignore_ascii_case("localhost") {
+            // IPv4 first: Windows takes 2 s to give up on a refused ::1,
+            // and Docker publishes ports on 127.0.0.1 only. IPv6 only when
+            // IPv4 refuses the TCP connection itself (not after a TLS or
+            // password failure, whose words must reach the user).
+            match attempt(Some([127, 0, 0, 1].into())).await {
+                Err(e) if e.to_string().starts_with("error connecting to server") => {
+                    attempt(Some(std::net::Ipv6Addr::LOCALHOST.into())).await
+                }
+                r => r,
+            }
+        } else {
+            attempt(None).await
+        };
+        let (client, mut connection) = connected.map_err(|e| {
             let mut err = map_err(&e);
             err.kind = ErrorKind::Connect;
+            if let Some(why) = crate::tls::find_failed(&e) {
+                err.message = why;
+            } else if let Some(why) = tls.explain(&e) {
+                // A TLS 1.3 server says no to a client certificate after
+                // the handshake, on the first read.
+                err.message = why;
+            } else if e.to_string().contains("server does not support TLS") {
+                err.message = format!(
+                    "the server does not offer TLS, and Security is set to {}. Ask its admin \
+                     to turn TLS on, or set Security to Prefer",
+                    mode.label()
+                );
+            } else if err.message.contains("requires a valid client certificate") {
+                err.message
+                    .push_str(". Add a certificate and key file under Security");
+            }
             if password.is_none() && err.message.contains("password missing") {
                 err.message = "the server asks for a password and none is saved. \
                      Add it with Edit connection"
@@ -108,6 +160,13 @@ impl PgSession {
             }
             err
         })?;
+        let transport = if tls.used() {
+            Transport::Tls {
+                verified: mode.checks_ca(),
+            }
+        } else {
+            Transport::Plain
+        };
 
         // Drive the connection and keep server notices for the Messages tab.
         let notices = Arc::new(Mutex::new(Vec::new()));
@@ -133,6 +192,8 @@ impl PgSession {
             runtime: Handle::current(),
             paged: None,
             cancel_asked: Arc::new(AtomicBool::new(false)),
+            tls,
+            transport,
         };
         if config.is_read_only() {
             session
@@ -319,6 +380,10 @@ impl Session for PgSession {
         Ok(())
     }
 
+    fn transport(&self) -> Transport {
+        self.transport
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             transactions: true,
@@ -406,11 +471,13 @@ impl Session for PgSession {
         let token = self.client.cancel_token();
         let runtime = self.runtime.clone();
         let asked = self.cancel_asked.clone();
+        let tls = self.tls.clone();
         CancelHandle::new(move || {
             asked.store(true, Ordering::SeqCst);
             let token = token.clone();
+            let tls = tls.clone();
             runtime.spawn(async move {
-                let _ = token.cancel_query(NoTls).await;
+                let _ = token.cancel_query(tls).await;
             });
         })
     }
@@ -807,6 +874,135 @@ fn to_value(text: Option<&str>, type_name: Option<&String>) -> Value {
             .unwrap_or_else(|_| Value::Text(s.into())),
         Some("bool") => Value::Bool(s == "t"),
         _ => Value::Text(s.to_owned()),
+    }
+}
+
+/// A tokio-postgres TLS connector over rustls, written here so no extra
+/// crate is needed. Channel binding is not offered (SCRAM still works,
+/// without the `-PLUS` variant).
+mod pg_tls {
+    use std::future::Future;
+    use std::io;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::task::{Context, Poll};
+
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+    use tokio_postgres::tls::{ChannelBinding, MakeTlsConnect, TlsConnect, TlsStream};
+    use tokio_rustls::TlsConnector;
+
+    use crate::tls::{Tls, TlsFailed};
+
+    /// `None` inside when Security is Off (the connection then never asks
+    /// the server for TLS).
+    #[derive(Clone)]
+    pub(super) struct MakeRustls {
+        tls: Option<Tls>,
+        used: Arc<AtomicBool>,
+    }
+
+    impl MakeRustls {
+        pub(super) fn new(tls: Option<Tls>) -> Self {
+            Self {
+                tls,
+                used: Arc::new(AtomicBool::new(false)),
+            }
+        }
+
+        /// The handshake finished: the session is encrypted.
+        pub(super) fn used(&self) -> bool {
+            self.used.load(Ordering::SeqCst)
+        }
+
+        /// Words for a rustls error found in `e`'s chain.
+        pub(super) fn explain(&self, e: &(dyn std::error::Error + 'static)) -> Option<String> {
+            self.tls.as_ref()?.why.reason(e)
+        }
+    }
+
+    impl<S> MakeTlsConnect<S> for MakeRustls
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        type Stream = RustlsStream<S>;
+        type TlsConnect = RustlsConnect;
+        type Error = io::Error;
+
+        /// The name to check comes from the connection (the real host,
+        /// also through a tunnel), not from what we dial.
+        fn make_tls_connect(&mut self, _dialled: &str) -> io::Result<RustlsConnect> {
+            Ok(RustlsConnect {
+                tls: self.tls.clone(),
+                used: self.used.clone(),
+            })
+        }
+    }
+
+    pub(super) struct RustlsConnect {
+        tls: Option<Tls>,
+        used: Arc<AtomicBool>,
+    }
+
+    impl<S> TlsConnect<S> for RustlsConnect
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        type Stream = RustlsStream<S>;
+        type Error = io::Error;
+        type Future = Pin<Box<dyn Future<Output = io::Result<RustlsStream<S>>> + Send>>;
+
+        fn connect(self, stream: S) -> Self::Future {
+            Box::pin(async move {
+                let Some(tls) = self.tls else {
+                    return Err(io::Error::other(TlsFailed("TLS is off".into())));
+                };
+                let connector = TlsConnector::from(tls.config.clone());
+                let s = connector
+                    .connect(tls.name.clone(), stream)
+                    .await
+                    .map_err(|e| match tls.why.reason(&e) {
+                        Some(why) => io::Error::other(TlsFailed(why)),
+                        None => e,
+                    })?;
+                self.used.store(true, Ordering::SeqCst);
+                Ok(RustlsStream(s))
+            })
+        }
+    }
+
+    pub(super) struct RustlsStream<S>(tokio_rustls::client::TlsStream<S>);
+
+    impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for RustlsStream<S> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_read(cx, buf)
+        }
+    }
+
+    impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for RustlsStream<S> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.0).poll_write(cx, buf)
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_flush(cx)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.0).poll_shutdown(cx)
+        }
+    }
+
+    impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream for RustlsStream<S> {
+        fn channel_binding(&self) -> ChannelBinding {
+            ChannelBinding::none()
+        }
     }
 }
 
@@ -1303,5 +1499,223 @@ mod tests {
                 .unwrap();
             assert_eq!(other.rows[0][0], Value::Bool(true));
         }
+    }
+}
+
+#[cfg(test)]
+mod tls_tests {
+    //! Against the TLS lab: `OLV_TEST_PG_TLS` (a Docker PostgreSQL with
+    //! `ssl=on`, certificates in `target/tls-lab`, see docs/TESTING.md) and
+    //! the plain bench `OLV_TEST_PG`. Each skips when its server is not set.
+    use std::path::PathBuf;
+
+    use super::*;
+    use olv_core::{Engine, TlsSettings};
+
+    fn parse(var: &str) -> Option<(ConnectionConfig, Option<String>)> {
+        let url = std::env::var(var).ok()?;
+        let rest = url.strip_prefix("postgres://")?;
+        let (auth, hostpart) = rest.split_once('@')?;
+        let (user, pass) = auth.split_once(':')?;
+        let (hostport, db) = hostpart.split_once('/')?;
+        let (host, port) = hostport.split_once(':')?;
+        let mut c = ConnectionConfig::new("tls test", Engine::Postgres);
+        c.host = Some(host.into());
+        c.port = port.parse().ok();
+        c.user = Some(user.into());
+        c.database = Some(db.into());
+        Some((c, Some(pass.to_owned())))
+    }
+
+    fn certs() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tls-lab")
+    }
+
+    fn file(name: &str) -> Option<String> {
+        Some(certs().join(name).to_string_lossy().into_owned())
+    }
+
+    fn lab(mode: TlsMode, ca: Option<&str>) -> Option<(ConnectionConfig, Option<String>)> {
+        let (mut c, pass) = parse("OLV_TEST_PG_TLS")?;
+        c.tls = Some(TlsSettings {
+            mode,
+            ca_file: ca.and_then(file),
+            ..Default::default()
+        });
+        Some((c, pass))
+    }
+
+    /// The server's own view: is this session's link encrypted?
+    async fn server_says_ssl(s: &PgSession) -> bool {
+        let rows = s
+            .client
+            .simple_query("select ssl from pg_stat_ssl where pid = pg_backend_pid()")
+            .await
+            .unwrap();
+        rows.iter().any(|m| match m {
+            SimpleQueryMessage::Row(r) => r.get(0) == Some("t"),
+            _ => false,
+        })
+    }
+
+    async fn fails(c: &ConnectionConfig, pass: &Option<String>) -> String {
+        match PgSession::connect(c, pass.as_deref()).await {
+            Ok(_) => panic!("connected, but should not have"),
+            Err(e) => {
+                assert_eq!(e.kind, ErrorKind::Connect);
+                e.message
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn prefer_encrypts_and_off_does_not() {
+        let Some((c, pass)) = lab(TlsMode::Prefer, None) else {
+            return;
+        };
+        let s = PgSession::connect(&c, pass.as_deref()).await.unwrap();
+        assert_eq!(s.transport(), Transport::Tls { verified: false });
+        assert!(server_says_ssl(&s).await);
+
+        let (c, pass) = lab(TlsMode::Off, None).unwrap();
+        let s = PgSession::connect(&c, pass.as_deref()).await.unwrap();
+        assert_eq!(s.transport(), Transport::Plain);
+        assert!(!server_says_ssl(&s).await);
+    }
+
+    #[tokio::test]
+    async fn verify_full_with_the_servers_ca() {
+        let Some((c, pass)) = lab(TlsMode::VerifyFull, Some("ca.crt")) else {
+            return;
+        };
+        let s = PgSession::connect(&c, pass.as_deref()).await.unwrap();
+        assert_eq!(s.transport(), Transport::Tls { verified: true });
+        assert!(server_says_ssl(&s).await);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_name_fails_full_but_passes_verify_ca() {
+        let Some((mut c, pass)) = lab(TlsMode::VerifyFull, Some("ca.crt")) else {
+            return;
+        };
+        c.host = Some("127.0.0.1".into());
+        let why = fails(&c, &pass).await;
+        assert!(why.contains("not issued for 127.0.0.1"), "{why}");
+        assert!(why.contains("it is for localhost"), "{why}");
+
+        c.tls.as_mut().unwrap().mode = TlsMode::VerifyCa;
+        let s = PgSession::connect(&c, pass.as_deref()).await.unwrap();
+        assert_eq!(s.transport(), Transport::Tls { verified: true });
+    }
+
+    /// Through a tunnel the driver dials 127.0.0.1, but the certificate is
+    /// checked for the server's real name.
+    #[tokio::test]
+    async fn a_tunnel_checks_the_real_host_name() {
+        let Some((mut c, pass)) = lab(TlsMode::VerifyFull, Some("ca.crt")) else {
+            return;
+        };
+        c.host = Some("127.0.0.1".into());
+        c.tls_name = Some("localhost".into());
+        PgSession::connect(&c, pass.as_deref()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unknown_ca_says_which() {
+        let Some((c, pass)) = lab(TlsMode::VerifyFull, Some("other-ca.crt")) else {
+            return;
+        };
+        let why = fails(&c, &pass).await;
+        assert!(
+            why.contains("is not signed by") && why.contains("other-ca.crt"),
+            "{why}"
+        );
+
+        let (c, pass) = lab(TlsMode::VerifyFull, None).unwrap();
+        let why = fails(&c, &pass).await;
+        assert!(why.contains("not signed by a CA this PC trusts"), "{why}");
+
+        let (c, pass) = lab(TlsMode::VerifyFull, Some("missing-ca.crt")).unwrap();
+        let why = fails(&c, &pass).await;
+        assert!(why.starts_with("CA file not found:"), "{why}");
+    }
+
+    #[tokio::test]
+    async fn a_client_certificate_signs_in() {
+        let Some((mut c, _)) = lab(TlsMode::VerifyFull, Some("ca.crt")) else {
+            return;
+        };
+        c.user = Some("certuser".into());
+        let why = fails(&c, &None).await;
+        assert!(why.contains("client certificate"), "{why}");
+
+        let tls = c.tls.as_mut().unwrap();
+        tls.cert_file = file("client.crt");
+        tls.key_file = file("client.key");
+        let mut s = PgSession::connect(&c, None).await.unwrap();
+        let me = s.whoami().await.unwrap().unwrap();
+        assert_eq!(me.name, "certuser");
+
+        // A key that is not the certificate's.
+        c.tls.as_mut().unwrap().key_file = file("server.key");
+        let why = fails(&c, &None).await;
+        assert!(why.contains("does not belong to the certificate"), "{why}");
+    }
+
+    /// Cancel opens a second connection: it must use TLS too (the lab
+    /// takes plain connections, so check the query really stops).
+    #[tokio::test]
+    async fn cancel_works_over_tls() {
+        let Some((c, pass)) = lab(TlsMode::VerifyFull, Some("ca.crt")) else {
+            return;
+        };
+        let mut s = PgSession::connect(&c, pass.as_deref()).await.unwrap();
+        let cancel = s.cancel_handle();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            cancel.cancel();
+        });
+        let started = Instant::now();
+        let mut sink = crate::CollectSink::default();
+        let err = s
+            .execute("select pg_sleep(20)", &mut sink)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Cancelled, "{err:?}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    /// `localhost` must not wait on IPv6 first (2 s on Windows when the
+    /// server listens on 127.0.0.1 only, as Docker does).
+    #[tokio::test]
+    async fn localhost_connects_without_the_ipv6_wait() {
+        let Some((c, pass)) = lab(TlsMode::VerifyFull, Some("ca.crt")) else {
+            return;
+        };
+        assert_eq!(c.host.as_deref(), Some("localhost"));
+        let started = Instant::now();
+        PgSession::connect(&c, pass.as_deref()).await.unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(1500),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn require_on_a_server_without_tls() {
+        let Some((mut c, pass)) = parse("OLV_TEST_PG") else {
+            return;
+        };
+        c.tls = Some(TlsSettings {
+            mode: TlsMode::Require,
+            ..Default::default()
+        });
+        let why = fails(&c, &pass).await;
+        assert!(why.contains("does not offer TLS"), "{why}");
+
+        c.tls.as_mut().unwrap().mode = TlsMode::Prefer;
+        let s = PgSession::connect(&c, pass.as_deref()).await.unwrap();
+        assert_eq!(s.transport(), Transport::Plain);
     }
 }

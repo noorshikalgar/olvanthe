@@ -21,10 +21,12 @@ use gpui_kit::component::{
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use olv_core::{
-    CommitMode, ConnectionConfig, ConnectionStore, Engine, Environment, KeyringSecrets, SecretStore,
+    CommitMode, ConnectionConfig, ConnectionStore, Engine, Environment, KeyringSecrets,
+    SecretStore, TlsMode, TlsSettings,
 };
 use olv_drivers::{
-    CancelHandle, Column, DriverError, ErrorKind, ResultSink, Session, Summary, TableRef, Value,
+    CancelHandle, Column, DriverError, ErrorKind, ResultSink, Session, Summary, TableRef,
+    Transport, Value,
 };
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
@@ -70,6 +72,8 @@ enum ConnState {
         /// Set when the connection goes through an SSH host. Dropping it
         /// closes the local port.
         tunnel: Option<Tunnel>,
+        /// Encrypted or not, for the status bar.
+        transport: Transport,
     },
     Failed(String),
 }
@@ -169,6 +173,14 @@ pub(crate) struct ConnectionForm {
     ssh_auth: SshAuthChoice,
     /// For databases: the SSH host to tunnel through.
     via: Option<Uuid>,
+    /// PostgreSQL and MySQL: how TLS is used, and its files.
+    pub(crate) tls_mode: TlsMode,
+    /// The user picked a mode (or a URL named one): Prod no longer
+    /// changes it.
+    tls_touched: bool,
+    pub(crate) ca_file: Entity<InputState>,
+    pub(crate) cert_file: Entity<InputState>,
+    pub(crate) key_file: Entity<InputState>,
     error: Option<String>,
 }
 
@@ -1417,11 +1429,12 @@ impl Workspace {
             }
             let namespaces = session.namespaces().await.ok().flatten();
             let cancel = session.cancel_handle();
+            let transport = session.transport();
             let (tables, columns) = load_schema(&mut *session, &cancel, SCHEMA_WAIT)
                 .await
                 .map_err(DriverError::connect)?;
             Ok::<_, DriverError>((
-                session, version, role, tables, columns, cancel, tunnel, namespaces,
+                session, version, role, tables, columns, cancel, tunnel, namespaces, transport,
             ))
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -1438,7 +1451,17 @@ impl Workspace {
                     }
                     let ok = result.is_ok();
                     match result {
-                        Ok((session, version, role, tables, columns, cancel, tunnel, ns)) => {
+                        Ok((
+                            session,
+                            version,
+                            role,
+                            tables,
+                            columns,
+                            cancel,
+                            tunnel,
+                            ns,
+                            transport,
+                        )) => {
                             this.doc.namespaces = ns;
                             *this.doc.schema.borrow_mut() = build_schema(&tables, columns);
                             this.doc.tables = tables;
@@ -1448,6 +1471,7 @@ impl Workspace {
                                 version,
                                 role,
                                 tunnel,
+                                transport,
                             };
                         }
                         Err(e) => {
@@ -4083,6 +4107,14 @@ impl Workspace {
             window,
             cx,
         );
+        let tls = s.map(|c| c.tls()).unwrap_or_default();
+        let tls_file =
+            |v: &Option<String>, hint: &str, window: &mut Window, cx: &mut Context<Self>| {
+                field(hint, v.as_deref().unwrap_or(""), window, cx)
+            };
+        let ca_file = tls_file(&tls.ca_file, "Empty: the CAs this PC trusts", window, cx);
+        let cert_file = tls_file(&tls.cert_file, "client.crt (PEM)", window, cx);
+        let key_file = tls_file(&tls.key_file, "client.key (PEM)", window, cx);
         // New: the URL first (paste and go). Editing: the name.
         if edit.is_some() {
             name.update(cx, |s, cx| s.focus(window, cx));
@@ -4113,6 +4145,11 @@ impl Workspace {
             path,
             ssh_auth,
             via: s.and_then(|c| c.via),
+            tls_mode: tls.mode,
+            tls_touched: s.is_some_and(|c| c.tls.is_some()),
+            ca_file,
+            cert_file,
+            key_file,
             error: None,
         });
         self.refresh_name_hint(window, cx);
@@ -4200,10 +4237,17 @@ impl Workspace {
             (&f.user, u.user.as_deref()),
             (&f.password, u.password.as_deref()),
             (&f.path, u.path.as_deref()),
+            (&f.ca_file, u.ca_file.as_deref()),
+            (&f.cert_file, u.cert_file.as_deref()),
+            (&f.key_file, u.key_file.as_deref()),
         ] {
             if let Some(v) = value {
                 set_input(input, v, window, cx);
             }
+        }
+        if let Some(mode) = u.tls_mode {
+            f.tls_mode = mode;
+            f.tls_touched = true;
         }
         f.test = ConnTest::Idle;
         f.error = None;
@@ -4297,6 +4341,36 @@ impl Workspace {
                 config.port = port.parse().ok();
                 config.database = Some(database).filter(|s| !s.is_empty());
                 config.user = Some(user).filter(|s| !s.is_empty());
+                if has_tls_settings(form.engine) {
+                    let opt = |s: String| Some(s).filter(|s| !s.is_empty());
+                    let tls = TlsSettings {
+                        mode: form.tls_mode,
+                        ca_file: opt(read(&form.ca_file, cx)).filter(|_| form.tls_mode.checks_ca()),
+                        cert_file: opt(read(&form.cert_file, cx))
+                            .filter(|_| form.tls_mode != TlsMode::Off),
+                        key_file: opt(read(&form.key_file, cx))
+                            .filter(|_| form.tls_mode != TlsMode::Off),
+                    };
+                    if tls.cert_file.is_some() != tls.key_file.is_some() {
+                        return fail(
+                            form,
+                            "A client certificate needs both files: the certificate and its key.",
+                        );
+                    }
+                    // Said here, not as a failed connect later.
+                    for (what, file) in [
+                        ("CA file", &tls.ca_file),
+                        ("certificate file", &tls.cert_file),
+                        ("key file", &tls.key_file),
+                    ] {
+                        if let Some(f) = file {
+                            if !crate::ssh::expand(f).is_file() {
+                                return fail(form, &format!("There is no {what} at {f}."));
+                            }
+                        }
+                    }
+                    config.tls = (tls != TlsSettings::default()).then_some(tls);
+                }
             }
         }
         form.error = None;
@@ -4387,11 +4461,16 @@ impl Workspace {
                 open_target(&config, via.as_ref(), &*secrets, &pool, &known_hosts).await?;
             let mut session = olv_drivers::connect(&target, &*secrets).await?;
             let version = session.server_version().await.unwrap_or_default();
-            Ok::<_, DriverError>(done(if version.is_empty() {
-                "Connected".into()
+            let mut what = if version.is_empty() {
+                "Connected".to_owned()
             } else {
                 format!("Connected · {version}")
-            }))
+            };
+            let host = config.host.as_deref().unwrap_or("localhost");
+            if let Some((_, words)) = transport_words(session.transport(), host, via.is_some()) {
+                what = format!("{what} · {words}");
+            }
+            Ok::<_, DriverError>(done(what))
         });
         if let Some(f) = &mut self.form {
             f.test = ConnTest::Testing;
@@ -4633,6 +4712,8 @@ async fn open_target(
         .map_err(|e| DriverError::connect(e.to_string()))?;
     target.host = Some("127.0.0.1".into());
     target.port = Some(fwd.local.port());
+    // TLS still checks the certificate for the server's own name.
+    target.tls_name = Some(remote_host);
     Ok((
         target,
         Some(Tunnel {
@@ -4640,6 +4721,25 @@ async fn open_target(
             host: host.name.clone(),
         }),
     ))
+}
+
+/// Engines whose dialog has a Security row (the others always encrypt, or
+/// are files and SSH).
+fn has_tls_settings(engine: Engine) -> bool {
+    matches!(engine, Engine::Postgres | Engine::Mysql)
+}
+
+/// What the status bar and Test connection say about encryption, and
+/// whether it is a warning. `None` where nothing is worth saying: a file,
+/// or plain text to this PC or inside an SSH tunnel.
+fn transport_words(t: Transport, host: &str, tunnel: bool) -> Option<(bool, &'static str)> {
+    match t {
+        Transport::File => None,
+        Transport::Tls { verified: true } => Some((false, "TLS")),
+        Transport::Tls { verified: false } => Some((false, "TLS, not verified")),
+        Transport::Plain if tunnel || olv_drivers::is_loopback(host) => None,
+        Transport::Plain => Some((true, "Not encrypted")),
+    }
 }
 
 /// Secrets for "Test connection": the password typed in the dialog for the
@@ -4695,7 +4795,12 @@ fn connection_menu(
                 .icon(icons::in_menu(icon))
                 .action(action)
                 .on_click(move |_, window, cx| {
-                    let _ = ws.update(cx, |this, cx| f(this, id, window, cx));
+                    let _ = ws.update(cx, |this, cx| {
+                        // Opened from the connection list: the list's
+                        // job is done.
+                        this.close_switcher(window, cx);
+                        f(this, id, window, cx)
+                    });
                 })
         };
         let plain = |label: &'static str, icon: Icon, f: Handler| {
@@ -4703,7 +4808,12 @@ fn connection_menu(
             PopupMenuItem::new(label)
                 .icon(icons::in_menu(icon))
                 .on_click(move |_, window, cx| {
-                    let _ = ws.update(cx, |this, cx| f(this, id, window, cx));
+                    let _ = ws.update(cx, |this, cx| {
+                        // Opened from the connection list: the list's
+                        // job is done.
+                        this.close_switcher(window, cx);
+                        f(this, id, window, cx)
+                    });
                 })
         };
         let menu = if ssh {
@@ -5728,6 +5838,82 @@ impl Workspace {
             )
     }
 
+    /// The dialog's Security row: the TLS mode, what it does, and the
+    /// files it may need.
+    fn render_tls_fields(&self, f: &ConnectionForm, cx: &mut Context<Self>) -> impl IntoElement {
+        let label = |t: &'static str| {
+            div()
+                .text_size(px(ts::SMALL))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(colors::text_soft())
+                .child(t)
+        };
+        let file = |t: &'static str, e: &Entity<InputState>| {
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_1()
+                .child(label(t))
+                .child(Input::new(e))
+        };
+        let mode_btn = |m: TlsMode| {
+            let id = format!("tls-{}", m.label().to_lowercase().replace(' ', "-"));
+            let sel = id.clone();
+            button(SharedString::from(id))
+                .debug_selector(move || sel.clone())
+                .small()
+                .when(f.tls_mode == m, |b| b.primary())
+                .when(f.tls_mode != m, |b| b.outline())
+                .label(m.label())
+                .tooltip(m.explain())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(form) = &mut this.form {
+                        form.tls_mode = m;
+                        form.tls_touched = true;
+                        form.test = ConnTest::Idle;
+                    }
+                    cx.notify();
+                }))
+        };
+        let mode = f.tls_mode;
+        let mysql_waits =
+            f.engine == Engine::Mysql && !matches!(mode, TlsMode::Off | TlsMode::Prefer);
+        v_flex()
+            .gap_2()
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(label("Security (TLS)"))
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .children(TlsMode::ALL.map(mode_btn)),
+                    )
+                    .child(small_text(if mysql_waits {
+                        "TLS for MySQL is not available yet: this setting will refuse to connect."
+                    } else {
+                        mode.explain()
+                    })),
+            )
+            .when(mode.checks_ca(), |d| d.child(file("CA file", &f.ca_file)))
+            .when(mode != TlsMode::Off, |d| {
+                // Stacked: certificate paths are long, and half a path
+                // tells nothing.
+                d.child(
+                    v_flex()
+                        .id("tls-files")
+                        .debug_selector(|| "tls-files".into())
+                        .gap_2()
+                        .child(file("Client certificate", &f.cert_file))
+                        .child(file("Client key", &f.key_file))
+                        .child(small_text(
+                            "Only when the server asks for one. Only the file paths are saved.",
+                        )),
+                )
+            })
+    }
+
     fn render_conn_dialog(&self, f: &ConnectionForm, cx: &mut Context<Self>) -> impl IntoElement {
         let label = |t: &'static str| {
             div()
@@ -6004,6 +6190,15 @@ impl Workspace {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(form) = &mut this.form {
                         form.environment = e;
+                        // Prod checks the server's certificate unless the
+                        // user chose otherwise.
+                        if !form.tls_touched {
+                            form.tls_mode = if e == Environment::Prod {
+                                TlsMode::VerifyFull
+                            } else {
+                                TlsMode::Prefer
+                            };
+                        }
                     }
                     cx.notify();
                 }))
@@ -6024,6 +6219,10 @@ impl Workspace {
                     d.child(small_text("Prod opens read-only, with manual commit."))
                 }),
         );
+        // Last: most connections keep the default.
+        if has_tls_settings(f.engine) {
+            body = body.child(self.render_tls_fields(f, cx));
+        }
 
         // Footer: test on the left with its result, save on the right.
         let status = match (&f.error, &f.test) {
@@ -8294,6 +8493,50 @@ impl Workspace {
                                 ConnState::Failed(_) => "Not connected",
                                 ConnState::Disconnected => "Disconnected",
                             }),
+                    )
+                    // Encrypted or not: a warning only for plain text over
+                    // the network.
+                    .when_some(
+                        match &self.doc.conn {
+                            ConnState::Connected {
+                                transport, tunnel, ..
+                            } => transport_words(
+                                *transport,
+                                c.host.as_deref().unwrap_or("localhost"),
+                                tunnel.is_some(),
+                            ),
+                            _ => None,
+                        },
+                        |d, (warn, words)| {
+                            d.child(
+                                h_flex()
+                                    .id("status-tls")
+                                    .debug_selector(|| "status-tls".into())
+                                    .gap_1()
+                                    .text_color(if warn {
+                                        colors::warn()
+                                    } else {
+                                        colors::text_muted()
+                                    })
+                                    .child(
+                                        if warn {
+                                            icons::lock_open()
+                                        } else {
+                                            icons::lock()
+                                        }
+                                        .size(px(12.)),
+                                    )
+                                    .child(words)
+                                    .tooltip(move |window, cx| {
+                                        crate::menu_state::Tip::new(match (warn, words) {
+                                            (true, _) => "Passwords and data cross the network in plain text. Set Security to Require or Verify full in Edit connection",
+                                            (false, "TLS") => "Encrypted, and the server's certificate was checked",
+                                            _ => "Encrypted, but the server's certificate was not checked (Security: Prefer or Require)",
+                                        })
+                                        .build(window, cx)
+                                    }),
+                            )
+                        },
                     )
                     // Which role: a superuser can do anything, so say so.
                     .when_some(

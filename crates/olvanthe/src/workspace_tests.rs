@@ -2777,6 +2777,159 @@ fn test_connection_reports_without_saving(cx: &mut TestAppContext) {
     assert_eq!(connection_count(&f), before, "testing never saves");
 }
 
+// ---- Security (TLS) in the dialog -----------------------------------------------------
+
+fn form_tls(f: &Fixture) -> olv_core::TlsMode {
+    f.ws.read_with(&f.cx, |w, _| w.form.as_ref().expect("dialog open").tls_mode)
+}
+
+/// A pasted URL's `sslmode` and CA file fill Security; a click changes the
+/// mode; Save keeps both in the connection (the path, not the file).
+#[gpui::test]
+fn security_fills_from_a_url_and_is_saved(cx: &mut TestAppContext) {
+    use olv_core::TlsMode;
+    let mut f = setup(cx, Environment::Local);
+    let ca = f._dir.path().join("corp-ca.pem");
+    std::fs::write(&ca, "-----BEGIN CERTIFICATE-----\n").unwrap();
+    let ca = ca.display().to_string().replace('\\', "/");
+    f.cx.simulate_keystrokes("ctrl-n");
+    // Port 1 on this PC: the connect after Save fails at once, offline.
+    f.cx.simulate_input(&format!(
+        "postgres://app@127.0.0.1:1/shop?sslmode=verify-full&sslrootcert={ca}"
+    ));
+    f.cx.run_until_parked();
+    assert_eq!(form_tls(&f), TlsMode::VerifyFull);
+    assert_eq!(input_text(&f, |f| &f.ca_file), ca);
+    assert!(on_screen(&mut f, "tls-verify-full"));
+    click(&mut f, "tls-verify-ca");
+    assert_eq!(form_tls(&f), TlsMode::VerifyCa);
+    click(&mut f, "form-save");
+    f.ws.read_with(&f.cx, |w, _| {
+        assert!(w.form.is_none(), "saved");
+        let c = w
+            .store
+            .all()
+            .iter()
+            .find(|c| c.name == "shop on 127.0.0.1")
+            .unwrap();
+        let tls = c.tls.clone().expect("security saved");
+        assert_eq!(tls.mode, TlsMode::VerifyCa);
+        assert_eq!(tls.ca_file.as_deref(), Some(ca.as_str()));
+    });
+}
+
+/// Prod checks certificates by default; once the user picks a mode, the
+/// environment no longer changes it. SQLite has no Security row.
+#[gpui::test]
+fn prod_checks_certificates_unless_the_user_chose(cx: &mut TestAppContext) {
+    use olv_core::TlsMode;
+    let mut f = setup(cx, Environment::Local);
+    f.cx.simulate_keystrokes("ctrl-n");
+    f.cx.run_until_parked();
+    assert_eq!(form_tls(&f), TlsMode::Prefer);
+    click(&mut f, "env-Prod");
+    assert_eq!(form_tls(&f), TlsMode::VerifyFull);
+    click(&mut f, "env-Dev");
+    assert_eq!(form_tls(&f), TlsMode::Prefer);
+    click(&mut f, "tls-require");
+    click(&mut f, "env-Prod");
+    assert_eq!(form_tls(&f), TlsMode::Require, "the user's pick stays");
+    click(&mut f, "eng-sqlite");
+    assert!(!on_screen(&mut f, "tls-require"), "files have no TLS");
+    click(&mut f, "eng-mysql");
+    assert!(on_screen(&mut f, "tls-require"));
+}
+
+/// File mistakes are said in the dialog, before any connect.
+#[gpui::test]
+fn the_dialog_checks_the_tls_files(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let before = connection_count(&f);
+    f.cx.simulate_keystrokes("ctrl-n");
+    f.cx.simulate_input("postgres://app@127.0.0.1:1/shop?sslmode=require&sslcert=me.pem");
+    click(&mut f, "form-save");
+    let error = |f: &Fixture| {
+        f.ws.read_with(&f.cx, |w, _| w.form.as_ref().unwrap().error.clone())
+    };
+    assert_eq!(
+        error(&f).as_deref(),
+        Some("A client certificate needs both files: the certificate and its key.")
+    );
+    let (cert, ca) = f.ws.read_with(&f.cx, |w, _| {
+        let form = w.form.as_ref().unwrap();
+        (form.cert_file.clone(), form.ca_file.clone())
+    });
+    f.cx.update(|window, cx| cert.update(cx, |s, cx| s.set_value(String::new(), window, cx)));
+    click(&mut f, "tls-verify-full");
+    f.cx.update(|window, cx| {
+        ca.update(cx, |s, cx| {
+            s.set_value("Z:/nowhere/ca.pem".to_owned(), window, cx)
+        })
+    });
+    click(&mut f, "form-save");
+    assert_eq!(
+        error(&f).as_deref(),
+        Some("There is no CA file at Z:/nowhere/ca.pem.")
+    );
+    // Off hides the files and ignores them.
+    click(&mut f, "tls-off");
+    assert!(!on_screen(&mut f, "tls-files"), "no file fields when off");
+    click(&mut f, "form-cancel");
+    assert_eq!(connection_count(&f), before);
+}
+
+/// Against the TLS lab (`OLV_TEST_PG_TLS`): Verify full with the lab's CA
+/// connects and the status bar says TLS; Test connection says it too.
+#[gpui::test]
+fn the_status_bar_says_tls(cx: &mut TestAppContext) {
+    let Ok(url) = std::env::var("OLV_TEST_PG_TLS") else {
+        eprintln!("OLV_TEST_PG_TLS not set; skipping");
+        return;
+    };
+    let mut f = setup(cx, Environment::Local);
+    let (mut pg, password) = pg_config(&url);
+    let ca = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tls-lab/ca.crt");
+    pg.tls = Some(olv_core::TlsSettings {
+        mode: olv_core::TlsMode::VerifyFull,
+        ca_file: Some(ca.to_string_lossy().into_owned()),
+        ..Default::default()
+    });
+    let secrets = Arc::new(MemorySecrets::default());
+    olv_core::SecretStore::set(&*secrets, pg.id, &password).unwrap();
+    let id = pg.id;
+    f.ws.update(&mut f.cx, |w, _| {
+        w.store.upsert(pg.clone()).unwrap();
+        w.secrets = secrets.clone();
+    });
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.connect(id, window, cx)));
+    wait(&mut f, "connected", |w| {
+        matches!(w.doc.conn, ConnState::Connected { .. })
+    });
+    f.ws.read_with(&f.cx, |w, _| {
+        let ConnState::Connected { transport, .. } = &w.doc.conn else {
+            unreachable!()
+        };
+        assert_eq!(*transport, olv_drivers::Transport::Tls { verified: true });
+    });
+    assert!(on_screen(&mut f, "status-tls"));
+
+    // The same in the dialog's Test connection.
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.edit_connection(id, window, cx)));
+    f.cx.run_until_parked();
+    assert_eq!(
+        form_tls(&f),
+        olv_core::TlsMode::VerifyFull,
+        "the saved mode shows"
+    );
+    click(&mut f, "form-test");
+    wait(
+        &mut f,
+        "test passed",
+        |w| matches!(&w.form.as_ref().unwrap().test, ConnTest::Ok(m) if m.contains("· TLS ·")),
+    );
+}
+
 // ---- SQL tabs: many editors, each on its own connection --------------------------------
 
 /// A second SQLite database next to the fixture's, saved as a connection.
@@ -2891,6 +3044,59 @@ fn open_sql_editor_from_the_tree_opens_a_new_tab(cx: &mut TestAppContext) {
             "both connections open at once"
         );
     });
+}
+
+/// The mouse path through a row's right-click menu: the menu draws outside
+/// the connection list, so pressing it must not close the list (which
+/// took the menu with it, and Edit… never opened). A plain click outside
+/// still closes the list; running an item closes it too.
+#[gpui::test]
+fn the_lists_right_click_menu_works_with_the_mouse(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    add_sqlite(&mut f, "warehouse");
+    click(&mut f, "conn-switcher");
+    right_click(&mut f, "conn-warehouse");
+    assert!(crate::menu_state::menu_open(), "the menu is open");
+    let list = f.cx.debug_bounds("switcher").expect("list open");
+    // Below the list, where the lower menu items draw.
+    let below = gpui::point(
+        list.origin.x + gpui::px(40.),
+        list.origin.y + list.size.height + gpui::px(30.),
+    );
+    f.cx.simulate_mouse_down(below, gpui::MouseButton::Left, gpui::Modifiers::none());
+    f.cx.run_until_parked();
+    assert!(
+        on_screen(&mut f, "switcher"),
+        "a press on the menu keeps the list"
+    );
+    f.cx.simulate_mouse_up(below, gpui::MouseButton::Left, gpui::Modifiers::none());
+    f.cx.simulate_keystrokes("escape");
+    f.cx.run_until_parked();
+
+    // Edit… from the menu (keys reach the same item the mouse would):
+    // the dialog opens and the list closes.
+    right_click(&mut f, "conn-warehouse");
+    f.cx.simulate_keystrokes("up up enter");
+    f.cx.run_until_parked();
+    f.ws.read_with(&f.cx, |w, _| {
+        assert_eq!(
+            w.form.as_ref().and_then(|f| f.editing),
+            w.store
+                .all()
+                .iter()
+                .find(|c| c.name == "warehouse")
+                .map(|c| c.id)
+        );
+    });
+    assert!(!on_screen(&mut f, "switcher"), "the list closed");
+    click(&mut f, "form-cancel");
+
+    // No menu: a click outside closes the list.
+    click(&mut f, "conn-switcher");
+    let editor = f.cx.debug_bounds("editor").expect("editor");
+    f.cx.simulate_click(editor.center(), gpui::Modifiers::none());
+    f.cx.run_until_parked();
+    assert!(!on_screen(&mut f, "switcher"));
 }
 
 /// A click on a connection in the tree never re-points a tab that holds

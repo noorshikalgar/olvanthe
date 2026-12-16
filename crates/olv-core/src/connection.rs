@@ -122,6 +122,97 @@ pub enum SshAuth {
     Agent,
 }
 
+/// How a database connection uses TLS. The names follow PostgreSQL's
+/// `sslmode`; MySQL's `ssl-mode` values map onto the same five.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TlsMode {
+    /// Never encrypt.
+    Off,
+    /// Encrypt when the server offers TLS, without checking its certificate;
+    /// plain when it offers none. Never plain after a failed handshake.
+    #[default]
+    Prefer,
+    /// Always encrypt; do not check the certificate.
+    Require,
+    /// Encrypt and check the certificate is signed by a trusted CA.
+    VerifyCa,
+    /// Also check the certificate is for the host name we connect to.
+    VerifyFull,
+}
+
+impl TlsMode {
+    pub const ALL: [TlsMode; 5] = [
+        TlsMode::Off,
+        TlsMode::Prefer,
+        TlsMode::Require,
+        TlsMode::VerifyCa,
+        TlsMode::VerifyFull,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TlsMode::Off => "Off",
+            TlsMode::Prefer => "Prefer",
+            TlsMode::Require => "Require",
+            TlsMode::VerifyCa => "Verify CA",
+            TlsMode::VerifyFull => "Verify full",
+        }
+    }
+
+    /// One line on what the mode does, for the dialog.
+    pub fn explain(self) -> &'static str {
+        match self {
+            TlsMode::Off => "Not encrypted. Only for servers on this PC or a trusted network.",
+            TlsMode::Prefer => {
+                "Encrypted when the server offers it, else plain. The certificate is not checked."
+            }
+            TlsMode::Require => "Always encrypted. The certificate is not checked.",
+            TlsMode::VerifyCa => "Encrypted, and the certificate must be signed by a trusted CA.",
+            TlsMode::VerifyFull => {
+                "Encrypted, signed by a trusted CA, and issued for this host name. Safest."
+            }
+        }
+    }
+
+    /// `sslmode=` (PostgreSQL) or `ssl-mode=` / `sslmode=` (MySQL) values.
+    pub fn parse(value: &str) -> Option<TlsMode> {
+        Some(
+            match value.trim().to_ascii_lowercase().replace('_', "-").as_str() {
+                "disable" | "disabled" | "off" | "false" | "0" => TlsMode::Off,
+                "allow" | "prefer" | "preferred" => TlsMode::Prefer,
+                "require" | "required" | "true" | "1" => TlsMode::Require,
+                "verify-ca" => TlsMode::VerifyCa,
+                "verify-full" | "verify-identity" => TlsMode::VerifyFull,
+                _ => return None,
+            },
+        )
+    }
+
+    /// The certificate is checked against a CA.
+    pub fn checks_ca(self) -> bool {
+        matches!(self, TlsMode::VerifyCa | TlsMode::VerifyFull)
+    }
+}
+
+/// TLS settings of a database connection. File paths only: a key's
+/// passphrase would go in the keychain, never here.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TlsSettings {
+    #[serde(default)]
+    pub mode: TlsMode,
+    /// The CA that signed the server's certificate (PEM). Empty: the CAs
+    /// this PC trusts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_file: Option<String>,
+    /// A client certificate (PEM), for servers that ask for one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_file: Option<String>,
+    /// The client certificate's private key (PEM, not encrypted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_file: Option<String>,
+}
+
 /// A saved connection profile. It never holds a secret: passwords live in
 /// the OS keychain under the connection's id.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -159,6 +250,13 @@ pub struct ConnectionConfig {
     /// For databases: reach the server through this saved SSH host.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub via: Option<Uuid>,
+    /// For PostgreSQL and MySQL. Missing: [`TlsMode::Prefer`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<TlsSettings>,
+    /// Never saved. Set on the copy pointed at an SSH tunnel's local port:
+    /// the server's real host name, which TLS checks the certificate for.
+    #[serde(skip)]
+    pub tls_name: Option<String>,
 }
 
 impl ConnectionConfig {
@@ -179,6 +277,8 @@ impl ConnectionConfig {
             init_sql: None,
             ssh_auth: None,
             via: None,
+            tls: None,
+            tls_name: None,
         }
     }
 
@@ -194,6 +294,19 @@ impl ConnectionConfig {
         let mut c = Self::new(name, Engine::Sqlite);
         c.path = Some(path.into());
         c
+    }
+
+    /// The TLS settings in force ([`TlsMode::Prefer`] when none are saved).
+    pub fn tls(&self) -> TlsSettings {
+        self.tls.clone().unwrap_or_default()
+    }
+
+    /// The name the server's certificate must carry.
+    pub fn tls_server_name(&self) -> String {
+        self.tls_name
+            .clone()
+            .or_else(|| self.host.clone())
+            .unwrap_or_else(|| "localhost".into())
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -270,6 +383,42 @@ mod tests {
         c.host = Some("db-1.internal".into());
         c.database = Some("orders".into());
         assert_eq!(c.display_target(), "app_rw@db-1.internal:5432/orders");
+    }
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use super::*;
+
+    #[test]
+    fn url_words_map_to_modes() {
+        assert_eq!(TlsMode::parse("disable"), Some(TlsMode::Off));
+        assert_eq!(TlsMode::parse("PREFERRED"), Some(TlsMode::Prefer));
+        assert_eq!(TlsMode::parse("require"), Some(TlsMode::Require));
+        assert_eq!(TlsMode::parse("VERIFY_CA"), Some(TlsMode::VerifyCa));
+        assert_eq!(TlsMode::parse("verify-full"), Some(TlsMode::VerifyFull));
+        assert_eq!(TlsMode::parse("VERIFY_IDENTITY"), Some(TlsMode::VerifyFull));
+        assert_eq!(TlsMode::parse("sometimes"), None);
+    }
+
+    #[test]
+    fn tls_round_trips_and_old_files_prefer() {
+        let mut c = ConnectionConfig::new("neon", Engine::Postgres);
+        c.host = Some("ep-x.neon.tech".into());
+        assert_eq!(c.tls().mode, TlsMode::Prefer, "nothing saved: prefer");
+        c.tls = Some(TlsSettings {
+            mode: TlsMode::VerifyFull,
+            ca_file: Some("C:/certs/ca.pem".into()),
+            ..Default::default()
+        });
+        c.tls_name = Some("never-saved".into());
+        let text = toml::to_string(&c).unwrap();
+        assert!(text.contains("mode = \"verify-full\""), "{text}");
+        assert!(!text.contains("never-saved"), "{text}");
+        let back: ConnectionConfig = toml::from_str(&text).unwrap();
+        assert_eq!(back.tls, c.tls);
+        assert_eq!(back.tls_name, None);
+        assert_eq!(back.tls_server_name(), "ep-x.neon.tech");
     }
 }
 

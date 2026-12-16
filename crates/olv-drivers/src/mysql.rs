@@ -65,6 +65,17 @@ impl MySqlSession {
         config: &ConnectionConfig,
         password: Option<&str>,
     ) -> Result<Self, DriverError> {
+        // TLS for MySQL waits on one more crate (webpki-roots, for the
+        // mysql_async rustls feature). Never connect in plain text when
+        // the user asked for TLS.
+        let mode = config.tls().mode;
+        if !matches!(mode, olv_core::TlsMode::Off | olv_core::TlsMode::Prefer) {
+            return Err(DriverError::connect(format!(
+                "TLS for MySQL is not available yet, and Security is set to {}. Set it to \
+                 Prefer or Off to connect without encryption, or connect through an SSH host",
+                mode.label()
+            )));
+        }
         let opts: Opts = OptsBuilder::default()
             .ip_or_hostname(config.host.as_deref().unwrap_or("localhost"))
             .tcp_port(config.port.unwrap_or(3306))

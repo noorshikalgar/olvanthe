@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
-use olv_core::{ConnectionConfig, Engine};
+use olv_core::{ConnectionConfig, Engine, TlsMode};
 use olv_term::SpawnOptions;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -69,6 +69,23 @@ pub fn command_for(
                 "PGHOST".into(),
                 config.host.clone().unwrap_or_else(|| "localhost".into()),
             );
+            // Through a tunnel: dial the local port, check the certificate
+            // for the server's own name.
+            if let Some(name) = &config.tls_name {
+                env.insert("PGHOSTADDR".into(), env["PGHOST"].clone());
+                env.insert("PGHOST".into(), name.clone());
+            }
+            let tls = config.tls();
+            env.insert("PGSSLMODE".into(), pg_sslmode(tls.mode).into());
+            if tls.mode.checks_ca() {
+                // `system`: the CAs this PC trusts (psql 16 and newer).
+                let ca = tls.ca_file.clone().unwrap_or_else(|| "system".into());
+                env.insert("PGSSLROOTCERT".into(), ca);
+            }
+            if let (Some(cert), Some(key)) = (&tls.cert_file, &tls.key_file) {
+                env.insert("PGSSLCERT".into(), cert.clone());
+                env.insert("PGSSLKEY".into(), key.clone());
+            }
             env.insert("PGPORT".into(), config.port.unwrap_or(5432).to_string());
             if let Some(u) = &config.user {
                 env.insert("PGUSER".into(), u.clone());
@@ -194,7 +211,19 @@ fn is_file(p: &Path) -> bool {
     p.is_file()
 }
 
-/// A URL for the connection, without any password.
+/// libpq's name for a mode.
+fn pg_sslmode(mode: TlsMode) -> &'static str {
+    match mode {
+        TlsMode::Off => "disable",
+        TlsMode::Prefer => "prefer",
+        TlsMode::Require => "require",
+        TlsMode::VerifyCa => "verify-ca",
+        TlsMode::VerifyFull => "verify-full",
+    }
+}
+
+/// A URL for the connection, without any password. TLS settings other
+/// than the default ride along as `sslmode=` and friends.
 pub fn connection_url(config: &ConnectionConfig) -> String {
     match config.engine {
         Engine::Sqlite => format!(
@@ -224,16 +253,82 @@ pub fn connection_url(config: &ConnectionConfig) -> String {
                 .as_ref()
                 .map(|d| format!("/{d}"))
                 .unwrap_or_default();
-            format!("{scheme}://{user}{host}{port}{db}")
+            let mut url = format!("{scheme}://{user}{host}{port}{db}");
+            if let Some(tls) = &config.tls {
+                let mut q = Vec::new();
+                if tls.mode != TlsMode::Prefer {
+                    q.push(format!("sslmode={}", pg_sslmode(tls.mode)));
+                }
+                for (k, v) in [
+                    ("sslrootcert", &tls.ca_file),
+                    ("sslcert", &tls.cert_file),
+                    ("sslkey", &tls.key_file),
+                ] {
+                    if let Some(v) = v {
+                        q.push(format!("{k}={}", url_escape(v)));
+                    }
+                }
+                if !q.is_empty() {
+                    url.push('?');
+                    url.push_str(&q.join("&"));
+                }
+            }
+            url
         }
     }
 }
 
+/// Escapes what would end a query value (`&`, `#`, `%`, spaces).
+fn url_escape(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    for c in v.chars() {
+        match c {
+            '%' | '&' | '#' | ' ' | '?' | '+' => out.push_str(&format!("%{:02X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use olv_core::Environment;
+    use olv_core::{Environment, TlsSettings};
 
     use super::*;
+
+    #[test]
+    fn tls_settings_reach_psql_and_the_url() {
+        let mut c = pg();
+        assert_eq!(
+            connection_url(&c),
+            "postgres://app_rw@db-1.internal:5432/orders"
+        );
+        let (_, opts) = command_for(&c, None, found).unwrap();
+        assert_eq!(opts.env["PGSSLMODE"], "prefer");
+        assert!(!opts.env.contains_key("PGSSLROOTCERT"));
+
+        c.tls = Some(TlsSettings {
+            mode: TlsMode::VerifyFull,
+            ca_file: Some("C:/My Certs/ca.pem".into()),
+            cert_file: Some("me.crt".into()),
+            key_file: Some("me.key".into()),
+        });
+        let url = connection_url(&c);
+        assert_eq!(url, "postgres://app_rw@db-1.internal:5432/orders?sslmode=verify-full&sslrootcert=C:/My%20Certs/ca.pem&sslcert=me.crt&sslkey=me.key");
+        let back = crate::conn_url::parse(&url).unwrap();
+        assert_eq!(back.tls_mode, Some(TlsMode::VerifyFull));
+        assert_eq!(back.ca_file.as_deref(), Some("C:/My Certs/ca.pem"));
+
+        // Through a tunnel: dial 127.0.0.1, check the real name.
+        c.host = Some("127.0.0.1".into());
+        c.tls_name = Some("db-1.internal".into());
+        let (_, opts) = command_for(&c, None, found).unwrap();
+        assert_eq!(opts.env["PGHOST"], "db-1.internal");
+        assert_eq!(opts.env["PGHOSTADDR"], "127.0.0.1");
+        assert_eq!(opts.env["PGSSLMODE"], "verify-full");
+        assert_eq!(opts.env["PGSSLROOTCERT"], "C:/My Certs/ca.pem");
+        assert_eq!(opts.env["PGSSLKEY"], "me.key");
+    }
 
     fn pg() -> ConnectionConfig {
         let mut c = ConnectionConfig::new("prod-orders", Engine::Postgres);
