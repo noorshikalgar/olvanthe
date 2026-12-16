@@ -22,8 +22,17 @@ pub enum Dialect {
 pub enum Format {
     /// RFC 4180: header row, CRLF line ends, quotes only where needed.
     Csv,
+    /// Tab-separated: header row, LF line ends. Tab, newline, CR and
+    /// backslash inside a value are written `\t` `\n` `\r` `\\` (the
+    /// text format PostgreSQL COPY and MySQL LOAD DATA read back).
+    Tsv,
     /// One JSON array of objects, column names as keys.
     Json,
+    /// One JSON object per line (JSON Lines): no wrapping array, so a
+    /// reader can stream it and a cut file is still valid up to the cut.
+    Ndjson,
+    /// A Markdown (GitHub) table: for pasting into an issue, PR or doc.
+    Markdown,
     /// One `INSERT INTO table (…) VALUES (…);` per row.
     Sql { table: String, dialect: Dialect },
 }
@@ -32,7 +41,10 @@ impl Format {
     pub fn extension(&self) -> &'static str {
         match self {
             Format::Csv => "csv",
+            Format::Tsv => "tsv",
             Format::Json => "json",
+            Format::Ndjson => "ndjson",
+            Format::Markdown => "md",
             Format::Sql { .. } => "sql",
         }
     }
@@ -113,17 +125,31 @@ impl<W: Write + Send> ExportSink<W> {
                 }
                 line.push_str("\r\n");
             }
-            Format::Json => {
-                line.push_str(if self.rows == 0 { "\n  {" } else { ",\n  {" });
-                for (i, (c, v)) in self.columns.iter().zip(row).enumerate() {
+            Format::Tsv => {
+                for (i, v) in row.iter().enumerate() {
                     if i > 0 {
-                        line.push_str(", ");
+                        line.push('\t');
                     }
-                    line.push_str(&json_string(&c.name));
-                    line.push_str(": ");
-                    line.push_str(&json_value(v));
+                    line.push_str(&tsv_field(v));
                 }
-                line.push('}');
+                line.push('\n');
+            }
+            Format::Json => {
+                line.push_str(if self.rows == 0 { "\n  " } else { ",\n  " });
+                line.push_str(&json_object(&self.columns, row));
+            }
+            Format::Ndjson => {
+                line.push_str(&json_object(&self.columns, row));
+                line.push('\n');
+            }
+            Format::Markdown => {
+                line.push('|');
+                for v in row {
+                    line.push(' ');
+                    line.push_str(&markdown_cell(v));
+                    line.push_str(" |");
+                }
+                line.push('\n');
             }
             Format::Sql { dialect, .. } => {
                 line.push_str(&self.insert);
@@ -157,7 +183,27 @@ impl<W: Write + Send> ResultSink for ExportSink<W> {
                     .collect();
                 format!("{}\r\n", names.join(","))
             }
+            Format::Tsv => {
+                let names: Vec<String> = self
+                    .columns
+                    .iter()
+                    .map(|c| tsv_field(&Value::Text(c.name.clone())))
+                    .collect();
+                format!("{}\n", names.join("\t"))
+            }
             Format::Json => "[".to_owned(),
+            Format::Ndjson => String::new(),
+            Format::Markdown => {
+                let mut head = String::from("|");
+                let mut rule = String::from("|");
+                for c in &self.columns {
+                    head.push(' ');
+                    head.push_str(&markdown_cell(&Value::Text(c.name.clone())));
+                    head.push_str(" |");
+                    rule.push_str(" --- |");
+                }
+                format!("{head}\n{rule}\n")
+            }
             Format::Sql { table, dialect } => {
                 let style = quote_style(*dialect);
                 let cols: Vec<String> = self
@@ -270,6 +316,69 @@ fn csv_field(v: &Value) -> String {
     }
 }
 
+/// `\t` `\n` `\r` `\\` escaped; NULL is an empty field, as in CSV.
+fn tsv_field(v: &Value) -> String {
+    let s = match v {
+        Value::Null => return String::new(),
+        Value::Bytes(b) => return format!("0x{}", hex(b)),
+        other => other.to_string(),
+    };
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// A cell that renders as its text: Markdown and HTML characters escaped,
+/// `|` kept inside the cell, line breaks as `<br>`. NULL is shown as an
+/// empty cell, as in CSV.
+fn markdown_cell(v: &Value) -> String {
+    let s = match v {
+        Value::Null => return String::new(),
+        Value::Bytes(b) => return format!("0x{}", hex(b)),
+        other => other.to_string(),
+    };
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' | '`' | '*' | '_' | '[' | ']' | '|' | '~' | '#' | '!' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '&' => out.push_str("&amp;"),
+            '\r' if chars.peek() == Some(&'\n') => {}
+            '\r' | '\n' => out.push_str("<br>"),
+            '\t' => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn json_object(columns: &[Column], row: &[Value]) -> String {
+    let mut out = String::from("{");
+    for (i, (c, v)) in columns.iter().zip(row).enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&json_string(&c.name));
+        out.push_str(": ");
+        out.push_str(&json_value(v));
+    }
+    out.push('}');
+    out
+}
+
 fn json_string(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into())
 }
@@ -365,6 +474,60 @@ mod tests {
         sink.columns(vec![Column::new("id", "int")]);
         sink.finish().unwrap();
         assert_eq!(String::from_utf8(buf).unwrap(), "[]\n");
+    }
+
+    #[test]
+    fn tsv_escapes_tabs_and_line_breaks() {
+        assert_eq!(
+            run(Format::Tsv),
+            "id\tname\traw\n1\tplain\t\n2\tit's \"quoted\", ok\\nnext\t0x00ff\n"
+        );
+        let mut buf = Vec::new();
+        let mut sink = ExportSink::new(&mut buf, Format::Tsv, Progress::default());
+        sink.columns(vec![Column::new("a\tb", "text")]);
+        sink.rows(vec![vec![Value::Text("x\ty\r\nC:\\temp".into())]]);
+        sink.finish().unwrap();
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "a\\tb\nx\\ty\\r\\nC:\\\\temp\n"
+        );
+    }
+
+    #[test]
+    fn ndjson_is_one_object_per_line() {
+        let text = run(Format::Ndjson);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let second: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(second["name"], "it's \"quoted\", ok\nnext");
+        assert_eq!(second["raw"], "0x00ff");
+        assert!(text.ends_with("}\n"));
+        // No rows: an empty file, which is valid NDJSON.
+        let mut buf = Vec::new();
+        let mut sink = ExportSink::new(&mut buf, Format::Ndjson, Progress::default());
+        sink.columns(vec![Column::new("id", "int")]);
+        sink.finish().unwrap();
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn markdown_table_renders_the_text_as_is() {
+        assert_eq!(
+            run(Format::Markdown),
+            "| id | name | raw |\n| --- | --- | --- |\n| 1 | plain |  |\n\
+             | 2 | it's \"quoted\", ok<br>next | 0x00ff |\n"
+        );
+        let mut buf = Vec::new();
+        let mut sink = ExportSink::new(&mut buf, Format::Markdown, Progress::default());
+        sink.columns(vec![Column::new("a|b", "text")]);
+        sink.rows(vec![vec![Value::Text(
+            "*x* | <b> `y`\r\nz_1 & [l](u)".into(),
+        )]]);
+        sink.finish().unwrap();
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "| a\\|b |\n| --- |\n| \\*x\\* \\| &lt;b&gt; \\`y\\`<br>z\\_1 &amp; \\[l\\](u) |\n"
+        );
     }
 
     #[test]

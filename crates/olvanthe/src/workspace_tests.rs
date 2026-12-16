@@ -4411,6 +4411,35 @@ fn export_saves_the_loaded_rows_without_running_again(cx: &mut TestAppContext) {
     assert!(std::fs::read_to_string(&sql_out)
         .unwrap()
         .starts_with("INSERT INTO items (id, name) VALUES (1, 'a');\n"));
+
+    // TSV, JSON Lines and Markdown: the same rows, each file whole.
+    for (kind, name, want) in [
+        (ExportKind::Tsv, "loaded.tsv", "id\tname\n1\ta\n2\tb\n3\tc\n"),
+        (
+            ExportKind::Ndjson,
+            "loaded.ndjson",
+            "{\"id\": 1, \"name\": \"a\"}\n{\"id\": 2, \"name\": \"b\"}\n{\"id\": 3, \"name\": \"c\"}\n",
+        ),
+        (
+            ExportKind::Markdown,
+            "loaded.md",
+            "| id | name |\n| --- | --- |\n| 1 | a |\n| 2 | b |\n| 3 | c |\n",
+        ),
+    ] {
+        let out = dir.path().join(name);
+        let path = out.clone();
+        f.ws.update(&mut f.cx, |w, cx| {
+            w.export_job = None;
+            w.start_loaded_export(kind, path, cx)
+        });
+        wait(&mut f, "export", export_done);
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), want, "{name}");
+    }
+    // The palette offers each one.
+    let names: Vec<&str> = crate::workspace::commands().iter().map(|c| c.0).collect();
+    for want in ["TSV", "JSON Lines", "Markdown table"] {
+        assert!(names.iter().any(|n| n.contains(want)), "{want} in palette");
+    }
 }
 
 /// A cancelled run keeps its rows, counts as partial (so Export offers

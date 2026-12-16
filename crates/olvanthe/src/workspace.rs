@@ -619,6 +619,15 @@ pub(crate) fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("Export results as CSV", Box::new(ExportCsv)),
         ("Export results as JSON", Box::new(ExportJson)),
         ("Export results as SQL INSERTs", Box::new(ExportSql)),
+        ("Export results as TSV (tab-separated)", Box::new(ExportTsv)),
+        (
+            "Export results as JSON Lines (NDJSON)",
+            Box::new(ExportNdjson),
+        ),
+        (
+            "Export results as a Markdown table",
+            Box::new(ExportMarkdown),
+        ),
         ("Show or hide connections panel", Box::new(ToggleSidePanel)),
         ("Show or hide output panel", Box::new(ToggleOutputPanel)),
         ("Show or hide table details", Box::new(ToggleDetails)),
@@ -665,8 +674,24 @@ pub(crate) fn palette_matches(query: &str) -> Vec<usize> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ExportKind {
     Csv,
+    Tsv,
     Json,
+    Ndjson,
+    Markdown,
     Sql,
+}
+
+impl ExportKind {
+    /// Menu order and labels: the spreadsheet formats, then the data
+    /// formats, then the ones for people and for loading back.
+    pub(crate) const ALL: [(&'static str, ExportKind); 6] = [
+        ("CSV", ExportKind::Csv),
+        ("TSV (tab-separated)", ExportKind::Tsv),
+        ("JSON", ExportKind::Json),
+        ("JSON Lines (NDJSON)", ExportKind::Ndjson),
+        ("Markdown table", ExportKind::Markdown),
+        ("SQL INSERT statements", ExportKind::Sql),
+    ];
 }
 
 /// What Export saves: the rows in the grid (what the user sees), or every
@@ -1532,7 +1557,10 @@ impl Workspace {
         use olv_grid::export::{Dialect, Format};
         match kind {
             ExportKind::Csv => Format::Csv,
+            ExportKind::Tsv => Format::Tsv,
             ExportKind::Json => Format::Json,
+            ExportKind::Ndjson => Format::Ndjson,
+            ExportKind::Markdown => Format::Markdown,
             ExportKind::Sql => Format::Sql {
                 table: source_table(sql).unwrap_or_else(|| "exported_rows".into()),
                 dialect: match self.active_config().map(|c| c.engine) {
@@ -1761,6 +1789,15 @@ impl Workspace {
     }
     fn export_sql_action(&mut self, _: &ExportSql, w: &mut Window, cx: &mut Context<Self>) {
         self.export_results(ExportKind::Sql, ExportScope::Loaded, w, cx);
+    }
+    fn export_tsv(&mut self, _: &ExportTsv, w: &mut Window, cx: &mut Context<Self>) {
+        self.export_results(ExportKind::Tsv, ExportScope::Loaded, w, cx);
+    }
+    fn export_ndjson(&mut self, _: &ExportNdjson, w: &mut Window, cx: &mut Context<Self>) {
+        self.export_results(ExportKind::Ndjson, ExportScope::Loaded, w, cx);
+    }
+    fn export_markdown(&mut self, _: &ExportMarkdown, w: &mut Window, cx: &mut Context<Self>) {
+        self.export_results(ExportKind::Markdown, ExportScope::Loaded, w, cx);
     }
 
     /// For a loaded export: the query (for the file and table name), or an
@@ -7543,16 +7580,11 @@ impl Workspace {
                 .icon(icons::export())
                 .label("Export")
                 .tooltip(format!("Save the {} loaded to a file", rows_word(loaded)))
-                .dropdown_menu(move |mut menu, _, cx| {
+                .dropdown_menu(move |mut menu, window, cx| {
                     menu = crate::menu_state::track_menu(menu, cx).min_w(px(MENU_MIN_W + 40.));
-                    let formats = [
-                        ("CSV", ExportKind::Csv),
-                        ("JSON", ExportKind::Json),
-                        ("SQL INSERT statements", ExportKind::Sql),
-                    ];
-                    let group = |menu: PopupMenu, scope: ExportScope| {
+                    let group = |menu: PopupMenu, scope: ExportScope, ws: WeakEntity<Workspace>| {
                         let mut menu = menu;
-                        for (label, kind) in formats {
+                        for (label, kind) in ExportKind::ALL {
                             let ws = ws.clone();
                             menu = menu.item(PopupMenuItem::new(label).on_click(
                                 move |_, window, cx| {
@@ -7565,10 +7597,17 @@ impl Workspace {
                         menu
                     };
                     menu = menu.label(format!("The {} loaded", rows_word(loaded)));
-                    menu = group(menu, ExportScope::Loaded);
+                    menu = group(menu, ExportScope::Loaded, ws.clone());
                     if partial {
-                        menu = menu.separator().label("All rows: runs the query again");
-                        menu = group(menu, ExportScope::Rerun);
+                        // Six more formats would make a menu taller than the
+                        // results: every row is one step further in.
+                        let ws = ws.clone();
+                        menu = menu.separator().submenu(
+                            "All rows: runs the query again",
+                            window,
+                            cx,
+                            move |sub, _, _| group(sub, ExportScope::Rerun, ws.clone()),
+                        );
                     }
                     menu
                 })
@@ -8428,6 +8467,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::copy_cell))
             .on_action(cx.listener(Self::copy_row))
             .on_action(cx.listener(Self::export_csv))
+            .on_action(cx.listener(Self::export_tsv))
+            .on_action(cx.listener(Self::export_ndjson))
+            .on_action(cx.listener(Self::export_markdown))
             .on_action(cx.listener(Self::export_json))
             .on_action(cx.listener(Self::export_sql_action))
             .relative()
