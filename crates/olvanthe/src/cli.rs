@@ -15,6 +15,8 @@ pub enum CliError {
         hint: &'static str,
     },
     NotSupported(Engine),
+    /// The client cannot hold a read-only connection to read-only.
+    ReadOnlyNotEnforced(&'static str),
 }
 
 impl std::fmt::Display for CliError {
@@ -23,6 +25,11 @@ impl std::fmt::Display for CliError {
             CliError::Missing { tool, hint } => {
                 write!(f, "{tool} is not installed or not on PATH. {hint}")
             }
+            CliError::ReadOnlyNotEnforced(tool) => write!(
+                f,
+                "This connection is read-only, and {tool} cannot be kept to reading. \
+                 Use a SQL tab (it checks each statement), or a login that can only read."
+            ),
             CliError::NotSupported(e) => write!(
                 f,
                 "Open in terminal is not available for {} yet.",
@@ -37,6 +44,7 @@ pub fn client_name(engine: Engine) -> Option<&'static str> {
     match engine {
         Engine::Postgres => Some("psql"),
         Engine::Mysql => Some("mysql"),
+        Engine::SqlServer => Some("sqlcmd"),
         Engine::Sqlite => Some("sqlite3"),
         _ => None,
     }
@@ -122,6 +130,42 @@ pub fn command_for(
                 opts.env.insert("MYSQL_PWD".into(), p.to_owned());
             }
             Ok((format!("{} · mysql", config.name), opts))
+        }
+        Engine::SqlServer => {
+            // SQL Server has no read-only session for sqlcmd to ask for.
+            if config.is_read_only() {
+                return Err(CliError::ReadOnlyNotEnforced("sqlcmd"));
+            }
+            let sqlcmd = find("sqlcmd").ok_or(CliError::Missing {
+                tool: "sqlcmd",
+                hint: "Install it with `winget install sqlcmd`, then restart Olvanthe.",
+            })?;
+            let host = config.host.as_deref().unwrap_or("localhost");
+            let mut args = vec![
+                "-S".to_owned(),
+                format!("tcp:{host},{}", config.port.unwrap_or(1433)),
+            ];
+            if let Some(u) = &config.user {
+                args.extend(["-U".to_owned(), u.clone()]);
+            }
+            if let Some(db) = &config.database {
+                args.extend(["-d".to_owned(), db.clone()]);
+            }
+            // As the SQL tabs do: a local or tunnelled server's certificate
+            // is trusted as it is; any other must be one this PC trusts.
+            let local = host.eq_ignore_ascii_case("localhost")
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
+            if local {
+                args.push("-C".to_owned());
+            }
+            let mut opts = SpawnOptions::new(sqlcmd.to_string_lossy(), args);
+            if let Some(p) = password {
+                opts.env.insert("SQLCMDPASSWORD".into(), p.to_owned());
+            }
+            Ok((format!("{} · sqlcmd", config.name), opts))
         }
         other => Err(CliError::NotSupported(other)),
     }
@@ -253,6 +297,32 @@ mod tests {
         assert!(opts
             .args
             .contains(&"--init-command=SET SESSION TRANSACTION READ ONLY".to_string()));
+    }
+
+    #[test]
+    fn sqlcmd_gets_the_password_through_the_environment() {
+        let mut c = ConnectionConfig::new("erp", Engine::SqlServer);
+        c.host = Some("127.0.0.1".into());
+        c.port = Some(51433);
+        c.user = Some("sa".into());
+        c.database = Some("erp".into());
+        let (title, opts) = command_for(&c, Some("s3cret"), found).unwrap();
+        assert_eq!(title, "erp · sqlcmd");
+        assert_eq!(opts.env["SQLCMDPASSWORD"], "s3cret");
+        assert!(opts.args.iter().all(|a| !a.contains("s3cret")));
+        assert_eq!(
+            opts.args,
+            ["-S", "tcp:127.0.0.1,51433", "-U", "sa", "-d", "erp", "-C"]
+        );
+        // A remote server's certificate is checked.
+        c.host = Some("sql.corp.example".into());
+        let (_, opts) = command_for(&c, None, found).unwrap();
+        assert!(!opts.args.contains(&"-C".to_string()));
+        // Read-only cannot be enforced there: refused, with what to do instead.
+        c.environment = Environment::Prod;
+        let err = command_for(&c, None, found).unwrap_err();
+        assert_eq!(err, CliError::ReadOnlyNotEnforced("sqlcmd"));
+        assert!(err.to_string().contains("SQL tab"));
     }
 
     #[test]

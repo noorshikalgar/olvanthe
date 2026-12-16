@@ -703,6 +703,118 @@ fn connect_lab_pg(f: &mut Fixture) -> Option<uuid::Uuid> {
     Some(id)
 }
 
+/// Connects to the local Docker SQL Server named by `OLV_TEST_MSSQL`
+/// (`mssql://sa:…@127.0.0.1:51433/master`).
+fn connect_lab_mssql(f: &mut Fixture) -> Option<uuid::Uuid> {
+    let Ok(url) = std::env::var("OLV_TEST_MSSQL") else {
+        eprintln!("OLV_TEST_MSSQL not set; skipping");
+        return None;
+    };
+    let rest = url.strip_prefix("mssql://").unwrap();
+    let (auth, hostpart) = rest.rsplit_once('@').unwrap();
+    let (user, pass) = auth.split_once(':').unwrap();
+    let (hostport, db) = hostpart.split_once('/').unwrap_or((hostpart, "master"));
+    let (host, port) = hostport.split_once(':').unwrap_or((hostport, "1433"));
+    let mut cfg = ConnectionConfig::new("lab mssql", olv_core::Engine::SqlServer);
+    cfg.host = Some(host.into());
+    cfg.port = port.parse().ok();
+    cfg.user = Some(user.into());
+    cfg.database = Some(db.into());
+    cfg.read_only = Some(false);
+    let id = cfg.id;
+    let secrets = Arc::new(MemorySecrets::default());
+    olv_core::SecretStore::set(&*secrets, id, pass).unwrap();
+    f.ws.update(&mut f.cx, |w, _| {
+        w.store.upsert(cfg).unwrap();
+        w.secrets = secrets;
+    });
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.connect(id, window, cx)));
+    wait(f, "sql server connected", |w| {
+        w.doc.active == Some(id) && matches!(w.doc.conn, ConnState::Connected { .. })
+    });
+    Some(id)
+}
+
+/// SQL Server in the app (D2): an SSMS-style script with `GO` lines runs
+/// batch by batch and `#temp` tables last; a later `DELETE` in a batch with
+/// no `;` still gets the guard; a preview says `TOP`; Cancel stops a wait and
+/// the next query answers for itself.
+#[gpui::test]
+fn sql_server_scripts_previews_and_cancel(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    if connect_lab_mssql(&mut f).is_none() {
+        return;
+    }
+    set_sql(
+        &mut f,
+        "create table #j (id int primary key, name nvarchar(20))\ninsert into #j values (1, N'\u{e4}'), (2, N'b')\nGO\nselect * from #j order by id\n",
+    );
+    f.cx.simulate_keystrokes("ctrl-shift-enter");
+    wait(&mut f, "script ran", |w| {
+        w.doc
+            .messages
+            .iter()
+            .any(|m| m.text.starts_with("Ran 2 statements"))
+    });
+    assert_eq!(rows(&f), 2);
+    f.ws.read_with(&f.cx, |w, cx| {
+        let r = &w.doc.table.read(cx).delegate().result.rows;
+        assert_eq!(r[0][1].to_string(), "\u{e4}");
+    });
+
+    // The DELETE is the second statement of the batch: still guarded.
+    set_sql(&mut f, "select 1\ndelete from #j");
+    f.cx.simulate_keystrokes("ctrl-enter");
+    f.cx.run_until_parked();
+    assert!(
+        f.ws.read_with(&f.cx, |w, _| w.doc.pending.is_some()),
+        "guarded"
+    );
+    f.cx.simulate_keystrokes("escape");
+
+    // Preview of a real table reads TOP, not LIMIT.
+    set_sql(
+        &mut f,
+        "if object_id('dbo.olv_journey') is null create table dbo.olv_journey (id int)",
+    );
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "table made", finished);
+    let t = olv_drivers::TableRef {
+        schema: Some("dbo".into()),
+        name: "olv_journey".into(),
+        kind: olv_drivers::TableKind::Table,
+    };
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.preview_table(&t, window, cx)));
+    wait(&mut f, "preview ran", finished);
+    f.ws.read_with(&f.cx, |w, _| {
+        assert_eq!(
+            w.doc.result_sql.as_deref(),
+            Some("select top (100) * from olv_journey")
+        );
+        assert!(matches!(w.doc.run, RunState::Done(_)), "the preview ran");
+    });
+
+    // Cancel a wait; the next query gets its own answer.
+    set_sql(&mut f, "waitfor delay '00:00:30'");
+    click(&mut f, "run");
+    wait(&mut f, "running", |w| {
+        matches!(w.doc.run, RunState::Running { .. })
+    });
+    click(&mut f, "cancel");
+    wait(&mut f, "stopped", finished);
+    set_sql(&mut f, "select 4242");
+    click(&mut f, "run");
+    wait(&mut f, "ran after cancel", finished);
+    f.ws.read_with(&f.cx, |w, cx| {
+        assert_eq!(
+            w.doc.table.read(cx).delegate().result.rows[0][0].to_string(),
+            "4242"
+        );
+    });
+}
+
 /// A host that takes the socket and never answers keeps the tab on
 /// "Connecting…"; picking another connection meanwhile works at once, and
 /// the stuck one cannot land on the tab later.
@@ -3121,7 +3233,7 @@ fn the_connection_dialog_is_centred_and_steady(cx: &mut TestAppContext) {
             && (centre.x - view.width / 2.).abs() < gpui::px(2.),
         "dialog centre {centre:?}, window {view:?}"
     );
-    for kind in ["eng-mysql", "eng-sqlite", "eng-ssh", "eng-pg"] {
+    for kind in ["eng-mysql", "eng-mssql", "eng-sqlite", "eng-ssh", "eng-pg"] {
         click(&mut f, kind);
         let b = f.cx.debug_bounds("conn-dialog").unwrap();
         assert_eq!(
@@ -3129,6 +3241,46 @@ fn the_connection_dialog_is_centred_and_steady(cx: &mut TestAppContext) {
             "{kind} changed the height"
         );
     }
+}
+
+/// Each engine starts from its own port, user and database: a new MySQL or
+/// SQL Server connection must not try a database called `postgres`. A
+/// database the user typed survives switching.
+#[gpui::test]
+fn picking_an_engine_fills_its_own_defaults(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    f.cx.simulate_keystrokes("ctrl-n");
+    f.cx.run_until_parked();
+    let form = |f: &mut Fixture| {
+        f.ws.read_with(&f.cx, |w, cx| {
+            let fm = w.form.as_ref().unwrap();
+            let v = |e: &gpui::Entity<gpui_kit::component::input::InputState>| {
+                e.read(cx).value().to_string()
+            };
+            (v(&fm.port), v(&fm.user), v(&fm.database))
+        })
+    };
+    click(&mut f, "eng-mssql");
+    let (port, user, db) = form(&mut f);
+    assert_eq!(
+        (port.as_str(), user.as_str(), db.as_str()),
+        ("1433", "sa", "")
+    );
+    click(&mut f, "eng-mysql");
+    let (port, user, db) = form(&mut f);
+    assert_eq!(
+        (port.as_str(), user.as_str(), db.as_str()),
+        ("3306", "root", "")
+    );
+    click(&mut f, "eng-pg");
+    assert_eq!(form(&mut f).2, "postgres");
+    // Typed by the user: kept.
+    f.ws.update_in(&mut f.cx, |w, window, cx| {
+        let db = w.form.as_ref().unwrap().database.clone();
+        super::set_input(&db, "orders", window, cx);
+    });
+    click(&mut f, "eng-mssql");
+    assert_eq!(form(&mut f).2, "orders");
 }
 
 /// Hiding the results panel leaves a way back on screen, not only Ctrl+J.
@@ -3311,15 +3463,15 @@ fn generated_statements_name_every_column() {
     let cols = [col("id", "INTEGER", true), col("Label", "text", false)];
     let q = |n: &str| olv_sql::quote_ident(n, olv_sql::QuoteStyle::Double);
     assert_eq!(
-        generate_sql(Generate::Select, "t", &cols, q),
+        generate_sql(Generate::Select, "t", &cols, q, false),
         "select id, \"Label\"\nfrom t\nlimit 100;"
     );
     assert_eq!(
-        generate_sql(Generate::Insert, "t", &cols, q),
+        generate_sql(Generate::Insert, "t", &cols, q, false),
         "insert into t (id, \"Label\")\nvalues (/* id integer */, /* Label text */);"
     );
     assert_eq!(
-        generate_sql(Generate::Delete, "t", &cols[1..], q),
+        generate_sql(Generate::Delete, "t", &cols[1..], q, false),
         "delete from t\nwhere /* condition */;"
     );
 }

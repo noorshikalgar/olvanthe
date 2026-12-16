@@ -8,10 +8,11 @@ publish = false
 authors.workspace = true
 
 [features]
-default = ["sqlite", "postgres", "mysql"]
+default = ["sqlite", "postgres", "mysql", "mssql"]
 sqlite = ["dep:rusqlite"]
 postgres = ["dep:tokio-postgres"]
 mysql = ["dep:mysql_async"]
+mssql = ["dep:tiberius", "dep:tokio-util"]
 
 [dependencies]
 olv-core.workspace = true
@@ -23,6 +24,8 @@ futures.workspace = true
 rusqlite = { workspace = true, optional = true }
 tokio-postgres = { workspace = true, optional = true }
 mysql_async = { workspace = true, optional = true }
+tiberius = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

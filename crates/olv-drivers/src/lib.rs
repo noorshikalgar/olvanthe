@@ -9,6 +9,8 @@
 mod describe_check;
 mod types;
 
+#[cfg(feature = "mssql")]
+pub mod mssql;
 #[cfg(feature = "mysql")]
 pub mod mysql;
 #[cfg(feature = "postgres")]
@@ -41,6 +43,13 @@ pub async fn connect(
                 .get(config.id)
                 .map_err(|e| DriverError::connect(e.to_string()))?;
             Box::new(mysql::MySqlSession::connect(config, password.as_deref()).await?)
+        }
+        #[cfg(feature = "mssql")]
+        Engine::SqlServer => {
+            let password = secrets
+                .get(config.id)
+                .map_err(|e| DriverError::connect(e.to_string()))?;
+            Box::new(mssql::MsSqlSession::connect(config, password.as_deref()).await?)
         }
         other => {
             let _ = secrets;

@@ -45,11 +45,13 @@ pub(crate) enum Generate {
 
 /// A statement for `table` (already quoted) over `columns`, left for the user
 /// to finish: values are `/* name type */` placeholders, never guesses.
+/// `top`: the engine caps rows with `TOP` (SQL Server), not `LIMIT`.
 pub(crate) fn generate_sql(
     kind: Generate,
     table: &str,
     columns: &[ColumnInfo],
     quote: impl Fn(&str) -> String,
+    top: bool,
 ) -> String {
     let names: Vec<String> = columns.iter().map(|c| quote(&c.name)).collect();
     let hole = |c: &ColumnInfo| format!("/* {} {} */", c.name, c.data_type.to_lowercase());
@@ -69,7 +71,11 @@ pub(crate) fn generate_sql(
             } else {
                 names.join(", ")
             };
-            format!("select {list}\nfrom {table}\nlimit 100;")
+            if top {
+                format!("select top (100) {list}\nfrom {table};")
+            } else {
+                format!("select {list}\nfrom {table}\nlimit 100;")
+            }
         }
         Generate::Insert => format!(
             "insert into {table} ({})\nvalues ({});",
@@ -440,7 +446,9 @@ impl Workspace {
         let (style, current_db) = self.quote_style();
         let name = olv_sql::quote_ident(&t.name, style);
         match &t.schema {
-            Some(s) if s != "public" && s != "main" && Some(s) != current_db.as_ref() => {
+            Some(s)
+                if s != "public" && s != "main" && s != "dbo" && Some(s) != current_db.as_ref() =>
+            {
                 format!("{}.{name}", olv_sql::quote_ident(s, style))
             }
             _ => name,
@@ -452,6 +460,7 @@ impl Workspace {
             Some(c) if c.engine == Engine::Mysql => {
                 (olv_sql::QuoteStyle::Backtick, c.database.clone())
             }
+            Some(c) if c.engine == Engine::SqlServer => (olv_sql::QuoteStyle::Bracket, None),
             _ => (olv_sql::QuoteStyle::Double, None),
         }
     }
@@ -531,9 +540,14 @@ impl Workspace {
 
     pub(super) fn generated(&self, t: &TableRef, kind: Generate, d: &TableDetail) -> String {
         let (style, _) = self.quote_style();
-        generate_sql(kind, &self.qualified_name(t), &d.columns, |n| {
-            olv_sql::quote_ident(n, style)
-        })
+        let top = self.active_config().map(|c| c.engine) == Some(Engine::SqlServer);
+        generate_sql(
+            kind,
+            &self.qualified_name(t),
+            &d.columns,
+            |n| olv_sql::quote_ident(n, style),
+            top,
+        )
     }
 
     /// Called when a table's columns arrive: finishes a waiting Generate.
@@ -568,14 +582,23 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let sql = format!("select * from {} limit 100;", self.qualified_name(t));
+        let sql = self.first_rows_sql(t, " ");
         self.preview(sql, window, cx);
     }
 
     fn table_in_new_tab(&mut self, t: &TableRef, window: &mut Window, cx: &mut Context<Self>) {
-        let sql = format!("select * from {}\nlimit 100;", self.qualified_name(t));
+        let sql = self.first_rows_sql(t, "\n");
         let conn = self.doc.active;
         self.open_query_tab(conn, &sql, window, cx);
+    }
+
+    /// The first 100 rows of a table: SQL Server says `TOP`, the rest `LIMIT`.
+    fn first_rows_sql(&self, t: &TableRef, gap: &str) -> String {
+        let name = self.qualified_name(t);
+        match self.active_config().map(|c| c.engine) {
+            Some(Engine::SqlServer) => format!("select top (100) *{gap}from {name};"),
+            _ => format!("select * from {name}{gap}limit 100;"),
+        }
     }
 
     fn copy_text(&mut self, text: String, cx: &mut Context<Self>) {

@@ -18,9 +18,9 @@ impl Statement {
 pub fn split(script: &str) -> Vec<Statement> {
     let mut out = Vec::new();
     let mut start = 0;
-    for end in boundaries(script) {
-        push_trimmed(script, start..end, &mut out);
-        start = end + 1; // skip the `;`
+    for sep in boundaries(script) {
+        push_trimmed(script, start..sep.start, &mut out);
+        start = sep.end; // skip the `;` or the `GO` line
     }
     if start < script.len() {
         push_trimmed(script, start..script.len(), &mut out);
@@ -154,18 +154,41 @@ pub fn in_code(script: &str, offset: usize) -> bool {
     true
 }
 
-/// Byte offsets of every `;` that ends a statement.
-fn boundaries(script: &str) -> Vec<usize> {
+/// Every separator that ends a statement: a `;`, or a line holding only
+/// `GO` (SQL Server's batch separator, as SSMS and sqlcmd use it; an
+/// optional repeat count after it is ignored).
+fn boundaries(script: &str) -> Vec<Range<usize>> {
     let b = script.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
+    // Only spaces so far on this line.
+    let mut line_blank = true;
     while i < b.len() {
         match b[i] {
             b';' => {
-                out.push(i);
+                out.push(i..i + 1);
                 i += 1;
+                line_blank = false;
             }
-            b'\'' | b'"' | b'`' => i = skip_quoted(b, i),
+            b'\n' => {
+                i += 1;
+                line_blank = true;
+            }
+            c if c.is_ascii_whitespace() => i += 1,
+            b'g' | b'G' if line_blank => match go_line(b, i) {
+                Some(end) => {
+                    out.push(i..end);
+                    i = end;
+                }
+                None => {
+                    i += 1;
+                    line_blank = false;
+                }
+            },
+            b'\'' | b'"' | b'`' => {
+                i = skip_quoted(b, i);
+                line_blank = false;
+            }
             b'-' if b.get(i + 1) == Some(&b'-') => {
                 while i < b.len() && b[i] != b'\n' {
                     i += 1;
@@ -177,12 +200,45 @@ fn boundaries(script: &str) -> Vec<usize> {
                     i += 1;
                 }
                 i = (i + 2).min(b.len());
+                line_blank = false;
             }
-            b'$' => i = skip_dollar_quoted(b, i),
-            _ => i += 1,
+            b'$' => {
+                i = skip_dollar_quoted(b, i);
+                line_blank = false;
+            }
+            _ => {
+                i += 1;
+                line_blank = false;
+            }
         }
     }
     out
+}
+
+/// When `GO` at `i` (first thing on its line) is the whole line, with
+/// optional spaces, a repeat count and a `--` comment, the end of that line.
+fn go_line(b: &[u8], i: usize) -> Option<usize> {
+    if !b.get(i + 1).is_some_and(|c| c.eq_ignore_ascii_case(&b'o')) {
+        return None;
+    }
+    let mut j = i + 2;
+    while j < b.len() && (b[j] == b' ' || b[j] == b'\t' || b[j].is_ascii_digit()) {
+        if b[j].is_ascii_digit() && b[j - 1].is_ascii_alphabetic() {
+            return None; // `go2` is a name
+        }
+        j += 1;
+    }
+    if b[j..].starts_with(b"--") {
+        while j < b.len() && b[j] != b'\n' {
+            j += 1;
+        }
+    }
+    match b.get(j) {
+        None => Some(j),
+        Some(b'\r') if b.get(j + 1) == Some(&b'\n') => Some(j),
+        Some(b'\n') => Some(j),
+        _ => None,
+    }
 }
 
 /// Skips a quoted string starting at `i`. A doubled quote is an escape.
@@ -232,6 +288,32 @@ fn skip_dollar_quoted(b: &[u8], i: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SSMS and sqlcmd scripts end each batch with a `GO` line.
+    #[test]
+    fn go_lines_separate_batches() {
+        let script = "create table t (a int)\ninsert into t values (1)\nGO\nselect * from t\n  go 2  \r\nselect 2 -- x\nGo -- done\n";
+        let texts: Vec<&str> = split(script).iter().map(|s| s.text(script)).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "create table t (a int)\ninsert into t values (1)",
+                "select * from t",
+                "select 2 -- x",
+            ]
+        );
+        // Not a separator: inside a string or comment, part of a line, a name.
+        for s in [
+            "select 'a\ngo\nb'",
+            "select 1 /*\ngo\n*/",
+            "select go from t",
+            "select 1\ngoto_x",
+            "select 1\ngo2",
+            "exec x\n go on",
+        ] {
+            assert_eq!(split(s).len(), 1, "{s:?}");
+        }
+    }
 
     /// Found by fuzzing (S3): a non-breaking space after the last `;` (common
     /// in SQL pasted from a web page) came back as a backwards range, and

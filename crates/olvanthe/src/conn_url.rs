@@ -25,6 +25,7 @@ pub fn parse(text: &str) -> Option<ConnUrl> {
     let engine = match scheme.to_ascii_lowercase().as_str() {
         "postgres" | "postgresql" => Engine::Postgres,
         "mysql" | "mariadb" => Engine::Mysql,
+        "sqlserver" | "mssql" | "sqlsrv" => Engine::SqlServer,
         "sqlite" | "file" => {
             // sqlite:///C:/x.db and sqlite:///home/x.db (the third slash
             // starts an absolute path; drop it before a drive letter).
@@ -130,6 +131,18 @@ pub fn default_name(engine: Engine, host: &str, database: &str, user: &str, path
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sql_server_urls() {
+        let u = parse("sqlserver://sa:p%40ss@sql.local:51433/erp").unwrap();
+        assert_eq!(u.engine, Some(Engine::SqlServer));
+        assert_eq!(u.port, Some(51433));
+        assert_eq!(u.password.as_deref(), Some("p@ss"));
+        assert_eq!(
+            parse("mssql://h/db").unwrap().engine,
+            Some(Engine::SqlServer)
+        );
+    }
 
     #[test]
     fn postgres_url_fills_every_field() {

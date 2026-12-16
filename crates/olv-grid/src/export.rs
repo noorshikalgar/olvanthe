@@ -14,6 +14,7 @@ pub enum Dialect {
     Postgres,
     MySql,
     Sqlite,
+    SqlServer,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,6 +237,7 @@ pub fn save_rows(
 fn quote_style(d: Dialect) -> QuoteStyle {
     match d {
         Dialect::MySql => QuoteStyle::Backtick,
+        Dialect::SqlServer => QuoteStyle::Bracket,
         Dialect::Postgres | Dialect::Sqlite => QuoteStyle::Double,
     }
 }
@@ -288,6 +290,8 @@ fn json_value(v: &Value) -> String {
 fn sql_literal(v: &Value, d: Dialect) -> String {
     match v {
         Value::Null => "NULL".into(),
+        // SQL Server's bit has no TRUE/FALSE literals.
+        Value::Bool(b) if d == Dialect::SqlServer => if *b { "1" } else { "0" }.into(),
         Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.into(),
         Value::Int(i) => i.to_string(),
         Value::Float(f) if f.is_finite() => f.to_string(),
@@ -298,11 +302,17 @@ fn sql_literal(v: &Value, d: Dialect) -> String {
                 // MySQL reads backslash as an escape inside quotes by default.
                 s = s.replace('\\', "\\\\");
             }
-            format!("'{s}'")
+            if d == Dialect::SqlServer {
+                // N'…' keeps characters outside the column's code page.
+                format!("N'{s}'")
+            } else {
+                format!("'{s}'")
+            }
         }
         Value::Bytes(b) => match d {
             Dialect::Postgres => format!("'\\x{}'::bytea", hex(b)),
             Dialect::MySql | Dialect::Sqlite => format!("X'{}'", hex(b)),
+            Dialect::SqlServer => format!("0x{}", hex(b)),
         },
     }
 }
@@ -387,6 +397,34 @@ mod tests {
         assert_eq!(
             String::from_utf8(buf).unwrap(),
             "INSERT INTO t (p) VALUES ('C:\\\\temp');\n"
+        );
+    }
+
+    #[test]
+    fn sql_server_literals_load_back() {
+        let mut buf = Vec::new();
+        let mut sink = ExportSink::new(
+            &mut buf,
+            Format::Sql {
+                table: "dbo.Order Items".into(),
+                dialect: Dialect::SqlServer,
+            },
+            Progress::default(),
+        );
+        sink.columns(vec![
+            Column::new("ok", "bit"),
+            Column::new("name", "nvarchar"),
+            Column::new("raw", "varbinary"),
+        ]);
+        sink.rows(vec![vec![
+            Value::Bool(true),
+            Value::Text("it's \u{e4}".into()),
+            Value::Bytes(vec![0, 255]),
+        ]]);
+        sink.finish().unwrap();
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "INSERT INTO dbo.[Order Items] (ok, name, raw) VALUES (1, N'it''s \u{e4}', 0x00ff);\n"
         );
     }
 

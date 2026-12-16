@@ -20,6 +20,8 @@ olv-ssh = { path = "crates/olv-ssh" }
 gpui-kit = "=0.10.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
 tokio-postgres = "0.7"
+tiberius = { version = "0.13", default-features = false, features = ["tds73", "rustls"] }
+tokio-util = { version = "0.7", features = ["compat"] }
 mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust"] }
 rusqlite = { version = "0.44", features = ["bundled", "column_decltype", "hooks"] }
 async-trait = "0.1"
@@ -35,3 +37,7 @@ futures = "0.3"
 # GPUI is slow unoptimized; optimize deps but keep our crates fast to rebuild.
 [profile.dev.package."*"]
 opt-level = 2
+
+# SQL Server cancel fix, see vendor/tiberius/OLVANTHE-PATCH.md.
+[patch.crates-io]
+tiberius = { path = "vendor/tiberius" }

@@ -1530,6 +1530,7 @@ impl Workspace {
                 dialect: match self.active_config().map(|c| c.engine) {
                     Some(Engine::Mysql) => Dialect::MySql,
                     Some(Engine::Sqlite) => Dialect::Sqlite,
+                    Some(Engine::SqlServer) => Dialect::SqlServer,
                     _ => Dialect::Postgres,
                 },
             },
@@ -3968,18 +3969,22 @@ impl Workspace {
         self.save_form(window, cx);
     }
 
-    /// Picking an engine fills its usual port and user.
+    /// Picking an engine fills its usual port, user and database, and its
+    /// hints. A database the user typed stays.
     fn pick_engine(&mut self, e: Engine, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = &mut self.form else { return };
         // A saved connection keeps its kind; make a new one for another.
         if form.engine != e && form.editing.is_none() {
-            let (port, user) = match e {
-                Engine::Ssh => ("22", "root"),
-                Engine::Mysql => ("3306", "root"),
-                _ => ("5432", "postgres"),
-            };
-            set_input(&form.port, port, window, cx);
-            set_input(&form.user, user, window, cx);
+            let (old, new) = (EngineDefaults::of(form.engine), EngineDefaults::of(e));
+            set_input(&form.port, new.port, window, cx);
+            set_input(&form.user, new.user, window, cx);
+            if form.database.read(cx).value().trim() == old.database {
+                set_input(&form.database, new.database, window, cx);
+            }
+            form.database
+                .update(cx, |s, cx| s.set_placeholder(new.database_hint, window, cx));
+            form.url
+                .update(cx, |s, cx| s.set_placeholder(new.url_hint, window, cx));
             form.engine = e;
             form.test = ConnTest::Idle;
             form.error = None;
@@ -5028,6 +5033,51 @@ fn env_dot(env: Environment, filled: bool) -> Div {
     }
 }
 
+/// What a new connection of each kind starts with.
+struct EngineDefaults {
+    port: &'static str,
+    user: &'static str,
+    database: &'static str,
+    database_hint: &'static str,
+    url_hint: &'static str,
+}
+
+impl EngineDefaults {
+    fn of(e: Engine) -> Self {
+        let (port, user, database, database_hint, url_hint) = match e {
+            Engine::Mysql => (
+                "3306",
+                "root",
+                "",
+                "Optional: pick one after connecting",
+                "mysql://user:password@host:3306/database",
+            ),
+            Engine::SqlServer => (
+                "1433",
+                "sa",
+                "",
+                "Optional: the login's default database",
+                "sqlserver://user:password@host:1433/database",
+            ),
+            Engine::Ssh => ("22", "root", "", "", "ssh://user@host:22"),
+            _ => (
+                "5432",
+                "postgres",
+                "postgres",
+                "postgres",
+                "postgres://user:password@host:5432/database",
+            ),
+        };
+        Self {
+            port,
+            user,
+            database,
+            database_hint,
+            url_hint,
+        }
+    }
+}
+
 /// The engine's everyday name, short enough for the end of a tree row.
 fn engine_short(engine: Engine) -> &'static str {
     match engine {
@@ -5564,6 +5614,13 @@ impl Workspace {
                 icons::server(),
                 "MySQL",
                 "Also MariaDB",
+            ))
+            .child(engine_item(
+                "eng-mssql",
+                Engine::SqlServer,
+                icons::server_cog(),
+                "SQL Server",
+                "Also Azure SQL",
             ))
             .child(engine_item(
                 "eng-sqlite",

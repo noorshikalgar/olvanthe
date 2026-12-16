@@ -79,6 +79,7 @@ icons! {
     reconnect => "refresh-cw",
     moon => "moon",
     server => "server",
+    server_cog => "server-cog",
     sqlite_file => "hard-drive",
     edit => "pencil",
     delete => "trash",

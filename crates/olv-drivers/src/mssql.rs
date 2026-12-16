@@ -1,0 +1,1614 @@
+//! SQL Server over TDS (`tiberius`).
+//!
+//! Statements go to the server as plain batches, so `USE`, `SET` and
+//! `#temp` tables last for the session, as in SSMS. (`sp_executesql`, the
+//! parameterised path, would scope them to one call.) A batch may hold
+//! several statements with no `;` between them; the first result is shown.
+//!
+//! The connection is always encrypted. A server on this machine, or one
+//! reached through an SSH tunnel (which arrives on 127.0.0.1), is trusted
+//! as it is: its certificate names the real host, or is self-signed. Any
+//! other server must present a certificate this PC trusts.
+//!
+//! SQL Server has no read-only session, so read-only connections refuse
+//! statements that change data here, before they are sent.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use async_trait::async_trait;
+use futures::TryStreamExt;
+use olv_core::ConnectionConfig;
+use tiberius::{AuthMethod, Client, ColumnData, ColumnType, Config, EncryptionLevel, QueryItem};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, watch};
+use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
+
+use crate::{
+    pageable, CancelHandle, Capabilities, CheckInfo, Column, ColumnInfo, ColumnRef, DriverError,
+    ErrorKind, ForeignKey, IndexInfo, NamespaceKind, Namespaces, ResultSink, Role, Session,
+    Summary, TableDetail, TableKind, TableRef, Value,
+};
+
+type Conn = Client<Compat<TcpStream>>;
+
+const BATCH: usize = 500;
+/// The whole sign-in (TCP, TLS, login) gets this long.
+const CONNECT_WAIT: Duration = Duration::from_secs(15);
+/// Name of the hidden result that carries a write's row count.
+const ROWCOUNT: &str = "__olv_rowcount";
+
+pub struct MsSqlSession {
+    /// `None` while a running or paused query holds it in its task.
+    conn: Option<Conn>,
+    /// Kept to open the side connection for the schema tree while paused.
+    config: Config,
+    /// Bumped by the cancel handle; the running query watches it.
+    cancel: Arc<watch::Sender<u64>>,
+    paged: Option<Paged>,
+    side: Option<Conn>,
+    read_only: bool,
+}
+
+/// A query running in its own task, which owns the connection while it
+/// reads and hands it back at the end.
+struct Paged {
+    cmds: mpsc::Sender<Cmd>,
+    /// `None` back: the connection could not be trusted after a cancel.
+    task: tokio::task::JoinHandle<Option<Conn>>,
+}
+
+enum Cmd {
+    More(usize, mpsc::Sender<Msg>),
+    Close,
+}
+
+enum Msg {
+    Columns(Vec<Column>),
+    Rows(Vec<Vec<Value>>),
+    End(Result<Tail, DriverError>),
+}
+
+/// How a page ended.
+#[derive(Default)]
+struct Tail {
+    /// A full page came: more rows may be waiting.
+    more: bool,
+    rows_affected: Option<u64>,
+    notices: Vec<String>,
+}
+
+fn lost() -> DriverError {
+    DriverError::connect("The connection was lost while a query was running.")
+}
+
+impl MsSqlSession {
+    pub async fn connect(
+        config: &ConnectionConfig,
+        password: Option<&str>,
+    ) -> Result<Self, DriverError> {
+        let host = config.host.as_deref().unwrap_or("localhost");
+        let mut c = Config::new();
+        c.host(host);
+        c.port(config.port.unwrap_or(1433));
+        if let Some(db) = config.database.as_deref().filter(|d| !d.is_empty()) {
+            c.database(db);
+        }
+        c.application_name("Olvanthe");
+        c.authentication(AuthMethod::sql_server(
+            config.user.as_deref().unwrap_or("sa"),
+            password.unwrap_or(""),
+        ));
+        c.encryption(EncryptionLevel::Required);
+        if is_loopback(host) {
+            c.trust_cert();
+        }
+        let read_only = config.is_read_only();
+        if read_only {
+            // Routes to a readable secondary in an availability group.
+            c.readonly(true);
+        }
+        let conn = open(&c).await?;
+        let (cancel, _) = watch::channel(0u64);
+        let mut session = Self {
+            conn: Some(conn),
+            config: c,
+            cancel: Arc::new(cancel),
+            paged: None,
+            side: None,
+            read_only,
+        };
+        if let Some(sql) = &config.init_sql {
+            session.batch(sql).await?;
+        }
+        Ok(session)
+    }
+
+    fn main(&mut self) -> Result<&mut Conn, DriverError> {
+        self.conn.as_mut().ok_or_else(lost)
+    }
+
+    /// Where catalog questions go: the session's connection, or a side one
+    /// while a paused query holds it.
+    async fn catalog(&mut self) -> Result<&mut Conn, DriverError> {
+        if self.conn.is_some() {
+            return self.main();
+        }
+        if self.side.is_none() {
+            self.side = Some(open(&self.config).await?);
+        }
+        self.side.as_mut().ok_or_else(lost)
+    }
+
+    /// Runs a batch that returns nothing we need.
+    async fn batch(&mut self, sql: &str) -> Result<(), DriverError> {
+        let stream = self
+            .main()?
+            .simple_query(sql)
+            .await
+            .map_err(|e| map_err(&e, sql))?;
+        stream
+            .into_results()
+            .await
+            .map(drop)
+            .map_err(|e| map_err(&e, sql))
+    }
+
+    /// A small catalog query, with names bound as `@P1`, `@P2` (never pasted
+    /// into the text). Cells come back as text, NULL as `None`.
+    async fn rows(
+        &mut self,
+        sql: &str,
+        params: &[&str],
+    ) -> Result<Vec<Vec<Option<String>>>, DriverError> {
+        let conn = self.catalog().await?;
+        let params: Vec<&dyn tiberius::ToSql> =
+            params.iter().map(|p| p as &dyn tiberius::ToSql).collect();
+        let rows = conn
+            .query(sql, &params)
+            .await
+            .map_err(|e| map_err(&e, sql))?
+            .into_first_result()
+            .await
+            .map_err(|e| map_err(&e, sql))?;
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                r.into_iter()
+                    .map(|d| match to_value(d) {
+                        Value::Null => None,
+                        v => Some(v.to_string()),
+                    })
+                    .collect()
+            })
+            .collect())
+    }
+
+    fn refuse_writes(&self, sql: &str) -> Result<(), DriverError> {
+        if self.read_only && !olv_sql::is_read_only(sql) {
+            let mut e =
+                DriverError::query("This connection is read-only, so this statement was not sent.");
+            e.hint = Some(
+                "SQL Server has no read-only session: Olvanthe checks each statement. \
+                 For a hard guarantee, sign in with a login that can only read."
+                    .into(),
+            );
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Starts `sql` in a task that sends pages of `page` rows.
+    async fn start(
+        &mut self,
+        sql: &str,
+        page: usize,
+        sink: &mut dyn ResultSink,
+    ) -> Result<Summary, DriverError> {
+        self.close_paged().await?;
+        self.refuse_writes(sql)?;
+        let started = Instant::now();
+        let conn = self.conn.take().ok_or_else(lost)?;
+        let (cmd_tx, cmd_rx) = mpsc::channel(1);
+        let (tx, rx) = mpsc::channel(4);
+        let task = tokio::spawn(query_task(
+            conn,
+            with_rowcount(sql),
+            page.max(1),
+            tx,
+            cmd_rx,
+            self.cancel.subscribe(),
+        ));
+        self.paged = Some(Paged { cmds: cmd_tx, task });
+        let mut summary = Summary::default();
+        let end = pump(rx, sink, &mut summary).await;
+        self.settle(end, summary, started).await
+    }
+
+    /// After a page: keep the query paused when rows may be left, else take
+    /// the connection back.
+    async fn settle(
+        &mut self,
+        end: Result<Tail, DriverError>,
+        mut summary: Summary,
+        started: Instant,
+    ) -> Result<Summary, DriverError> {
+        summary.elapsed = started.elapsed();
+        match end {
+            Ok(tail) => {
+                summary.rows_affected = tail.rows_affected;
+                summary.notices = tail.notices;
+                if tail.more && !summary.stopped_early {
+                    summary.more = true;
+                } else {
+                    self.close_paged().await?;
+                }
+                Ok(summary)
+            }
+            Err(e) => {
+                self.close_paged().await?;
+                Err(e)
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl Session for MsSqlSession {
+    fn capabilities(&self) -> Capabilities {
+        Capabilities {
+            transactions: true,
+            cancel: true,
+            explain: false,
+            schemas: true,
+        }
+    }
+
+    async fn execute(
+        &mut self,
+        sql: &str,
+        sink: &mut dyn ResultSink,
+    ) -> Result<Summary, DriverError> {
+        self.start(sql, usize::MAX, sink).await
+    }
+
+    fn cancel_handle(&self) -> CancelHandle {
+        let cancel = self.cancel.clone();
+        CancelHandle::new(move || {
+            cancel.send_modify(|n| *n += 1);
+        })
+    }
+
+    async fn begin(&mut self) -> Result<(), DriverError> {
+        self.close_paged().await?;
+        self.batch("BEGIN TRANSACTION").await
+    }
+    async fn commit(&mut self) -> Result<(), DriverError> {
+        self.close_paged().await?;
+        self.batch("IF @@TRANCOUNT > 0 COMMIT").await
+    }
+    async fn rollback(&mut self) -> Result<(), DriverError> {
+        self.close_paged().await?;
+        self.batch("IF @@TRANCOUNT > 0 ROLLBACK").await
+    }
+
+    async fn execute_paged(
+        &mut self,
+        sql: &str,
+        page: usize,
+        sink: &mut dyn ResultSink,
+    ) -> Result<Summary, DriverError> {
+        if !pageable(sql) {
+            return self.execute(sql, sink).await;
+        }
+        self.start(sql, page, sink).await
+    }
+
+    async fn fetch_more(
+        &mut self,
+        n: usize,
+        sink: &mut dyn ResultSink,
+    ) -> Result<Summary, DriverError> {
+        let started = Instant::now();
+        let (tx, rx) = mpsc::channel(4);
+        let asked = match &self.paged {
+            Some(p) => p.cmds.send(Cmd::More(n.max(1), tx)).await.is_ok(),
+            None => false,
+        };
+        if !asked {
+            self.close_paged().await?;
+            return Err(DriverError::query(
+                "That query has finished: run it again to see more rows.",
+            ));
+        }
+        let mut summary = Summary::default();
+        let end = pump(rx, sink, &mut summary).await;
+        self.settle(end, summary, started).await
+    }
+
+    async fn close_paged(&mut self) -> Result<(), DriverError> {
+        let Some(p) = self.paged.take() else {
+            return Ok(());
+        };
+        let _ = p.cmds.send(Cmd::Close).await; // fails when it already ended
+        let back = p.task.await.ok().flatten();
+        if let Some(side) = self.side.take() {
+            let _ = side.close().await;
+        }
+        match back {
+            Some(conn) => {
+                self.conn = Some(conn);
+                Ok(())
+            }
+            None => Err(DriverError::connect(
+                "The connection was reset after stopping the query, so nothing it \
+                 returns could be mixed up. Anything not committed was rolled back.",
+            )),
+        }
+    }
+
+    async fn namespaces(&mut self) -> Result<Option<Namespaces>, DriverError> {
+        let current = self
+            .rows("select db_name()", &[])
+            .await?
+            .into_iter()
+            .next()
+            .and_then(|r| r.into_iter().next().flatten());
+        let all = self
+            .rows(
+                "select name from sys.databases \
+                 where state = 0 and has_dbaccess(name) = 1 \
+                 and name not in ('model', 'msdb', 'tempdb') order by name",
+                &[],
+            )
+            .await?
+            .into_iter()
+            .filter_map(|r| r.into_iter().next().flatten())
+            .collect();
+        Ok(Some(Namespaces {
+            kind: NamespaceKind::Database,
+            current,
+            all,
+        }))
+    }
+
+    async fn use_namespace(&mut self, name: &str) -> Result<(), DriverError> {
+        self.close_paged().await?;
+        let sql = format!(
+            "USE {}",
+            olv_sql::quote_ident(name, olv_sql::QuoteStyle::Bracket)
+        );
+        self.batch(&sql).await?;
+        self.config.database(name);
+        Ok(())
+    }
+
+    async fn list_tables(&mut self) -> Result<Vec<TableRef>, DriverError> {
+        let rows = self
+            .rows(
+                "select s.name, o.name, o.type from sys.objects o \
+                 join sys.schemas s on s.schema_id = o.schema_id \
+                 where o.type in ('U', 'V') and o.is_ms_shipped = 0 \
+                 order by s.name, o.name",
+                &[],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| TableRef {
+                schema: r[0].clone(),
+                name: r[1].clone().unwrap_or_default(),
+                kind: if r[2].as_deref().map(str::trim) == Some("V") {
+                    TableKind::View
+                } else {
+                    TableKind::Table
+                },
+            })
+            .collect())
+    }
+
+    async fn list_columns(&mut self) -> Result<Vec<ColumnRef>, DriverError> {
+        let rows = self
+            .rows(
+                "select s.name, o.name, c.name, type_name(c.user_type_id) from sys.columns c \
+                 join sys.objects o on o.object_id = c.object_id \
+                 join sys.schemas s on s.schema_id = o.schema_id \
+                 where o.type in ('U', 'V') and o.is_ms_shipped = 0 \
+                 order by s.name, o.name, c.column_id",
+                &[],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| ColumnRef {
+                schema: r[0].clone(),
+                table: r[1].clone().unwrap_or_default(),
+                name: r[2].clone().unwrap_or_default(),
+                data_type: r[3].clone().unwrap_or_default(),
+            })
+            .collect())
+    }
+
+    async fn describe_table(&mut self, table: &TableRef) -> Result<TableDetail, DriverError> {
+        let schema = table.schema.clone().unwrap_or_else(|| "dbo".into());
+        let p = [schema.as_str(), table.name.as_str()];
+        let object = "object_id(quotename(@P1) + '.' + quotename(@P2))";
+
+        let columns = self
+            .rows(
+                &format!(
+                    "select c.name, \
+                       type_name(c.user_type_id) + case \
+                         when type_name(c.user_type_id) in ('varchar', 'char', 'varbinary', 'binary') \
+                           then '(' + case when c.max_length = -1 then 'max' else cast(c.max_length as varchar) end + ')' \
+                         when type_name(c.user_type_id) in ('nvarchar', 'nchar') \
+                           then '(' + case when c.max_length = -1 then 'max' else cast(c.max_length / 2 as varchar) end + ')' \
+                         when type_name(c.user_type_id) in ('decimal', 'numeric') \
+                           then '(' + cast(c.precision as varchar) + ',' + cast(c.scale as varchar) + ')' \
+                         else '' end, \
+                       c.is_nullable, dc.definition, \
+                       case when exists (select 1 from sys.index_columns ic \
+                         join sys.indexes i on i.object_id = ic.object_id and i.index_id = ic.index_id \
+                         where i.is_primary_key = 1 and ic.object_id = c.object_id \
+                           and ic.column_id = c.column_id) then 1 else 0 end, \
+                       cast(ep.value as nvarchar(4000)) \
+                     from sys.columns c \
+                     left join sys.default_constraints dc on dc.object_id = c.default_object_id \
+                     left join sys.extended_properties ep on ep.major_id = c.object_id \
+                       and ep.minor_id = c.column_id and ep.class = 1 and ep.name = 'MS_Description' \
+                     where c.object_id = {object} order by c.column_id"
+                ),
+                &p,
+            )
+            .await?
+            .into_iter()
+            .map(|r| ColumnInfo {
+                name: r[0].clone().unwrap_or_default(),
+                data_type: r[1].clone().unwrap_or_default(),
+                nullable: r[2].as_deref() == Some("true"),
+                default: r[3].clone(),
+                primary_key: r[4].as_deref() == Some("1"),
+                comment: r[5].clone(),
+            })
+            .collect();
+
+        let mut indexes: Vec<IndexInfo> = Vec::new();
+        for r in self
+            .rows(
+                &format!(
+                    "select i.name, col_name(ic.object_id, ic.column_id), i.is_unique, i.is_primary_key \
+                     from sys.indexes i join sys.index_columns ic \
+                       on ic.object_id = i.object_id and ic.index_id = i.index_id \
+                     where i.object_id = {object} and i.name is not null and ic.is_included_column = 0 \
+                     order by i.is_primary_key desc, i.name, ic.key_ordinal"
+                ),
+                &p,
+            )
+            .await?
+        {
+            let name = r[0].clone().unwrap_or_default();
+            let column = r[1].clone().unwrap_or_default();
+            match indexes.last_mut() {
+                Some(last) if last.name == name => last.columns.push(column),
+                _ => indexes.push(IndexInfo {
+                    name,
+                    columns: vec![column],
+                    unique: r[2].as_deref() == Some("true"),
+                    primary: r[3].as_deref() == Some("true"),
+                }),
+            }
+        }
+
+        let mut foreign_keys: Vec<ForeignKey> = Vec::new();
+        for r in self
+            .rows(
+                &format!(
+                    "select fk.name, col_name(fkc.parent_object_id, fkc.parent_column_id), \
+                       object_schema_name(fkc.referenced_object_id), object_name(fkc.referenced_object_id), \
+                       col_name(fkc.referenced_object_id, fkc.referenced_column_id) \
+                     from sys.foreign_keys fk join sys.foreign_key_columns fkc \
+                       on fkc.constraint_object_id = fk.object_id \
+                     where fk.parent_object_id = {object} \
+                     order by fk.name, fkc.constraint_column_id"
+                ),
+                &p,
+            )
+            .await?
+        {
+            let name = r[0].clone().unwrap_or_default();
+            let (col, ref_col) = (
+                r[1].clone().unwrap_or_default(),
+                r[4].clone().unwrap_or_default(),
+            );
+            match foreign_keys.last_mut() {
+                Some(last) if last.name == name => {
+                    last.columns.push(col);
+                    last.ref_columns.push(ref_col);
+                }
+                _ => foreign_keys.push(ForeignKey {
+                    name,
+                    columns: vec![col],
+                    ref_schema: r[2].clone(),
+                    ref_table: r[3].clone().unwrap_or_default(),
+                    ref_columns: vec![ref_col],
+                }),
+            }
+        }
+
+        let checks = self
+            .rows(
+                &format!(
+                    "select name, definition from sys.check_constraints \
+                     where parent_object_id = {object} order by name"
+                ),
+                &p,
+            )
+            .await?
+            .into_iter()
+            .map(|r| CheckInfo {
+                name: r[0].clone().unwrap_or_default(),
+                expr: r[1].clone().unwrap_or_default(),
+            })
+            .collect();
+
+        let comment = self
+            .rows(
+                &format!(
+                    "select cast(value as nvarchar(4000)) from sys.extended_properties \
+                     where major_id = {object} and minor_id = 0 and class = 1 \
+                     and name = 'MS_Description'"
+                ),
+                &p,
+            )
+            .await?
+            .into_iter()
+            .next()
+            .and_then(|r| r.into_iter().next().flatten());
+
+        Ok(TableDetail {
+            columns,
+            indexes,
+            foreign_keys,
+            checks,
+            comment,
+        })
+    }
+
+    async fn whoami(&mut self) -> Result<Option<Role>, DriverError> {
+        let row = self
+            .rows("select suser_sname(), is_srvrolemember('sysadmin')", &[])
+            .await?
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        Ok(row.first().cloned().flatten().map(|name| Role {
+            name,
+            superuser: row.get(1).cloned().flatten().as_deref() == Some("1"),
+        }))
+    }
+
+    async fn server_version(&mut self) -> Result<String, DriverError> {
+        let row = self
+            .rows(
+                "select cast(serverproperty('ProductVersion') as nvarchar(64)), \
+                        cast(serverproperty('Edition') as nvarchar(128))",
+                &[],
+            )
+            .await?
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        let version = row.first().cloned().flatten().unwrap_or_default();
+        Ok(version_label(
+            &version,
+            row.get(1).cloned().flatten().as_deref(),
+        ))
+    }
+}
+
+/// `SQL Server 2022 (16.0.4135.4, Developer Edition (64-bit))`.
+fn version_label(version: &str, edition: Option<&str>) -> String {
+    let year = match version
+        .split('.')
+        .next()
+        .and_then(|m| m.parse::<u32>().ok())
+    {
+        Some(17) => "2025 ",
+        Some(16) => "2022 ",
+        Some(15) => "2019 ",
+        Some(14) => "2017 ",
+        Some(13) => "2016 ",
+        Some(12) => "2014 ",
+        _ => "",
+    };
+    match edition {
+        Some(e) => format!("SQL Server {year}({version}, {e})"),
+        None => format!("SQL Server {year}({version})"),
+    }
+}
+
+/// A write gets `SELECT @@ROWCOUNT` after it, read and hidden, because a
+/// batch reports no count otherwise. Anything else is sent as it is (a
+/// CREATE PROCEDURE must be alone in its batch).
+fn with_rowcount(sql: &str) -> String {
+    let first = sql
+        .trim_start()
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(first.as_str(), "insert" | "update" | "delete" | "merge") {
+        format!("{sql}\n;SELECT @@ROWCOUNT AS [{ROWCOUNT}]")
+    } else {
+        sql.to_owned()
+    }
+}
+
+/// Feeds one page into `sink`. When the sink stops, the receiver is dropped
+/// and the task stops the query.
+async fn pump(
+    mut rx: mpsc::Receiver<Msg>,
+    sink: &mut dyn ResultSink,
+    summary: &mut Summary,
+) -> Result<Tail, DriverError> {
+    while let Some(msg) = rx.recv().await {
+        match msg {
+            Msg::Columns(c) => sink.columns(c),
+            Msg::Rows(r) => {
+                summary.rows += r.len() as u64;
+                if !sink.rows(r) {
+                    summary.stopped_early = true;
+                    return Ok(Tail::default());
+                }
+            }
+            Msg::End(end) => return end,
+        }
+    }
+    Err(DriverError::query("The query stopped unexpectedly."))
+}
+
+/// Owns the connection while `sql` runs: streams it in pages, then hands
+/// the connection back. When it stops with work left on the server (a
+/// cancel, a closed pause, a sink that had enough), it sends an Attention
+/// so the server stops too and the connection is ready again.
+async fn query_task(
+    mut conn: Conn,
+    sql: String,
+    page: usize,
+    first: mpsc::Sender<Msg>,
+    mut cmds: mpsc::Receiver<Cmd>,
+    mut cancel: watch::Receiver<u64>,
+) -> Option<Conn> {
+    let stop = stream_pages(&mut conn, &sql, page, first, &mut cmds, &mut cancel).await;
+    if stop && !resync(&mut conn).await {
+        // Never reuse a connection that might answer the wrong query.
+        return None;
+    }
+    Some(conn)
+}
+
+/// Stops the server's work (Attention) and proves the connection is in step
+/// again: a marked `SELECT` must come back as the very next answer. A cancel
+/// that cut a row in half can leave it out of step; then it is dropped.
+async fn resync(conn: &mut Conn) -> bool {
+    let check = async {
+        conn.cancel_query().await.ok()?;
+        let rows = conn
+            .simple_query(format!("SELECT {SYNC} AS [__olv_sync]"))
+            .await
+            .ok()?
+            .into_results()
+            .await
+            .ok()?;
+        let ok = rows.len() == 1
+            && rows[0].len() == 1
+            && rows[0][0].columns()[0].name() == "__olv_sync"
+            && rows[0][0].get::<i32, _>(0) == Some(SYNC);
+        ok.then_some(())
+    };
+    matches!(
+        tokio::time::timeout(Duration::from_secs(10), check).await,
+        Ok(Some(()))
+    )
+}
+
+/// Marker the resync check asks for.
+const SYNC: i32 = 271_828;
+
+/// Returns whether the server must be told to stop.
+async fn stream_pages(
+    conn: &mut Conn,
+    sql: &str,
+    page: usize,
+    first: mpsc::Sender<Msg>,
+    cmds: &mut mpsc::Receiver<Cmd>,
+    cancel: &mut watch::Receiver<u64>,
+) -> bool {
+    let mut reply = first;
+    let started = tokio::select! {
+        r = conn.simple_query(sql) => r,
+        _ = cancel.changed() => {
+            let _ = reply.send(Msg::End(Err(DriverError::cancelled()))).await;
+            return true;
+        }
+    };
+    let mut stream = match started {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = reply.send(Msg::End(Err(map_err(&e, sql)))).await;
+            return false;
+        }
+    };
+    let mut tail = Tail::default();
+    let mut batch: Vec<Vec<Value>> = Vec::with_capacity(BATCH);
+    let (mut n, mut sent) = (page, 0usize);
+    // Which result we are in: the first is shown, later ones still run.
+    let mut shown: Option<usize> = None;
+    let mut extra = 0usize;
+    let mut in_count = false;
+    loop {
+        let item = tokio::select! {
+            it = stream.try_next() => it,
+            _ = cancel.changed() => {
+                drop(stream);
+                let _ = reply.send(Msg::End(Err(DriverError::cancelled()))).await;
+                return true;
+            }
+        };
+        match item {
+            Err(e) => {
+                let err = map_err(&e, sql);
+                if !batch.is_empty() {
+                    let _ = reply.send(Msg::Rows(std::mem::take(&mut batch))).await;
+                }
+                let _ = reply.send(Msg::End(Err(err))).await;
+                return false;
+            }
+            Ok(None) => {
+                if !batch.is_empty() && reply.send(Msg::Rows(batch)).await.is_err() {
+                    return false;
+                }
+                if extra > 0 {
+                    tail.notices.push(format!(
+                        "The batch returned {} results; the first is shown. \
+                         Run the statements one at a time to see the others.",
+                        extra + 1
+                    ));
+                }
+                let _ = reply.send(Msg::End(Ok(tail))).await;
+                return false;
+            }
+            Ok(Some(QueryItem::Metadata(m))) => {
+                let cols = m.columns();
+                in_count = cols.len() == 1 && cols[0].name() == ROWCOUNT;
+                if in_count {
+                    continue;
+                }
+                if shown.is_none() {
+                    shown = Some(m.result_index());
+                    let columns = cols
+                        .iter()
+                        .map(|c| Column::new(c.name(), type_name(c.column_type())))
+                        .collect();
+                    if reply.send(Msg::Columns(columns)).await.is_err() {
+                        return true;
+                    }
+                } else {
+                    extra += 1;
+                }
+            }
+            Ok(Some(QueryItem::Row(row))) => {
+                if in_count {
+                    tail.rows_affected = row.into_iter().next().and_then(|d| match to_value(d) {
+                        Value::Int(i) => u64::try_from(i).ok(),
+                        _ => None,
+                    });
+                    continue;
+                }
+                if extra > 0 {
+                    continue; // a later result: read, not shown
+                }
+                batch.push(row.into_iter().map(to_value).collect());
+                sent += 1;
+                if batch.len() == BATCH
+                    && reply
+                        .send(Msg::Rows(std::mem::take(&mut batch)))
+                        .await
+                        .is_err()
+                {
+                    return true;
+                }
+                if sent == n {
+                    if !batch.is_empty()
+                        && reply
+                            .send(Msg::Rows(std::mem::take(&mut batch)))
+                            .await
+                            .is_err()
+                    {
+                        return true;
+                    }
+                    let paused = Tail {
+                        more: true,
+                        ..Tail::default()
+                    };
+                    let _ = reply.send(Msg::End(Ok(paused))).await;
+                    match cmds.recv().await {
+                        Some(Cmd::More(k, tx)) => (n, sent, reply) = (k, 0, tx),
+                        _ => return true, // closed while paused
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Opens a connection, giving the whole sign-in [`CONNECT_WAIT`]: a host
+/// that takes the socket and then says nothing must not hang the app.
+async fn open(c: &Config) -> Result<Conn, DriverError> {
+    open_within(c, CONNECT_WAIT).await
+}
+
+async fn open_within(c: &Config, wait: Duration) -> Result<Conn, DriverError> {
+    let addr = c.get_addr();
+    let sign_in = async {
+        let tcp = TcpStream::connect(&addr)
+            .await
+            .map_err(|e| DriverError::connect(format!("Could not reach {addr}: {e}")))?;
+        let _ = tcp.set_nodelay(true);
+        Client::connect(c.clone(), tcp.compat_write())
+            .await
+            .map_err(|e| {
+                let mut err = map_err(&e, "");
+                err.kind = ErrorKind::Connect;
+                if matches!(e, tiberius::error::Error::Tls(_)) {
+                    err.hint = Some(
+                        "The server's certificate is not trusted by this PC. Install the \
+                         certificate (or its CA) in Windows, or connect through an SSH host."
+                            .into(),
+                    );
+                }
+                err
+            })
+    };
+    match tokio::time::timeout(wait, sign_in).await {
+        Ok(r) => r,
+        Err(_) => Err(DriverError::connect(format!(
+            "{addr} took the connection but did not answer within {} s. \
+             Is it a SQL Server, and is the port right?",
+            wait.as_secs()
+        ))),
+    }
+}
+
+fn is_loopback(host: &str) -> bool {
+    let h = host.trim_start_matches('[').trim_end_matches(']');
+    h.eq_ignore_ascii_case("localhost")
+        || h.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Errors that end the session: the app reconnects and says so.
+fn ends_session(code: u32, class: u8) -> bool {
+    class >= 20 || matches!(code, 596 | 6005 | 6006)
+}
+
+fn map_err(e: &tiberius::error::Error, sql: &str) -> DriverError {
+    use tiberius::error::Error;
+    match e {
+        Error::Server(t) => {
+            let mut err = DriverError::query(t.message());
+            err.code = Some(t.code().to_string());
+            if t.code() == 18456 || ends_session(t.code(), t.class()) {
+                err.kind = ErrorKind::Connect;
+            }
+            err.position = line_start(sql, t.line());
+            err
+        }
+        Error::Io { .. } | Error::Protocol(_) => {
+            DriverError::connect(format!("The connection to the server was lost: {e}"))
+        }
+        Error::Routing { host, port } => DriverError::connect(format!(
+            "The server sent this connection to {host}:{port}. Connect to that address."
+        )),
+        other => DriverError::query(other.to_string()),
+    }
+}
+
+/// SQL Server reports the line of an error, not the column: point at the
+/// start of that line (1-based line, 0-based character offset).
+fn line_start(sql: &str, line: u32) -> Option<usize> {
+    if line == 0 || sql.is_empty() {
+        return None;
+    }
+    let mut chars = 0;
+    for (i, l) in sql.split('\n').enumerate() {
+        if i + 1 == line as usize {
+            let lead = l.chars().take_while(|c| c.is_whitespace()).count();
+            return Some(chars + lead);
+        }
+        chars += l.chars().count() + 1;
+    }
+    None
+}
+
+fn type_name(t: ColumnType) -> &'static str {
+    match t {
+        ColumnType::Null => "null",
+        ColumnType::Bit | ColumnType::Bitn => "bit",
+        ColumnType::Int1 => "tinyint",
+        ColumnType::Int2 => "smallint",
+        ColumnType::Int4 | ColumnType::Intn => "int",
+        ColumnType::Int8 => "bigint",
+        ColumnType::Float4 => "real",
+        ColumnType::Float8 | ColumnType::Floatn => "float",
+        ColumnType::Money => "money",
+        ColumnType::Money4 => "smallmoney",
+        ColumnType::Decimaln => "decimal",
+        ColumnType::Numericn => "numeric",
+        ColumnType::Datetime | ColumnType::Datetimen => "datetime",
+        ColumnType::Datetime4 => "smalldatetime",
+        ColumnType::Daten => "date",
+        ColumnType::Timen => "time",
+        ColumnType::Datetime2 => "datetime2",
+        ColumnType::DatetimeOffsetn => "datetimeoffset",
+        ColumnType::Guid => "uniqueidentifier",
+        ColumnType::BigVarBin => "varbinary",
+        ColumnType::BigBinary => "binary",
+        ColumnType::BigVarChar => "varchar",
+        ColumnType::BigChar => "char",
+        ColumnType::NVarchar => "nvarchar",
+        ColumnType::NChar => "nchar",
+        ColumnType::Xml => "xml",
+        ColumnType::Udt => "udt",
+        ColumnType::Text => "text",
+        ColumnType::Image => "image",
+        ColumnType::NText => "ntext",
+        ColumnType::SSVariant => "sql_variant",
+    }
+}
+
+fn to_value(d: ColumnData<'static>) -> Value {
+    use ColumnData as D;
+    let v = match d {
+        D::U8(v) => v.map(|x| Value::Int(x.into())),
+        D::I16(v) => v.map(|x| Value::Int(x.into())),
+        D::I32(v) => v.map(|x| Value::Int(x.into())),
+        D::I64(v) => v.map(Value::Int),
+        D::F32(v) => v.map(|x| Value::Float(x.into())),
+        D::F64(v) => v.map(Value::Float),
+        D::Bit(v) => v.map(Value::Bool),
+        D::String(v) => v.map(|s| Value::Text(s.into_owned())),
+        D::Guid(v) => v.map(|g| Value::Text(g.to_string().to_uppercase())),
+        D::Binary(v) => v.map(|b| Value::Bytes(b.into_owned())),
+        D::Numeric(v) => v.map(|n| Value::Text(n.to_string())),
+        D::Xml(v) => v.map(|x| Value::Text(x.into_owned().into_string())),
+        D::DateTime(v) => v.map(|t| {
+            // 1/300 s ticks, shown to the millisecond as SQL Server rounds them.
+            let ms = (u64::from(t.seconds_fragments()) * 10 + 1) / 3;
+            Value::Text(format!(
+                "{} {}",
+                ymd(i64::from(t.days()) - DAYS_1900),
+                hms(ms * 1_000_000, 3)
+            ))
+        }),
+        D::SmallDateTime(v) => v.map(|t| {
+            let ns = u64::from(t.seconds_fragments()) * 60 * 1_000_000_000;
+            Value::Text(format!(
+                "{} {}",
+                ymd(i64::from(t.days()) - DAYS_1900),
+                hms(ns, 0)
+            ))
+        }),
+        D::Date(v) => v.map(|d| Value::Text(ymd(i64::from(d.days()) - DAYS_0001))),
+        D::Time(v) => v.map(|t| Value::Text(hms(time_ns(t), t.scale()))),
+        D::DateTime2(v) => v.map(|t| {
+            Value::Text(format!(
+                "{} {}",
+                ymd(i64::from(t.date().days()) - DAYS_0001),
+                hms(time_ns(t.time()), t.time().scale())
+            ))
+        }),
+        D::DateTimeOffset(v) => v.map(|t| {
+            // Sent as UTC plus the offset: shown in its own time zone.
+            let (dt, offset) = (t.datetime2(), i64::from(t.offset()));
+            let ns = time_ns(dt.time()) as i64 + offset * 60 * 1_000_000_000;
+            let day_ns = 86_400 * 1_000_000_000i64;
+            let days = i64::from(dt.date().days()) - DAYS_0001 + ns.div_euclid(day_ns);
+            let sign = if offset < 0 { '-' } else { '+' };
+            Value::Text(format!(
+                "{} {} {sign}{:02}:{:02}",
+                ymd(days),
+                hms(ns.rem_euclid(day_ns) as u64, dt.time().scale()),
+                offset.abs() / 60,
+                offset.abs() % 60
+            ))
+        }),
+    };
+    v.unwrap_or(Value::Null)
+}
+
+/// Days from 0001-01-01 and from 1900-01-01 to 1970-01-01.
+const DAYS_0001: i64 = 719_162;
+const DAYS_1900: i64 = 25_567;
+
+fn time_ns(t: tiberius::time::Time) -> u64 {
+    t.increments() * 10u64.pow(9 - u32::from(t.scale().min(9)))
+}
+
+/// `YYYY-MM-DD` for days since 1970-01-01 (proleptic Gregorian).
+fn ymd(days: i64) -> String {
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// `hh:mm:ss` plus `scale` fraction digits, from nanoseconds since midnight.
+fn hms(ns: u64, scale: u8) -> String {
+    let secs = ns / 1_000_000_000;
+    let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
+    let mut out = format!("{h:02}:{m:02}:{s:02}");
+    if scale > 0 {
+        let frac = ns % 1_000_000_000;
+        let digits = format!("{frac:09}");
+        out.push('.');
+        out.push_str(&digits[..usize::from(scale.min(9))]);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    //! Live tests run when `OLV_TEST_MSSQL` is set, e.g.
+    //! `mssql://sa:secret@127.0.0.1:51433/master` (a local Docker server).
+    use super::*;
+    use crate::CollectSink;
+    use olv_core::{Engine, Environment};
+
+    #[test]
+    fn dates_and_times_format_like_the_server() {
+        assert_eq!(ymd(0), "1970-01-01");
+        assert_eq!(ymd(-DAYS_0001), "0001-01-01");
+        assert_eq!(ymd(-DAYS_1900), "1900-01-01");
+        // date's last day: 3,652,058 days after 0001-01-01.
+        assert_eq!(ymd(3_652_058 - DAYS_0001), "9999-12-31");
+        assert_eq!(ymd(19_723), "2024-01-01");
+        assert_eq!(ymd(19_782), "2024-02-29");
+        assert_eq!(hms(0, 0), "00:00:00");
+        assert_eq!(hms(3_723_000_000_000, 3), "01:02:03.000");
+        assert_eq!(hms(86_399_999_999_900, 7), "23:59:59.9999999");
+    }
+
+    #[test]
+    fn errors_point_at_their_line() {
+        let sql = "select 1\n  select nope\nselect 3";
+        assert_eq!(line_start(sql, 2), Some(11));
+        assert_eq!(line_start(sql, 1), Some(0));
+        assert_eq!(line_start(sql, 9), None);
+        assert_eq!(line_start(sql, 0), None);
+    }
+
+    #[test]
+    fn writes_get_their_row_count() {
+        for w in [
+            "update t set a = 1",
+            "  INSERT into t values (1)",
+            "delete t",
+            "merge t using s on 1=1 when matched then delete;",
+        ] {
+            assert!(
+                with_rowcount(w).ends_with(&format!("AS [{ROWCOUNT}]")),
+                "{w}"
+            );
+            assert!(with_rowcount(w).starts_with(w));
+        }
+        // A trailing comment cannot swallow it: it starts on a new line.
+        assert!(with_rowcount("delete t -- all").contains("-- all\n;SELECT"));
+        for r in [
+            "select 1",
+            "create procedure p as select 1",
+            "exec p",
+            "with x as (select 1) select * from x",
+        ] {
+            assert_eq!(with_rowcount(r), r);
+        }
+    }
+
+    #[test]
+    fn loopback_hosts() {
+        for h in ["localhost", "127.0.0.1", "::1", "[::1]", "LOCALHOST"] {
+            assert!(is_loopback(h), "{h}");
+        }
+        for h in ["10.0.0.5", "db.example.com", "localhost.evil.com"] {
+            assert!(!is_loopback(h), "{h}");
+        }
+    }
+
+    #[test]
+    fn version_names_the_year() {
+        assert_eq!(
+            version_label("16.0.4135.4", Some("Developer Edition (64-bit)")),
+            "SQL Server 2022 (16.0.4135.4, Developer Edition (64-bit))"
+        );
+        assert_eq!(version_label("99.0", None), "SQL Server (99.0)");
+    }
+
+    /// A host that takes the socket and never greets: the connect gives up.
+    #[tokio::test]
+    async fn a_silent_server_times_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hold = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                let (sock, _) = listener.accept().await.unwrap();
+                held.push(sock);
+            }
+        });
+        let mut c = Config::new();
+        c.host("127.0.0.1");
+        c.port(port);
+        c.trust_cert();
+        let r = tokio::time::timeout(
+            Duration::from_secs(30),
+            open_within(&c, Duration::from_secs(1)),
+        )
+        .await
+        .expect("connect must give up on its own");
+        let Err(e) = r else {
+            panic!("no server, no session")
+        };
+        assert_eq!(e.kind, ErrorKind::Connect);
+        assert!(
+            e.message.contains("did not answer within 1 s"),
+            "{}",
+            e.message
+        );
+        hold.abort();
+    }
+
+    fn config() -> Option<(ConnectionConfig, Option<String>)> {
+        let url = std::env::var("OLV_TEST_MSSQL").ok()?;
+        let rest = url.strip_prefix("mssql://")?;
+        let (auth, hostpart) = rest.rsplit_once('@')?;
+        let (user, pass) = auth
+            .split_once(':')
+            .map(|(u, p)| (u, Some(p.to_owned())))
+            .unwrap_or((auth, None));
+        let (hostport, db) = hostpart.split_once('/').unwrap_or((hostpart, ""));
+        let (host, port) = hostport.split_once(':').unwrap_or((hostport, "1433"));
+        let mut c = ConnectionConfig::new("test", Engine::SqlServer);
+        c.host = Some(host.into());
+        c.port = port.parse().ok();
+        c.user = Some(user.into());
+        c.database = (!db.is_empty()).then(|| db.into());
+        Some((c, pass))
+    }
+
+    async fn session() -> Option<MsSqlSession> {
+        let Some((cfg, pass)) = config() else {
+            eprintln!("OLV_TEST_MSSQL not set; skipping");
+            return None;
+        };
+        Some(MsSqlSession::connect(&cfg, pass.as_deref()).await.unwrap())
+    }
+
+    async fn one(s: &mut MsSqlSession, sql: &str) -> Vec<Vec<Value>> {
+        let mut sink = CollectSink::default();
+        s.execute(sql, &mut sink).await.unwrap();
+        sink.rows
+    }
+
+    #[tokio::test]
+    async fn end_to_end() {
+        let Some(mut s) = session().await else { return };
+        let version = s.server_version().await.unwrap();
+        assert!(version.starts_with("SQL Server 20"), "{version}");
+
+        let table = format!("olv_t_{}", std::process::id());
+        one(&mut s, &format!("drop table if exists {table}")).await;
+        one(
+            &mut s,
+            &format!(
+                "create table {table} (id bigint primary key, name nvarchar(20), ok bit, \
+                 score float, amount decimal(10,2), raw varbinary(4), at datetime2(3), \
+                 small smallint, g uniqueidentifier)"
+            ),
+        )
+        .await;
+        let mut sink = CollectSink::default();
+        let sum = s
+            .execute(
+                &format!(
+                    "insert into {table} \
+                     select top (1000) n, concat(N'n', n), n % 2, n / 2.0, n * 1.25, 0x00ff, \
+                       '2026-01-02 03:04:05.678', n % 300, '6F9619FF-8B86-D011-B42D-00C04FC964FF' \
+                     from (select row_number() over (order by (select null)) as n \
+                           from sys.all_objects a cross join sys.all_objects b) g"
+                ),
+                &mut sink,
+            )
+            .await
+            .unwrap();
+        assert_eq!(sum.rows_affected, Some(1000));
+        assert!(sink.columns.is_empty(), "the row count stays hidden");
+
+        let mut sink = CollectSink::default();
+        let sum = s
+            .execute(&format!("select * from {table} order by id"), &mut sink)
+            .await
+            .unwrap();
+        assert_eq!(sum.rows, 1000);
+        let types: Vec<_> = sink.columns.iter().map(|c| c.type_name.as_str()).collect();
+        assert_eq!(
+            types,
+            [
+                "bigint",
+                "nvarchar",
+                "bit",
+                "float",
+                "decimal",
+                "varbinary",
+                "datetime2",
+                "smallint",
+                "uniqueidentifier"
+            ]
+        );
+        assert!(sink.columns[4].numeric);
+        assert_eq!(
+            sink.rows[1],
+            vec![
+                Value::Int(2),
+                Value::Text("n2".into()),
+                Value::Bool(false),
+                Value::Float(1.0),
+                Value::Text("2.50".into()),
+                Value::Bytes(vec![0, 255]),
+                Value::Text("2026-01-02 03:04:05.678".into()),
+                Value::Int(2),
+                Value::Text("6F9619FF-8B86-D011-B42D-00C04FC964FF".into()),
+            ]
+        );
+
+        // Catalog for the tree and autocomplete.
+        let tables = s.list_tables().await.unwrap();
+        assert!(tables
+            .iter()
+            .any(|t| t.name == table && t.schema.as_deref() == Some("dbo")));
+        let cols: Vec<_> = s
+            .list_columns()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.table == table)
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(cols[..3], ["id", "name", "ok"]);
+
+        // Errors carry the code and point at their line.
+        let err = s
+            .execute(
+                &format!("select 1\nselect nope from {table}"),
+                &mut CollectSink::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code.as_deref(), Some("207"));
+        assert_eq!(err.position, Some(9));
+        assert_eq!(err.kind, ErrorKind::Query);
+
+        // Stopping early leaves the session usable.
+        let mut sink = CollectSink {
+            limit: Some(600),
+            ..Default::default()
+        };
+        let sum = s
+            .execute(&format!("select * from {table}"), &mut sink)
+            .await
+            .unwrap();
+        assert!(sum.stopped_early);
+        assert_eq!(one(&mut s, "select 40 + 2").await[0][0], Value::Int(42));
+
+        // Transactions roll back.
+        s.begin().await.unwrap();
+        one(&mut s, &format!("delete from {table}")).await;
+        s.rollback().await.unwrap();
+        assert_eq!(
+            one(&mut s, &format!("select count(*) from {table}")).await[0][0],
+            Value::Int(1000)
+        );
+
+        // Cancel interrupts a long query and the session survives.
+        let cancel = s.cancel_handle();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            cancel.cancel();
+        });
+        let started = Instant::now();
+        let err = s
+            .execute("waitfor delay '00:00:20'", &mut CollectSink::default())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Cancelled);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert_eq!(one(&mut s, "select 7").await[0][0], Value::Int(7));
+        // A cancel with nothing running does not hit the next query.
+        s.cancel_handle().cancel();
+        assert_eq!(one(&mut s, "select 8").await[0][0], Value::Int(8));
+
+        one(&mut s, &format!("drop table {table}")).await;
+    }
+
+    /// A batch with several statements runs them all, shows the first
+    /// result and says there were more; `#temp` tables and `SET` last for
+    /// the session (a batch, not `sp_executesql`).
+    #[tokio::test]
+    async fn batches_and_session_state() {
+        let Some(mut s) = session().await else { return };
+        let mut sink = CollectSink::default();
+        let sum = s
+            .execute(
+                "create table #olv (a int)\ninsert into #olv values (1), (2)\nselect a from #olv\nselect 99",
+                &mut sink,
+            )
+            .await
+            .unwrap();
+        assert_eq!(sink.rows, vec![vec![Value::Int(1)], vec![Value::Int(2)]]);
+        assert!(
+            sum.notices.iter().any(|n| n.contains("returned 2 results")),
+            "{:?}",
+            sum.notices
+        );
+        assert_eq!(
+            one(&mut s, "select count(*) from #olv").await[0][0],
+            Value::Int(2)
+        );
+        one(&mut s, "set language british").await;
+        assert_eq!(
+            one(&mut s, "select @@language").await[0][0],
+            Value::Text("British".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn every_date_type_reads_like_the_server_prints_it() {
+        let Some(mut s) = session().await else { return };
+        let rows = one(
+            &mut s,
+            "declare @t datetimeoffset(7) = '2024-02-29 23:30:15.1234567 -05:30'; \
+             select cast('2024-02-29 13:14:15.997' as datetime), \
+                    cast('2024-02-29 13:14:00' as smalldatetime), \
+                    cast('0001-01-01' as date), cast('9999-12-31' as date), \
+                    cast('13:14:15.1234567' as time(7)), cast('13:14:15' as time(0)), \
+                    cast('2024-02-29 13:14:15.12' as datetime2(2)), @t, \
+                    convert(varchar(40), @t, 127)",
+        )
+        .await;
+        let texts: Vec<String> = rows[0].iter().map(|v| v.to_string()).collect();
+        assert_eq!(
+            texts[..8],
+            [
+                "2024-02-29 13:14:15.997",
+                "2024-02-29 13:14:00",
+                "0001-01-01",
+                "9999-12-31",
+                "13:14:15.1234567",
+                "13:14:15",
+                "2024-02-29 13:14:15.12",
+                "2024-02-29 23:30:15.1234567 -05:30",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn paging_pauses_and_resumes() {
+        let Some(mut s) = session().await else { return };
+        let q = "select top (2500) row_number() over (order by (select null)) as n \
+                 from sys.all_objects a cross join sys.all_objects b order by n";
+        let mut sink = CollectSink::default();
+        let sum = s.execute_paged(q, 1000, &mut sink).await.unwrap();
+        assert!(sum.more);
+        assert_eq!(sink.rows.len(), 1000);
+        // The tree still works while the query is paused.
+        s.list_tables().await.unwrap();
+        let sum = s.fetch_more(1000, &mut sink).await.unwrap();
+        assert!(sum.more);
+        let sum = s.fetch_more(1000, &mut sink).await.unwrap();
+        assert!(!sum.more);
+        assert_eq!(sink.rows.len(), 2500);
+        assert_eq!(sink.rows[2499][0], Value::Int(2500));
+        // A pause ended early leaves the session ready.
+        s.execute_paged(q, 10, &mut CollectSink::default())
+            .await
+            .unwrap();
+        assert_eq!(one(&mut s, "select 5").await[0][0], Value::Int(5));
+        // Writes are never paged.
+        one(&mut s, "create table #p (a int)").await;
+        let sum = s
+            .execute_paged(
+                "insert into #p values (1), (2), (3)",
+                1,
+                &mut CollectSink::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sum.rows_affected, Some(3));
+        assert!(!sum.more);
+    }
+
+    #[tokio::test]
+    async fn switches_database_and_describes_a_table() {
+        let Some(mut s) = session().await else { return };
+        let ns = s.namespaces().await.unwrap().unwrap();
+        assert_eq!(ns.kind, NamespaceKind::Database);
+        assert!(ns.all.iter().any(|d| d == "master"));
+        one(
+            &mut s,
+            "if db_id('olv_lab') is null create database olv_lab",
+        )
+        .await;
+        s.use_namespace("olv_lab").await.unwrap();
+        assert_eq!(
+            s.namespaces().await.unwrap().unwrap().current.as_deref(),
+            Some("olv_lab")
+        );
+        one(
+            &mut s,
+            "drop table if exists dbo.olv_items; drop table if exists dbo.olv_kinds",
+        )
+        .await;
+        one(
+            &mut s,
+            "create table dbo.olv_kinds (id int primary key, label nvarchar(10) not null)",
+        )
+        .await;
+        one(
+            &mut s,
+            "create table dbo.olv_items (id int identity primary key, \
+               kind int not null references dbo.olv_kinds(id), \
+               name nvarchar(40) not null default N'x', price decimal(8,2) check (price > 0), \
+               note varchar(max) null)",
+        )
+        .await;
+        one(
+            &mut s,
+            "create unique index ix_name on dbo.olv_items (name, kind)",
+        )
+        .await;
+        one(
+            &mut s,
+            "exec sp_addextendedproperty 'MS_Description', N'Things we sell', \
+             'SCHEMA', 'dbo', 'TABLE', 'olv_items'",
+        )
+        .await;
+        let d = s
+            .describe_table(&TableRef {
+                schema: Some("dbo".into()),
+                name: "olv_items".into(),
+                kind: TableKind::Table,
+            })
+            .await
+            .unwrap();
+        let cols: Vec<_> = d
+            .columns
+            .iter()
+            .map(|c| {
+                (
+                    c.name.as_str(),
+                    c.data_type.as_str(),
+                    c.nullable,
+                    c.primary_key,
+                )
+            })
+            .collect();
+        assert_eq!(
+            cols,
+            [
+                ("id", "int", false, true),
+                ("kind", "int", false, false),
+                ("name", "nvarchar(40)", false, false),
+                ("price", "decimal(8,2)", true, false),
+                ("note", "varchar(max)", true, false),
+            ]
+        );
+        assert_eq!(d.columns[2].default.as_deref(), Some("(N'x')"));
+        assert!(d.indexes.iter().any(|i| i.primary && i.columns == ["id"]));
+        assert!(d
+            .indexes
+            .iter()
+            .any(|i| i.name == "ix_name" && i.unique && i.columns == ["name", "kind"]));
+        assert_eq!(d.foreign_keys.len(), 1);
+        assert_eq!(d.foreign_keys[0].ref_table, "olv_kinds");
+        assert_eq!(d.checks.len(), 1);
+        assert!(d.checks[0].expr.contains("price"), "{}", d.checks[0].expr);
+        assert_eq!(d.comment.as_deref(), Some("Things we sell"));
+        one(&mut s, "drop table dbo.olv_items; drop table dbo.olv_kinds").await;
+        s.use_namespace("master").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn prod_refuses_writes_before_sending_them() {
+        let Some((mut cfg, pass)) = config() else {
+            return;
+        };
+        cfg.environment = Environment::Prod;
+        let mut s = MsSqlSession::connect(&cfg, pass.as_deref()).await.unwrap();
+        assert_eq!(one(&mut s, "select 1").await[0][0], Value::Int(1));
+        for sql in [
+            "create table #x (a int)",
+            "select 1\ndelete from sys.objects",
+            "exec sp_who",
+            "select * into #y from sys.objects",
+        ] {
+            let err = s
+                .execute(sql, &mut CollectSink::default())
+                .await
+                .unwrap_err();
+            assert!(err.message.contains("read-only"), "{sql}: {}", err.message);
+        }
+        let who = s.whoami().await.unwrap().unwrap();
+        assert!(!who.name.is_empty());
+    }
+
+    /// Cancels at many moments (mid-stream of wide rows that straddle
+    /// packets, during a wait, between pages). Every query after answers for
+    /// itself, never for the one before; at worst the connection is reported
+    /// reset (and the next session is clean).
+    #[tokio::test]
+    async fn cancel_anywhere_never_mixes_up_answers() {
+        let Some(mut s) = session().await else { return };
+        let mut resets = 0;
+        for i in 0..40u64 {
+            let delay = Duration::from_millis(2 + (i * 37) % 250);
+            let cancel = s.cancel_handle();
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                cancel.cancel();
+            });
+            let sql = match i % 3 {
+                0 => {
+                    "select top (200000) a.name + replicate('x', 700) as wide, b.object_id \
+                      from sys.all_objects a cross join sys.all_objects b"
+                }
+                1 => "waitfor delay '00:00:00.150'; select 1",
+                _ => {
+                    "select count_big(*) from sys.all_objects a cross join sys.all_objects b \
+                      cross join sys.all_objects c"
+                }
+            };
+            let r = s.execute(sql, &mut CollectSink::default()).await;
+            if let Err(e) = &r {
+                if e.kind == ErrorKind::Connect {
+                    resets += 1;
+                    s = session().await.unwrap();
+                }
+            }
+            let n = i as i64 * 3 + 1;
+            assert_eq!(
+                one(&mut s, &format!("select {n}")).await,
+                vec![vec![Value::Int(n)]],
+                "round {i}: {:?}",
+                r.map(|x| x.rows)
+            );
+        }
+        eprintln!("cancel stress: {resets} resets in 40");
+    }
+
+    #[tokio::test]
+    async fn wrong_password_says_so() {
+        let Some((cfg, _)) = config() else { return };
+        let Err(e) = MsSqlSession::connect(&cfg, Some("not-the-password")).await else {
+            panic!("signed in with a wrong password")
+        };
+        assert_eq!(e.kind, ErrorKind::Connect);
+        assert_eq!(e.code.as_deref(), Some("18456"));
+        assert!(e.message.contains("Login failed"), "{}", e.message);
+    }
+}
