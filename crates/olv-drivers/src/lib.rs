@@ -7,6 +7,8 @@
 
 #[cfg(test)]
 mod describe_check;
+#[cfg(test)]
+mod preview_check;
 mod types;
 
 #[cfg(feature = "clickhouse")]

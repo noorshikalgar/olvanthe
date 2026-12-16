@@ -880,6 +880,28 @@ mod tests {
         assert_eq!(Some(&role.name), cfg.user.as_ref());
     }
 
+    #[tokio::test]
+    async fn previews_read_the_rows_a_change_touches() {
+        let Some((cfg, pass)) = config() else { return };
+        let mut s = PgSession::connect(&cfg, pass.as_deref()).await.unwrap();
+        crate::preview_check::check(
+            &mut s,
+            &[
+                "create temp table po (id int, cid int, st text)",
+                "create temp table pc (id int, vip bool)",
+                "insert into po values (1, 1, 'a'), (2, 1, 'b'), (3, 2, 'c')",
+                "insert into pc values (1, true), (2, false)",
+            ],
+            &[
+                ("update po o set st = 'x' from pc c where c.id = o.cid and c.vip", 2),
+                ("delete from po o using pc c where c.id = o.cid and not c.vip", 1),
+                ("with v as (select id from pc where vip) delete from po where cid in (select id from v) returning *", 2),
+                ("update po set st = 'y'", 3),
+            ],
+        )
+        .await;
+    }
+
     /// The schema picker: list, switch, and an unqualified name now finds
     /// the table in the picked schema. A quoted odd name is bound safely.
     #[tokio::test]

@@ -1648,6 +1648,80 @@ fn danger_guard_enter_runs_and_escape_cancels(cx: &mut TestAppContext) {
     assert_eq!(count_items(&f), 0, "Enter confirms");
 }
 
+/// DX-1: Alt+Enter on a DELETE shows the rows it would delete and deletes
+/// nothing; the risk banner offers the same; anything else says why not.
+#[gpui::test]
+fn preview_shows_the_rows_a_change_would_touch(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let last = |f: &mut Fixture| {
+        f.ws.read_with(&f.cx, |w, _| {
+            w.doc
+                .messages
+                .last()
+                .map(|m| m.text.clone())
+                .unwrap_or_default()
+        })
+    };
+    set_sql(&mut f, "delete from items where id > 1;");
+    f.cx.simulate_keystrokes("alt-enter");
+    wait(&mut f, "preview ran", finished);
+    assert_eq!(rows(&f), 2);
+    assert_eq!(count_items(&f), 3, "nothing deleted");
+    assert!(last(&mut f).starts_with("Preview: the rows this statement would delete"));
+    assert!(
+        on_screen(&mut f, "preview-chip"),
+        "results say it is a preview"
+    );
+    f.ws.read_with(&f.cx, |w, _| {
+        assert_eq!(
+            w.doc.result_sql.as_deref(),
+            Some("select * from items where id > 1")
+        );
+    });
+
+    // From the risk banner: the button, then the key.
+    set_sql(&mut f, "update items set name = 'x'");
+    f.cx.simulate_keystrokes("ctrl-enter");
+    f.cx.run_until_parked();
+    assert!(on_screen(&mut f, "danger-preview"));
+    click(&mut f, "danger-preview");
+    wait(&mut f, "preview from banner", finished);
+    assert!(
+        f.ws.read_with(&f.cx, |w, _| w.doc.pending.is_none()),
+        "banner closed"
+    );
+    assert_eq!(rows(&f), 3);
+    assert!(last(&mut f).starts_with("Preview: the rows this statement would change"));
+    f.cx.simulate_keystrokes("ctrl-enter");
+    f.cx.run_until_parked();
+    f.cx.simulate_keystrokes("alt-enter");
+    wait(&mut f, "preview by key", finished);
+    assert!(f.ws.read_with(&f.cx, |w, _| w.doc.pending.is_none()));
+    let names = f.ws.read_with(&f.cx, |w, cx| {
+        let r = &w.doc.table.read(cx).delegate().result.rows;
+        r.iter().map(|row| row[1].to_string()).collect::<Vec<_>>()
+    });
+    assert_eq!(names, ["a", "b", "c"], "nothing changed");
+
+    // A real run of anything else: the chip goes.
+    set_sql(&mut f, "select * from items");
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "real run", finished);
+    assert!(!on_screen(&mut f, "preview-chip"));
+
+    // A DROP has nothing to preview: no button, and the key says why.
+    set_sql(&mut f, "drop table items");
+    f.cx.simulate_keystrokes("ctrl-enter");
+    f.cx.run_until_parked();
+    assert!(!on_screen(&mut f, "danger-preview"));
+    f.cx.simulate_keystrokes("escape");
+    set_sql(&mut f, "select 1");
+    f.cx.simulate_keystrokes("alt-enter");
+    f.cx.run_until_parked();
+    assert!(last(&mut f).starts_with("Preview works on UPDATE and DELETE"));
+    assert_eq!(count_items(&f), 3);
+}
+
 #[gpui::test]
 fn prod_guard_enter_needs_the_typed_name(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Prod);

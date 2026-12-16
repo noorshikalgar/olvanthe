@@ -7,6 +7,7 @@ actions!(
     [
         RunStatement,
         RunScript,
+        PreviewAffectedRows,
         CancelQuery,
         Commit,
         Rollback,
@@ -74,6 +75,7 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new(m!("shift-enter"), RunScript, ctx),
             KeyBinding::new(m!("."), CancelQuery, ctx),
             KeyBinding::new(m!("alt-enter"), Commit, ctx),
+            KeyBinding::new("alt-enter", PreviewAffectedRows, ctx),
             KeyBinding::new(m!("alt-backspace"), Rollback, ctx),
             KeyBinding::new(m!("alt-a"), ToggleCommitMode, ctx),
             KeyBinding::new(m!("b"), ToggleSidePanel, ctx),
@@ -113,6 +115,12 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("enter", ConfirmDanger, Some("DangerGuard")),
         KeyBinding::new("escape", CancelDanger, Some("DangerGuard")),
+        KeyBinding::new("alt-enter", PreviewAffectedRows, Some("DangerGuard")),
+        KeyBinding::new(
+            "alt-enter",
+            PreviewAffectedRows,
+            Some("DangerGuard > Input"),
+        ),
         KeyBinding::new("enter", ConfirmDanger, Some("DangerGuard > Input")),
         KeyBinding::new("escape", CancelDanger, Some("DangerGuard > Input")),
     ]);

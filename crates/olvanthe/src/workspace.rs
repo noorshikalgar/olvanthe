@@ -259,6 +259,9 @@ pub(crate) struct Doc {
     shown_result: usize,
     /// The read statement behind the grid, which Export runs again.
     result_sql: Option<String>,
+    /// The SELECT that Preview (Alt+Enter) ran; the results header says so
+    /// while it is the result shown.
+    preview_sql: Option<String>,
     /// The newest result has more rows waiting on the server (paged).
     more: bool,
     /// When the last page landed: a paused query idle for [`PAGE_IDLE`]
@@ -597,6 +600,10 @@ pub(crate) fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
     vec![
         ("Run statement under the cursor", Box::new(RunStatement)),
         ("Run all statements", Box::new(RunScript)),
+        (
+            "Preview rows an UPDATE or DELETE would change",
+            Box::new(PreviewAffectedRows),
+        ),
         ("Cancel running query", Box::new(CancelQuery)),
         ("Commit transaction", Box::new(Commit)),
         ("Roll back transaction", Box::new(Rollback)),
@@ -1135,6 +1142,7 @@ impl Workspace {
             result_tabs: Vec::new(),
             shown_result: 0,
             result_sql: None,
+            preview_sql: None,
             run_origins: Vec::new(),
             run_index: 0,
             run_started: None,
@@ -3070,6 +3078,62 @@ impl Workspace {
         self.start(vec![sql], false, window, cx);
     }
 
+    /// DX-1: the rows the UPDATE / DELETE under the cursor (or held by the
+    /// risk banner) would change, read with a SELECT. Nothing is changed;
+    /// the statement stays in the editor to run when it looks right.
+    fn preview_affected_rows(
+        &mut self,
+        _: &PreviewAffectedRows,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sql = match self.doc.pending.take() {
+            Some(p) => p
+                .statements
+                .iter()
+                .find(|s| olv_sql::preview_select(s).is_ok())
+                .or(p.statements.first())
+                .cloned(),
+            None => {
+                let (text, cursor, selection) = self.doc.editor.read_with(cx, |e, _| {
+                    (e.value().to_string(), e.cursor(), e.selected_range())
+                });
+                run_target(&text, cursor, selection).map(|(_, r)| text[r].to_owned())
+            }
+        };
+        let Some(sql) = sql else { return };
+        match olv_sql::preview_select(&sql) {
+            Ok(select) => {
+                let what = if sql
+                    .split_whitespace()
+                    .any(|w| w.eq_ignore_ascii_case("delete"))
+                {
+                    "delete"
+                } else {
+                    "change"
+                };
+                self.info(
+                    Level::Info,
+                    format!(
+                        "Preview: the rows this statement would {what}. Nothing was changed;                          run it with {}+Enter when it looks right.",
+                        mod_key()
+                    ),
+                );
+                let busy = matches!(self.doc.run, RunState::Running { .. });
+                self.preview(select.clone(), window, cx);
+                if !busy {
+                    self.doc.preview_sql = Some(select);
+                }
+            }
+            Err(e) => {
+                self.info(Level::Warning, e.message());
+                self.doc.output_tab = OutputTab::Messages;
+            }
+        }
+        self.doc.editor.update(cx, |e, cx| e.focus(window, cx));
+        cx.notify();
+    }
+
     fn run_script(&mut self, _: &RunScript, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.doc.editor.read_with(cx, |e, _| e.value().to_string());
         let parts = olv_sql::split(&text);
@@ -3133,6 +3197,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let doc_id = self.doc.id();
+        if !matches!(self.doc.run, RunState::Running { .. }) {
+            // Any run replaces a preview; Preview marks its own afterwards.
+            self.doc.preview_sql = None;
+        }
         if matches!(self.doc.run, RunState::Running { .. }) {
             self.info(
                 Level::Warning,
@@ -7285,11 +7353,16 @@ impl Workspace {
             None => true,
         };
         let m = mod_key();
+        let can_preview = p
+            .statements
+            .iter()
+            .any(|s| olv_sql::preview_select(s).is_ok());
         v_flex()
             .key_context("DangerGuard")
             .track_focus(&p.focus)
             .on_action(cx.listener(Self::confirm_danger))
             .on_action(cx.listener(Self::cancel_danger))
+            .on_action(cx.listener(Self::preview_affected_rows))
             .m_2()
             .p_3()
             .gap_2()
@@ -7353,6 +7426,20 @@ impl Workspace {
                                 cx.notify();
                             })),
                     )
+                    .when(can_preview, |d| {
+                        d.child(
+                            button("danger-preview")
+                                .debug_selector(|| "danger-preview".into())
+                                .small()
+                                .outline()
+                                .icon(icons::view())
+                                .label("Preview rows")
+                                .tooltip("Show the rows it would touch, without changing them (Alt+Enter)")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.preview_affected_rows(&PreviewAffectedRows, window, cx)
+                                })),
+                        )
+                    })
                     .child(
                         button("danger-run")
                             .danger()
@@ -7363,11 +7450,21 @@ impl Workspace {
                                 this.confirm_danger(&ConfirmDanger, window, cx)
                             })),
                     )
-                    .child(small_text(if p.confirm.is_some() {
-                        "Nothing has run yet. Type the name, then Enter runs it. Esc cancels."
-                            .to_string()
-                    } else {
-                        format!("Nothing has run yet. Enter runs it, Esc cancels ({m}+. too).")
+                    .child(small_text(match (p.confirm.is_some(), can_preview) {
+                        (true, true) => "Nothing has run yet. Alt+Enter shows the rows. Type the \
+                                         name, then Enter runs it. Esc cancels."
+                            .to_string(),
+                        (true, false) => {
+                            "Nothing has run yet. Type the name, then Enter runs it. Esc cancels."
+                                .to_string()
+                        }
+                        (false, true) => format!(
+                            "Nothing has run yet. Alt+Enter shows the rows, Enter runs it, \
+                             Esc cancels ({m}+. too)."
+                        ),
+                        (false, false) => {
+                            format!("Nothing has run yet. Enter runs it, Esc cancels ({m}+. too).")
+                        }
                     })),
             )
     }
@@ -7489,6 +7586,31 @@ impl Workspace {
                 )
                 .on_click(cx.listener(|this, _, w, cx| this.show_value(&ShowValue, w, cx)))
         });
+        // A preview reads rows; it changed nothing. Say so beside the count.
+        let preview_chip = (self.doc.output_tab == OutputTab::Results
+            && self.doc.preview_sql.is_some()
+            && self.doc.preview_sql == self.doc.result_sql)
+            .then(|| {
+                h_flex()
+                    .id("preview-chip")
+                    .debug_selector(|| "preview-chip".into())
+                    .ml_2()
+                    .px_2()
+                    .h(px(22.))
+                    .gap_1()
+                    .rounded(px(4.))
+                    .bg(colors::accent_soft())
+                    .text_color(colors::text())
+                    .text_size(px(ts::SMALL))
+                    .child(div().text_color(colors::accent()).child(icons::view()))
+                    .child("Preview: nothing changed")
+                    .tooltip(|w, cx| {
+                        crate::menu_state::Tip::new(
+                            "These are the rows the UPDATE or DELETE would touch. It has not run.",
+                        )
+                        .build(w, cx)
+                    })
+            });
         let rows = self.doc.table.read(cx).delegate().result.rows.len();
         let results_count = match &self.doc.run {
             RunState::Done(_) | RunState::Running { .. } | RunState::Failed(_) if rows > 0 => {
@@ -7823,6 +7945,7 @@ impl Workspace {
                         OutputTab::Messages,
                     ))
                     .child(tab("tab-log", "Execution log", None, OutputTab::Log))
+                    .children(preview_chip)
                     .child(div().flex_1())
                     .child(
                         h_flex()
@@ -8277,6 +8400,7 @@ impl Render for Workspace {
             .key_context("Workspace")
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::run_statement))
+            .on_action(cx.listener(Self::preview_affected_rows))
             .on_action(cx.listener(Self::run_script))
             .on_action(cx.listener(Self::cancel_query))
             .on_action(cx.listener(Self::commit))

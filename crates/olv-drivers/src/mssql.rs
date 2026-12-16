@@ -1408,6 +1408,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn previews_read_the_rows_a_change_touches() {
+        let Some(mut s) = session().await else { return };
+        crate::preview_check::check(
+            &mut s,
+            &[
+                "create table #po (id int, cid int, st varchar(9))",
+                "create table #pc (id int, vip bit)",
+                "insert into #po values (1, 1, 'a'), (2, 1, 'b'), (3, 2, 'c')",
+                "insert into #pc values (1, 1), (2, 0)",
+            ],
+            &[
+                ("update top (2) #po set st = 'x' where id > 0", 2),
+                (
+                    "update o set st = 'x' from #po o join #pc c on c.id = o.cid where c.vip = 1",
+                    2,
+                ),
+                (
+                    "delete o from #po o join #pc c on c.id = o.cid where c.vip = 0",
+                    1,
+                ),
+                ("delete #po output deleted.id where cid = 1", 2),
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn paging_pauses_and_resumes() {
         let Some(mut s) = session().await else { return };
         let q = "select top (2500) row_number() over (order by (select null)) as n \

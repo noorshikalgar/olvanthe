@@ -1689,6 +1689,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn previews_read_the_rows_a_change_touches() {
+        let Some(mut s) = session().await else { return };
+        crate::preview_check::check(
+            &mut s,
+            &[
+                "create temporary table po (id UInt32, cid UInt32, st String)",
+                "insert into po values (1, 1, 'a'), (2, 1, 'b'), (3, 2, 'c')",
+            ],
+            &[
+                ("delete from po where cid = 1", 2),
+                ("update po set st = 'x' where id = 3", 1),
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn paging_pauses_and_resumes() {
         let Some(mut s) = session().await else { return };
         let mut sink = CollectSink::default();

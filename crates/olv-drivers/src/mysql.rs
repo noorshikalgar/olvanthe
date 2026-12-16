@@ -1288,6 +1288,45 @@ mod tests {
         }
     }
 
+    async fn previews(var: &str) {
+        let Some((cfg, pass)) = config(var) else {
+            return;
+        };
+        let mut s = MySqlSession::connect(&cfg, pass.as_deref()).await.unwrap();
+        crate::preview_check::check(
+            &mut s,
+            &[
+                "create temporary table po (id int, cid int, st varchar(9))",
+                "create temporary table pc (id int, vip bool)",
+                "insert into po values (1, 1, 'a'), (2, 1, 'b'), (3, 2, 'c')",
+                "insert into pc values (1, true), (2, false)",
+            ],
+            &[
+                (
+                    "update po o join pc c on c.id = o.cid set o.st = 'x' where c.vip",
+                    2,
+                ),
+                (
+                    "delete o from po o join pc c on c.id = o.cid where not c.vip",
+                    1,
+                ),
+                ("delete from po where id > 0 order by id limit 2", 2),
+                ("update `po` set st = 'y' order by id desc limit 1", 1),
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn mysql_previews_read_the_rows_a_change_touches() {
+        previews("OLV_TEST_MYSQL").await;
+    }
+
+    #[tokio::test]
+    async fn mariadb_previews_read_the_rows_a_change_touches() {
+        previews("OLV_TEST_MARIADB").await;
+    }
+
     #[tokio::test]
     async fn mariadb_describes_a_table() {
         if let Some((cfg, pass)) = config("OLV_TEST_MARIADB") {
