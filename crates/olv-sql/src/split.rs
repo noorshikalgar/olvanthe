@@ -69,6 +69,9 @@ fn push_trimmed(script: &str, range: Range<usize>, out: &mut Vec<Statement>) {
     }
     let lead = raw.len() - raw.trim_start().len();
     let trail = raw.len() - raw.trim_end().len();
+    if lead + trail >= raw.len() {
+        return;
+    }
     out.push(Statement {
         range: range.start + lead..range.end - trail,
     });
@@ -80,7 +83,16 @@ fn has_code(text: &str) -> bool {
     let mut i = 0;
     while i < b.len() {
         match b[i] {
-            c if c.is_ascii_whitespace() => i += 1,
+            // Any Unicode space (U+00A0 from a web page, U+000B…), the same
+            // set `trim` removes, or a blank statement gets a backwards range.
+            c if !c.is_ascii() => {
+                let ch = text[i..].chars().next().unwrap_or('x');
+                if !ch.is_whitespace() {
+                    return true;
+                }
+                i += ch.len_utf8();
+            }
+            c if c.is_ascii_whitespace() || c == 0x0b => i += 1,
             b'-' if b.get(i + 1) == Some(&b'-') => {
                 while i < b.len() && b[i] != b'\n' {
                     i += 1;
@@ -220,6 +232,28 @@ fn skip_dollar_quoted(b: &[u8], i: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Found by fuzzing (S3): a non-breaking space after the last `;` (common
+    /// in SQL pasted from a web page) came back as a backwards range, and
+    /// Run all crashed slicing it.
+    #[test]
+    fn unicode_spaces_are_not_a_statement() {
+        for script in [
+            "select 1;\u{a0}",
+            "select 1;\u{3000}\n",
+            "\u{b};select 2",
+            "\u{a0}/* c */\u{2003}-- d\n;select 3",
+        ] {
+            let stmts = split(script);
+            assert_eq!(stmts.len(), 1, "{script:?} -> {stmts:?}");
+            assert!(stmts[0].text(script).starts_with("select"));
+            for c in 0..=script.len() {
+                if script.is_char_boundary(c) {
+                    let _ = statement_at(script, c).map(|s| s.text(script).len());
+                }
+            }
+        }
+    }
 
     fn texts(s: &str) -> Vec<&str> {
         split(s).iter().map(|st| st.text(s)).collect()

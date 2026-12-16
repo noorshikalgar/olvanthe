@@ -2810,6 +2810,27 @@ fn a_script_reports_how_much_ran(cx: &mut TestAppContext) {
     });
 }
 
+/// SQL pasted from a web page often ends in a non-breaking space. Fuzzing
+/// (S3) found it turned into a backwards statement range and Run all
+/// crashed the app; Ctrl+Enter on the blank tail did the same.
+#[gpui::test]
+fn a_pasted_non_breaking_space_does_not_crash(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    set_sql(&mut f, "select * from items;\u{a0}\u{3000}");
+    f.cx.simulate_keystrokes("ctrl-shift-enter");
+    wait(&mut f, "ran", |w| {
+        w.doc
+            .messages
+            .iter()
+            .any(|m| m.text.starts_with("Ran 1 statement"))
+            || (w.doc.log.len() == 1 && finished(w))
+    });
+    assert_eq!(rows(&f), 3);
+    f.cx.simulate_keystrokes("ctrl-end ctrl-enter");
+    wait(&mut f, "ran again", |w| w.doc.log.len() == 2 && finished(w));
+    assert_eq!(rows(&f), 3);
+}
+
 /// The confirm banner for a long script lists the first statements and
 /// says how many more would run.
 #[gpui::test]

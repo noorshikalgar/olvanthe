@@ -185,6 +185,17 @@ fn is_ident(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+/// `at`, clamped to the text and moved back onto a character boundary. The
+/// editor's offsets are usually on one; an insert it reports differently
+/// (auto-paired quotes, IME) must never become a crash.
+fn floor_boundary(text: &str, at: usize) -> usize {
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
 /// Start of the identifier that ends at `end`.
 fn word_start(text: &str, end: usize) -> usize {
     text[..end]
@@ -203,7 +214,7 @@ pub fn should_trigger(text: &str, offset: usize, typed: &str) -> bool {
     if !(is_ident(last) || last == '.') || !text.is_char_boundary(offset.min(text.len())) {
         return false;
     }
-    let end = (offset + typed.len()).min(text.len());
+    let end = floor_boundary(text, offset + typed.len());
     let start = word_start(text, end);
     // `1`, `20` …: numbers never need suggestions.
     if text[start..end].starts_with(|c: char| c.is_ascii_digit()) {
@@ -294,10 +305,7 @@ fn find_table<'a>(schema: &'a Schema, name: &str) -> Option<&'a Table> {
 type Push<'a> = dyn FnMut(&mut Vec<Suggestion>, String, Kind, String) + 'a;
 
 pub fn suggest(text: &str, offset: usize, schema: &Schema) -> Completion {
-    let mut offset = offset.min(text.len());
-    while !text.is_char_boundary(offset) {
-        offset -= 1;
-    }
+    let offset = floor_boundary(text, offset);
     let start = word_start(text, offset);
     let prefix = text[start..offset].to_lowercase();
     let empty = Completion {
@@ -455,6 +463,21 @@ pub fn suggest(text: &str, offset: usize, schema: &Schema) -> Completion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Found by fuzzing (S3): an insert reported as ending inside a
+    /// multi-byte letter crashed the app.
+    #[test]
+    fn offsets_inside_a_letter_do_not_crash() {
+        let text = "select ޔޔ from t";
+        for offset in 0..=text.len() + 2 {
+            for typed in ["a", "ޔ", "."] {
+                let _ = should_trigger(text, offset, typed);
+            }
+            let c = suggest(text, offset, &schema());
+            assert!(text.is_char_boundary(c.replace.start));
+            assert!(text.is_char_boundary(c.replace.end));
+        }
+    }
 
     fn schema() -> Schema {
         let t = |name: &str, cols: &[&str]| Table {

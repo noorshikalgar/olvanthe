@@ -9,3 +9,7 @@
 Thumbs.db
 *.toml.tmp
 .env.test
+/fuzz/target
+/fuzz/corpus
+/fuzz/artifacts
+/fuzz/coverage

@@ -139,6 +139,31 @@ impl Sink {
     }
 }
 
+/// Longest title kept, in characters (a tab shows far fewer).
+const TITLE_MAX: usize = 120;
+
+/// A title set by the program (a remote server, too) as one line of plain
+/// text: line breaks and tabs become spaces, other control characters and
+/// direction overrides (which could make a tab read as another name) go,
+/// and it is capped at [`TITLE_MAX`] characters.
+fn clean_title(t: &str) -> String {
+    let bidi = |c: char| matches!(c, '\u{200e}' | '\u{200f}' | '\u{061c}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    let mut out = String::new();
+    for c in t.chars() {
+        if out.chars().count() == TITLE_MAX {
+            out.pop();
+            out.push('…');
+            break;
+        }
+        match c {
+            '\t' | '\n' | '\r' => out.push(' '),
+            c if c.is_control() || bidi(c) => {}
+            c => out.push(c),
+        }
+    }
+    out.trim().to_owned()
+}
+
 /// Receives events from the parser.
 #[derive(Clone)]
 struct Listener {
@@ -153,7 +178,11 @@ impl EventListener for Listener {
     fn send_event(&self, event: Event) {
         match event {
             Event::Wakeup => self.dirty.store(true, Ordering::Release),
-            Event::Title(t) => self.events.lock().unwrap().push(TermEvent::Title(t)),
+            Event::Title(t) => self
+                .events
+                .lock()
+                .unwrap()
+                .push(TermEvent::Title(clean_title(&t))),
             Event::Bell => self.events.lock().unwrap().push(TermEvent::Bell),
             Event::ChildExit(status) => {
                 self.events
@@ -497,6 +526,85 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    /// Feeds bytes as a remote server would; returns the titles it set and
+    /// everything the terminal wrote back to the server.
+    fn hostile(bytes: &[u8]) -> (Vec<String>, Vec<u8>) {
+        let (mut t, feed, mut rx) = Terminal::remote(80, 24);
+        feed.feed(bytes);
+        let titles = t
+            .take_events()
+            .into_iter()
+            .filter_map(|e| match e {
+                TermEvent::Title(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        let mut back = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            if let RemoteInput::Bytes(b) = m {
+                back.extend(b);
+            }
+        }
+        (titles, back)
+    }
+
+    /// S4: a server must not be able to type into the shell by asking the
+    /// terminal to echo text it chose (the old title-report attack).
+    #[test]
+    fn title_reports_do_not_echo_back() {
+        let (_, back) = hostile(b"\x1b]2;rm -rf ~\n\x07\x1b[21t\x1b[20t\x1b]l\x07");
+        let back = String::from_utf8_lossy(&back);
+        assert!(!back.contains("rm -rf"), "title echoed: {back:?}");
+    }
+
+    /// S4: OSC 52 must neither read the user's clipboard back to the server
+    /// nor write to it.
+    #[test]
+    fn clipboard_escapes_do_nothing() {
+        let (titles, back) = hostile(b"\x1b]52;c;?\x07\x1b]52;c;aGVsbG8=\x07\x1b]52;p;?\x1b\\");
+        assert!(
+            back.is_empty(),
+            "clipboard reply: {:?}",
+            String::from_utf8_lossy(&back)
+        );
+        assert!(titles.is_empty());
+    }
+
+    /// S4: colour queries get no answer (nothing for a server to fish for),
+    /// cursor and device queries get the short standard replies.
+    #[test]
+    fn queries_get_only_short_standard_replies() {
+        let (_, back) = hostile(b"\x1b]10;?\x07\x1b]11;?\x07\x1b]4;1;?\x07\x1bP$q\"p\x1b\\");
+        assert!(back.is_empty(), "{:?}", String::from_utf8_lossy(&back));
+        let (_, back) = hostile(b"\x1b[6n\x1b[c");
+        let back = String::from_utf8_lossy(&back);
+        assert!(back.starts_with("\x1b[1;1R"), "{back:?}");
+        assert!(back.len() < 32, "{back:?}");
+    }
+
+    /// S4: a title is one short line of plain text: no control characters,
+    /// no direction overrides that could disguise a tab, no 1 MB label.
+    #[test]
+    fn titles_are_cleaned_and_capped() {
+        let mut long = b"\x1b]2;".to_vec();
+        long.extend(std::iter::repeat_n(b'x', 100_000));
+        long.push(7);
+        let (titles, _) = hostile(&long);
+        assert_eq!(titles.len(), 1);
+        assert!(
+            titles[0].chars().count() <= TITLE_MAX,
+            "{}",
+            titles[0].len()
+        );
+        assert!(titles[0].ends_with('…'));
+
+        let (titles, _) =
+            hostile("\x1b]2;prod\u{202e}gnits\u{2066}\tdb\u{7f}\u{9b}\x07".as_bytes());
+        assert_eq!(titles, vec!["prodgnitsdb".to_string()]);
+        // Breaks that reach us some other way become spaces.
+        assert_eq!(clean_title(" a\r\nb\tc\u{1b}[2J "), "a  b c[2J");
+    }
 
     /// Polls the screen until `pred` holds or 15 s pass.
     fn wait_for(t: &mut Terminal, what: &str, pred: impl Fn(&Snapshot) -> bool) -> Snapshot {
