@@ -461,6 +461,7 @@ impl Workspace {
                 (olv_sql::QuoteStyle::Backtick, c.database.clone())
             }
             Some(c) if c.engine == Engine::SqlServer => (olv_sql::QuoteStyle::Bracket, None),
+            Some(c) if c.engine == Engine::ClickHouse => (olv_sql::QuoteStyle::Backtick, None),
             _ => (olv_sql::QuoteStyle::Double, None),
         }
     }

@@ -5358,16 +5358,24 @@ name = "olv-drivers"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "bytes",
  "futures",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
  "mysql_async",
  "olv-core",
  "olv-sql",
  "rusqlite",
+ "rustls",
+ "serde_json",
  "thiserror 2.0.21",
  "tiberius",
  "tokio",
  "tokio-postgres",
  "tokio-util",
+ "uuid",
  "windows-sys 0.61.2",
 ]
 

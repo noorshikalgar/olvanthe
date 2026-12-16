@@ -736,6 +736,164 @@ fn connect_lab_mssql(f: &mut Fixture) -> Option<uuid::Uuid> {
     Some(id)
 }
 
+/// Connects to the local Docker ClickHouse named by `OLV_TEST_CH`
+/// (`clickhouse://olv:…@127.0.0.1:58123/default`).
+fn connect_lab_ch(f: &mut Fixture, env: Environment) -> Option<uuid::Uuid> {
+    let Ok(url) = std::env::var("OLV_TEST_CH") else {
+        eprintln!("OLV_TEST_CH not set; skipping");
+        return None;
+    };
+    let rest = url.strip_prefix("clickhouse://").unwrap();
+    let (auth, hostpart) = rest.rsplit_once('@').unwrap();
+    let (user, pass) = auth.split_once(':').unwrap();
+    let (hostport, db) = hostpart.split_once('/').unwrap_or((hostpart, "default"));
+    let (host, port) = hostport.split_once(':').unwrap();
+    let mut cfg = ConnectionConfig::new("lab ch", olv_core::Engine::ClickHouse);
+    cfg.host = Some(host.into());
+    cfg.port = port.parse().ok();
+    cfg.user = Some(user.into());
+    cfg.database = Some(db.into());
+    cfg.environment = env;
+    let id = cfg.id;
+    let secrets = Arc::new(MemorySecrets::default());
+    olv_core::SecretStore::set(&*secrets, id, pass).unwrap();
+    f.ws.update(&mut f.cx, |w, _| {
+        w.store.upsert(cfg).unwrap();
+        w.secrets = secrets;
+    });
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.connect(id, window, cx)));
+    wait(f, "clickhouse connected", |w| {
+        w.doc.active == Some(id) && matches!(w.doc.conn, ConnState::Connected { .. })
+    });
+    Some(id)
+}
+
+/// ClickHouse in the app (D3): a script with SET keeps its session state; a
+/// preview says LIMIT; commit mode stays Auto (no transactions) and says
+/// why; Cancel stops a long count and the next query answers for itself.
+#[gpui::test]
+fn clickhouse_scripts_previews_and_cancel(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    if connect_lab_ch(&mut f, Environment::Local).is_none() {
+        return;
+    }
+    set_sql(
+        &mut f,
+        "drop table if exists olv_journey;\ncreate table olv_journey (id UInt32, name String) engine = MergeTree order by id;\ninsert into olv_journey values (1, 'a\u{e4}'), (2, 'b');\nset max_threads = 2;\nselect getSetting('max_threads'), count() from olv_journey;",
+    );
+    f.cx.simulate_keystrokes("ctrl-shift-enter");
+    // The DROP pauses behind the risk banner first.
+    f.cx.run_until_parked();
+    f.cx.simulate_keystrokes("enter");
+    wait(&mut f, "script ran", |w| {
+        w.doc
+            .messages
+            .iter()
+            .any(|m| m.text.starts_with("Ran 5 statements"))
+    });
+    f.ws.read_with(&f.cx, |w, cx| {
+        let r = &w.doc.table.read(cx).delegate().result.rows;
+        assert_eq!(
+            r[0][0].to_string(),
+            "2",
+            "SET lasted for the next statement"
+        );
+        assert_eq!(r[0][1].to_string(), "2");
+    });
+
+    // No transactions: Auto stays Auto, with the reason.
+    f.ws.read_with(&f.cx, |w, _| {
+        assert_eq!(w.doc.commit_mode, CommitMode::Auto)
+    });
+    f.cx.simulate_keystrokes("ctrl-alt-a");
+    f.cx.run_until_parked();
+    f.ws.read_with(&f.cx, |w, _| {
+        assert_eq!(w.doc.commit_mode, CommitMode::Auto);
+        assert!(w
+            .doc
+            .messages
+            .iter()
+            .any(|m| m.text.starts_with("ClickHouse has no transactions")));
+    });
+
+    let t = olv_drivers::TableRef {
+        schema: None,
+        name: "olv_journey".into(),
+        kind: olv_drivers::TableKind::Table,
+    };
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.preview_table(&t, window, cx)));
+    wait(&mut f, "preview ran", finished);
+    f.ws.read_with(&f.cx, |w, cx| {
+        assert_eq!(
+            w.doc.result_sql.as_deref(),
+            Some("select * from olv_journey limit 100")
+        );
+        let r = &w.doc.table.read(cx).delegate().result.rows;
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0][1].to_string(), "a\u{e4}");
+    });
+
+    set_sql(&mut f, "select count() from numbers(100000000000)");
+    click(&mut f, "run");
+    wait(&mut f, "running", |w| {
+        matches!(w.doc.run, RunState::Running { .. })
+    });
+    click(&mut f, "cancel");
+    wait(&mut f, "stopped", finished);
+    set_sql(&mut f, "select 4243");
+    click(&mut f, "run");
+    wait(&mut f, "ran after cancel", finished);
+    f.ws.read_with(&f.cx, |w, cx| {
+        assert_eq!(
+            w.doc.table.read(cx).delegate().result.rows[0][0].to_string(),
+            "4243"
+        );
+    });
+    set_sql(&mut f, "drop table olv_journey");
+    f.cx.simulate_keystrokes("ctrl-enter");
+    f.cx.run_until_parked();
+    f.cx.simulate_keystrokes("enter");
+    wait(&mut f, "dropped", finished);
+}
+
+/// A prod ClickHouse connection reads, and refuses anything that is not a
+/// plain read before sending it (`SYSTEM` too). Behind that the session runs
+/// with `readonly=2`, so the server would refuse as well (driver test
+/// `prod_refuses_writes_on_the_server`).
+#[gpui::test]
+fn prod_clickhouse_reads_and_refuses_writes(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    if connect_lab_ch(&mut f, Environment::Prod).is_none() {
+        return;
+    }
+    set_sql(&mut f, "select 41 + 1");
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "read ran", finished);
+    f.ws.read_with(&f.cx, |w, cx| {
+        assert_eq!(
+            w.doc.table.read(cx).delegate().result.rows[0][0].to_string(),
+            "42"
+        );
+    });
+    for sql in [
+        "create table olv_prod_try (a UInt8) engine = Memory",
+        "system flush logs",
+    ] {
+        set_sql(&mut f, sql);
+        f.cx.simulate_keystrokes("ctrl-enter");
+        f.cx.run_until_parked();
+        f.ws.read_with(&f.cx, |w, _| {
+            let last = w.doc.messages.last().unwrap();
+            assert_eq!(
+                last.text,
+                format!("lab ch is read-only, so this was not run: {sql}")
+            );
+        });
+    }
+}
+
 /// SQL Server in the app (D2): an SSMS-style script with `GO` lines runs
 /// batch by batch and `#temp` tables last; a later `DELETE` in a batch with
 /// no `;` still gets the guard; a preview says `TOP`; Cancel stops a wait and
@@ -3233,7 +3391,14 @@ fn the_connection_dialog_is_centred_and_steady(cx: &mut TestAppContext) {
             && (centre.x - view.width / 2.).abs() < gpui::px(2.),
         "dialog centre {centre:?}, window {view:?}"
     );
-    for kind in ["eng-mysql", "eng-mssql", "eng-sqlite", "eng-ssh", "eng-pg"] {
+    for kind in [
+        "eng-mysql",
+        "eng-mssql",
+        "eng-ch",
+        "eng-sqlite",
+        "eng-ssh",
+        "eng-pg",
+    ] {
         click(&mut f, kind);
         let b = f.cx.debug_bounds("conn-dialog").unwrap();
         assert_eq!(
@@ -3271,6 +3436,12 @@ fn picking_an_engine_fills_its_own_defaults(cx: &mut TestAppContext) {
     assert_eq!(
         (port.as_str(), user.as_str(), db.as_str()),
         ("3306", "root", "")
+    );
+    click(&mut f, "eng-ch");
+    let (port, user, db) = form(&mut f);
+    assert_eq!(
+        (port.as_str(), user.as_str(), db.as_str()),
+        ("8123", "default", "")
     );
     click(&mut f, "eng-pg");
     assert_eq!(form(&mut f).2, "postgres");

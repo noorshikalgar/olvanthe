@@ -1531,6 +1531,7 @@ impl Workspace {
                     Some(Engine::Mysql) => Dialect::MySql,
                     Some(Engine::Sqlite) => Dialect::Sqlite,
                     Some(Engine::SqlServer) => Dialect::SqlServer,
+                    Some(Engine::ClickHouse) => Dialect::ClickHouse,
                     _ => Dialect::Postgres,
                 },
             },
@@ -3767,7 +3768,19 @@ impl Workspace {
     }
 
     fn toggle_commit_mode(&mut self, _: &ToggleCommitMode, _: &mut Window, cx: &mut Context<Self>) {
-        if self.doc.tx_open {
+        if let Some(e) = self
+            .active_config()
+            .map(|c| c.engine)
+            .filter(|e| !e.has_transactions())
+        {
+            self.info(
+                Level::Info,
+                format!(
+                    "{} has no transactions: every statement is saved when it runs.",
+                    e.label()
+                ),
+            );
+        } else if self.doc.tx_open {
             self.info(
                 Level::Warning,
                 "Commit or roll back before switching to auto-commit.",
@@ -5059,6 +5072,13 @@ impl EngineDefaults {
                 "Optional: the login's default database",
                 "sqlserver://user:password@host:1433/database",
             ),
+            Engine::ClickHouse => (
+                "8123",
+                "default",
+                "",
+                "Optional: default if empty",
+                "clickhouse://user:password@host:8123/database",
+            ),
             Engine::Ssh => ("22", "root", "", "", "ssh://user@host:22"),
             _ => (
                 "5432",
@@ -5623,6 +5643,13 @@ impl Workspace {
                 "Also Azure SQL",
             ))
             .child(engine_item(
+                "eng-ch",
+                Engine::ClickHouse,
+                icons::warehouse(),
+                "ClickHouse",
+                "Analytics, over HTTP",
+            ))
+            .child(engine_item(
                 "eng-sqlite",
                 Engine::Sqlite,
                 icons::sqlite_file(),
@@ -6125,6 +6152,11 @@ impl Workspace {
         let prod = cfg.is_some_and(|c| c.environment == Environment::Prod);
         let running = matches!(self.doc.run, RunState::Running { .. });
         let manual = self.doc.commit_mode == CommitMode::Manual;
+        let no_transactions = self
+            .active_config()
+            .map(|c| c.engine)
+            .filter(|e| !e.has_transactions())
+            .map(|e| e.label());
         let m = mod_key();
         let accent: gpui_kit::Hsla = colors::accent().into();
         let tinted = ButtonCustomVariant::new(cx)
@@ -6199,7 +6231,10 @@ impl Workspace {
                     .small()
                     .icon(icons::commit_mode())
                     .label(if manual { "Manual" } else { "Auto" })
-                    .tooltip(if manual {
+                    .off(no_transactions.is_some())
+                    .tooltip(if let Some(e) = no_transactions {
+                        format!("{e} has no transactions: every statement is saved when it runs.")
+                    } else if manual {
                         format!("Manual commit: changes wait for Commit. Switch ({m}+Alt+A)")
                     } else {
                         format!("Auto-commit: every statement is saved at once. Switch ({m}+Alt+A)")

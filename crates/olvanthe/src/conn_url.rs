@@ -26,6 +26,7 @@ pub fn parse(text: &str) -> Option<ConnUrl> {
         "postgres" | "postgresql" => Engine::Postgres,
         "mysql" | "mariadb" => Engine::Mysql,
         "sqlserver" | "mssql" | "sqlsrv" => Engine::SqlServer,
+        "clickhouse" | "ch" => Engine::ClickHouse,
         "sqlite" | "file" => {
             // sqlite:///C:/x.db and sqlite:///home/x.db (the third slash
             // starts an absolute path; drop it before a drive letter).
@@ -131,6 +132,14 @@ pub fn default_name(engine: Engine, host: &str, database: &str, user: &str, path
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clickhouse_urls() {
+        let u = parse("clickhouse://olv:pw@127.0.0.1:58123/events").unwrap();
+        assert_eq!(u.engine, Some(Engine::ClickHouse));
+        assert_eq!(u.port, Some(58123));
+        assert_eq!(u.database.as_deref(), Some("events"));
+    }
 
     #[test]
     fn sql_server_urls() {

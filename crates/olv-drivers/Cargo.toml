@@ -8,11 +8,21 @@ publish = false
 authors.workspace = true
 
 [features]
-default = ["sqlite", "postgres", "mysql", "mssql"]
+default = ["sqlite", "postgres", "mysql", "mssql", "clickhouse"]
 sqlite = ["dep:rusqlite"]
 postgres = ["dep:tokio-postgres"]
 mysql = ["dep:mysql_async"]
 mssql = ["dep:tiberius", "dep:tokio-util"]
+clickhouse = [
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:hyper-rustls",
+    "dep:rustls",
+    "dep:http-body-util",
+    "dep:bytes",
+    "dep:serde_json",
+    "dep:uuid",
+]
 
 [dependencies]
 olv-core.workspace = true
@@ -26,6 +36,14 @@ tokio-postgres = { workspace = true, optional = true }
 mysql_async = { workspace = true, optional = true }
 tiberius = { workspace = true, optional = true }
 tokio-util = { workspace = true, optional = true }
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
+hyper-rustls = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

@@ -80,6 +80,7 @@ icons! {
     moon => "moon",
     server => "server",
     server_cog => "server-cog",
+    warehouse => "warehouse",
     sqlite_file => "hard-drive",
     edit => "pencil",
     delete => "trash",

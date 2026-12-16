@@ -43,6 +43,12 @@ impl Engine {
         }
     }
 
+    /// Whether statements can wait in a transaction (manual commit).
+    /// ClickHouse saves each statement as it runs.
+    pub fn has_transactions(self) -> bool {
+        !matches!(self, Engine::ClickHouse | Engine::Ssh)
+    }
+
     pub fn default_port(self) -> Option<u16> {
         match self {
             Engine::Postgres => Some(5432),
@@ -195,7 +201,11 @@ impl ConnectionConfig {
             .unwrap_or_else(|| self.environment.default_read_only())
     }
 
+    /// Manual commit needs transactions; engines without them stay on auto.
     pub fn commit_mode(&self) -> CommitMode {
+        if !self.engine.has_transactions() {
+            return CommitMode::Auto;
+        }
         self.commit_mode
             .unwrap_or_else(|| self.environment.default_commit_mode())
     }
@@ -234,6 +244,15 @@ mod tests {
         assert_eq!(c.commit_mode(), CommitMode::Manual);
         c.read_only = Some(false);
         assert!(!c.is_read_only());
+    }
+
+    #[test]
+    fn no_transactions_means_auto_commit_even_on_prod() {
+        let mut c = ConnectionConfig::new("events", Engine::ClickHouse);
+        c.environment = Environment::Prod;
+        c.commit_mode = Some(CommitMode::Manual);
+        assert_eq!(c.commit_mode(), CommitMode::Auto);
+        assert!(c.is_read_only(), "still read-only");
     }
 
     #[test]

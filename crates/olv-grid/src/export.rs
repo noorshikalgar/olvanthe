@@ -15,6 +15,7 @@ pub enum Dialect {
     MySql,
     Sqlite,
     SqlServer,
+    ClickHouse,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,7 +237,7 @@ pub fn save_rows(
 
 fn quote_style(d: Dialect) -> QuoteStyle {
     match d {
-        Dialect::MySql => QuoteStyle::Backtick,
+        Dialect::MySql | Dialect::ClickHouse => QuoteStyle::Backtick,
         Dialect::SqlServer => QuoteStyle::Bracket,
         Dialect::Postgres | Dialect::Sqlite => QuoteStyle::Double,
     }
@@ -298,8 +299,8 @@ fn sql_literal(v: &Value, d: Dialect) -> String {
         Value::Float(_) => "NULL".into(),
         Value::Text(s) => {
             let mut s = s.replace('\'', "''");
-            if d == Dialect::MySql {
-                // MySQL reads backslash as an escape inside quotes by default.
+            if matches!(d, Dialect::MySql | Dialect::ClickHouse) {
+                // Both read backslash as an escape inside quotes.
                 s = s.replace('\\', "\\\\");
             }
             if d == Dialect::SqlServer {
@@ -313,6 +314,7 @@ fn sql_literal(v: &Value, d: Dialect) -> String {
             Dialect::Postgres => format!("'\\x{}'::bytea", hex(b)),
             Dialect::MySql | Dialect::Sqlite => format!("X'{}'", hex(b)),
             Dialect::SqlServer => format!("0x{}", hex(b)),
+            Dialect::ClickHouse => format!("unhex('{}')", hex(b)),
         },
     }
 }
@@ -425,6 +427,32 @@ mod tests {
         assert_eq!(
             String::from_utf8(buf).unwrap(),
             "INSERT INTO dbo.[Order Items] (ok, name, raw) VALUES (1, N'it''s \u{e4}', 0x00ff);\n"
+        );
+    }
+
+    #[test]
+    fn clickhouse_literals_load_back() {
+        let mut buf = Vec::new();
+        let mut sink = ExportSink::new(
+            &mut buf,
+            Format::Sql {
+                table: "events".into(),
+                dialect: Dialect::ClickHouse,
+            },
+            Progress::default(),
+        );
+        sink.columns(vec![
+            Column::new("p", "String"),
+            Column::new("raw", "String"),
+        ]);
+        sink.rows(vec![vec![
+            Value::Text(r"C:\it's".into()),
+            Value::Bytes(vec![0, 255]),
+        ]]);
+        sink.finish().unwrap();
+        assert_eq!(
+            String::from_utf8(buf).unwrap(),
+            "INSERT INTO events (p, raw) VALUES ('C:\\\\it''s', unhex('00ff'));\n"
         );
     }
 
