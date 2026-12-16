@@ -66,6 +66,25 @@ impl MySqlSession {
         config: &ConnectionConfig,
         password: Option<&str>,
     ) -> Result<Self, DriverError> {
+        Self::connect_now(config, password).await.map_err(|mut e| {
+            // "Access denied … (using password: NO)" for a user who signs
+            // in by certificate does not say what is missing.
+            let no_password = password.is_none_or(str::is_empty);
+            let no_cert = config.tls().cert_file.is_none_or(|c| c.trim().is_empty());
+            if e.code.as_deref() == Some("1045") && no_password && no_cert {
+                e.message.push_str(
+                    ". No password and no client certificate were sent: add the password, or \
+                     the certificate and key under Security if this user signs in with one",
+                );
+            }
+            e
+        })
+    }
+
+    async fn connect_now(
+        config: &ConnectionConfig,
+        password: Option<&str>,
+    ) -> Result<Self, DriverError> {
         let base = OptsBuilder::default()
             .ip_or_hostname(config.host.as_deref().unwrap_or("localhost"))
             .tcp_port(config.port.unwrap_or(3306))
@@ -847,7 +866,37 @@ async fn open_within(opts: Opts, wait: Duration) -> Result<Conn, DriverError> {
 
 /// Connects, giving the driver's own error back (TLS needs a closer look);
 /// the outer error is a server that never answered.
+///
+/// `localhost` dials 127.0.0.1 first and ::1 only when that is refused:
+/// Windows tries ::1 first, and a refused ::1 costs 2 s (Docker publishes
+/// on 127.0.0.1 only). The TLS name stays "localhost" (set in mysql_tls).
 async fn dial(opts: Opts, wait: Duration) -> Result<Result<Conn, mysql_async::Error>, DriverError> {
+    if opts.ip_or_hostname().eq_ignore_ascii_case("localhost") {
+        let at = |ip: &str| -> Opts {
+            OptsBuilder::from_opts(opts.clone())
+                .ip_or_hostname(ip)
+                .into()
+        };
+        return match dial_once(at("127.0.0.1"), wait).await? {
+            Err(e) if refused(&e) => dial_once(at("::1"), wait).await,
+            r => Ok(r),
+        };
+    }
+    dial_once(opts, wait).await
+}
+
+fn refused(e: &mysql_async::Error) -> bool {
+    matches!(
+        e,
+        mysql_async::Error::Io(mysql_async::IoError::Io(io))
+            if io.kind() == std::io::ErrorKind::ConnectionRefused
+    )
+}
+
+async fn dial_once(
+    opts: Opts,
+    wait: Duration,
+) -> Result<Result<Conn, mysql_async::Error>, DriverError> {
     let at = format!("{}:{}", opts.ip_or_hostname(), opts.tcp_port());
     tokio::time::timeout(wait, Conn::new(opts))
         .await
@@ -986,6 +1035,13 @@ mod mysql_tls {
             .ok()?
             .with_root_certificates(roots)
             .with_no_client_auth();
+        // As `dial`: localhost is 127.0.0.1 here (a probe that fails only
+        // means the real connect checks the plain host name).
+        let host = if host.eq_ignore_ascii_case("localhost") {
+            "127.0.0.1"
+        } else {
+            host
+        };
         let probe = async {
             let mut sock = tokio::net::TcpStream::connect((host, port)).await.ok()?;
             // The server speaks first: one packet (3-byte length, sequence).
@@ -1942,6 +1998,136 @@ mod tls_tests {
             this_pc: Vec::new(),
             identity: None,
         }
+    }
+
+    /// The MySQL TLS lab (`tools/mysql-tls-lab.sh`): its certificate is for
+    /// localhost only, signed by `target/tls-lab/ca.crt`.
+    fn lab_config(
+        host: &str,
+        mode: TlsMode,
+        ca: &str,
+    ) -> Option<(ConnectionConfig, Option<String>)> {
+        let (mut c, pass) = config("OLV_TEST_MYSQL_TLS", mode)?;
+        c.host = Some(host.into());
+        c.tls.as_mut().unwrap().ca_file = Some(lab(ca)?.to_string_lossy().into_owned());
+        Some((c, pass))
+    }
+
+    async fn whoami(s: &mut MySqlSession) -> String {
+        let me: Option<String> = s
+            .main()
+            .unwrap()
+            .query_first("SELECT CURRENT_USER()")
+            .await
+            .unwrap();
+        me.unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn lab_verify_full_with_the_servers_ca() {
+        let Some((cfg, pass)) = lab_config("localhost", TlsMode::VerifyFull, "ca.crt") else {
+            eprintln!("OLV_TEST_MYSQL_TLS not set; skipping");
+            return;
+        };
+        let t = std::time::Instant::now();
+        let mut s = MySqlSession::connect(&cfg, pass.as_deref()).await.unwrap();
+        // No 2 s wait for a refused ::1 first.
+        assert!(
+            t.elapsed() < Duration::from_millis(1500),
+            "{:?}",
+            t.elapsed()
+        );
+        assert_eq!(s.transport(), Transport::Tls { verified: true });
+        assert!(cipher(&mut s).await.starts_with("TLSv1."));
+    }
+
+    /// Dialled by address, the certificate's name (localhost) does not
+    /// match: Verify full refuses and names it; Verify CA connects (the
+    /// probe learns "localhost", then the CA and that name are checked).
+    #[tokio::test]
+    async fn lab_a_wrong_name_fails_full_but_passes_verify_ca() {
+        let Some((cfg, pass)) = lab_config("127.0.0.1", TlsMode::VerifyFull, "ca.crt") else {
+            return;
+        };
+        let e = MySqlSession::connect(&cfg, pass.as_deref())
+            .await
+            .err()
+            .expect("refused");
+        assert!(
+            e.message
+                .contains("not issued for 127.0.0.1 (it is for localhost)"),
+            "{}",
+            e.message
+        );
+        let (cfg, pass) = lab_config("127.0.0.1", TlsMode::VerifyCa, "ca.crt").unwrap();
+        let mut s = MySqlSession::connect(&cfg, pass.as_deref()).await.unwrap();
+        assert_eq!(s.transport(), Transport::Tls { verified: true });
+        assert!(cipher(&mut s).await.starts_with("TLSv1."));
+        // Verify CA still checks the CA.
+        let (cfg, pass) = lab_config("127.0.0.1", TlsMode::VerifyCa, "other-ca.crt").unwrap();
+        let e = MySqlSession::connect(&cfg, pass.as_deref())
+            .await
+            .err()
+            .expect("refused");
+        assert!(e.message.contains("is not signed by"), "{}", e.message);
+        assert!(e.message.contains("other-ca.crt"), "{}", e.message);
+    }
+
+    /// Through a tunnel: dial 127.0.0.1, check the real name.
+    #[tokio::test]
+    async fn lab_a_tunnel_checks_the_real_host_name() {
+        let Some((mut cfg, pass)) = lab_config("127.0.0.1", TlsMode::VerifyFull, "ca.crt") else {
+            return;
+        };
+        cfg.tls_name = Some("localhost".into());
+        MySqlSession::connect(&cfg, pass.as_deref()).await.unwrap();
+        cfg.tls_name = Some("db.elsewhere".into());
+        let e = MySqlSession::connect(&cfg, pass.as_deref())
+            .await
+            .err()
+            .expect("refused");
+        assert!(
+            e.message.contains("not issued for db.elsewhere"),
+            "{}",
+            e.message
+        );
+    }
+
+    #[tokio::test]
+    async fn lab_a_client_certificate_signs_in() {
+        let Some((mut cfg, _)) = lab_config("localhost", TlsMode::VerifyFull, "ca.crt") else {
+            return;
+        };
+        cfg.user = Some("certuser".into());
+        // No certificate: the server turns certuser away.
+        let e = MySqlSession::connect(&cfg, None)
+            .await
+            .err()
+            .expect("refused");
+        assert!(e.message.contains("certuser"), "{}", e.message);
+        assert!(
+            e.message.contains("no client certificate were sent"),
+            "{}",
+            e.message
+        );
+        let tls = cfg.tls.as_mut().unwrap();
+        tls.cert_file = Some(lab("client.crt").unwrap().to_string_lossy().into_owned());
+        tls.key_file = Some(lab("client.key").unwrap().to_string_lossy().into_owned());
+        let mut s = MySqlSession::connect(&cfg, None).await.unwrap();
+        assert_eq!(whoami(&mut s).await, "certuser@%");
+    }
+
+    #[tokio::test]
+    async fn lab_off_and_require() {
+        let Some((cfg, pass)) = lab_config("localhost", TlsMode::Off, "ca.crt") else {
+            return;
+        };
+        let mut s = MySqlSession::connect(&cfg, pass.as_deref()).await.unwrap();
+        assert_eq!(cipher(&mut s).await, "");
+        let (cfg, pass) = lab_config("127.0.0.1", TlsMode::Require, "ca.crt").unwrap();
+        let mut s = MySqlSession::connect(&cfg, pass.as_deref()).await.unwrap();
+        assert_eq!(s.transport(), Transport::Tls { verified: false });
+        assert!(cipher(&mut s).await.starts_with("TLSv1."));
     }
 
     #[tokio::test]
