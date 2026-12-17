@@ -3025,6 +3025,37 @@ fn test_connection_reports_without_saving(cx: &mut TestAppContext) {
     assert_eq!(connection_count(&f), before, "testing never saves");
 }
 
+/// A test result says something about the values it used: typing in a
+/// field clears it, and a result for older values is dropped.
+#[gpui::test]
+fn editing_a_field_clears_the_test_result(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    f.cx.simulate_keystrokes("ctrl-n");
+    // Port 1 on this PC: refused at once, offline.
+    f.cx.simulate_input("postgres://app@127.0.0.1:1/shop");
+    let test = |f: &Fixture| {
+        f.ws.read_with(&f.cx, |w, _| {
+            matches!(w.form.as_ref().unwrap().test, ConnTest::Idle)
+        })
+    };
+    for field in [
+        |f: &crate::workspace::ConnectionForm| f.host.clone(),
+        |f: &crate::workspace::ConnectionForm| f.password.clone(),
+    ] {
+        click(&mut f, "form-test");
+        wait(&mut f, "test failed", |w| {
+            matches!(&w.form.as_ref().unwrap().test, ConnTest::Failed(_))
+        });
+        let input =
+            f.ws.read_with(&f.cx, |w, _| field(w.form.as_ref().unwrap()));
+        f.cx.update(|window, cx| input.update(cx, |s, cx| s.focus(window, cx)));
+        f.cx.simulate_input("9");
+        f.cx.run_until_parked();
+        assert!(test(&f), "an edit clears the result");
+    }
+    click(&mut f, "form-cancel");
+}
+
 // ---- Security (TLS) in the dialog -----------------------------------------------------
 
 fn form_tls(f: &Fixture) -> olv_core::TlsMode {

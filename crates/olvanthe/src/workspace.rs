@@ -158,6 +158,11 @@ pub(crate) struct ConnectionForm {
     /// Where focus was before the dialog opened; it goes back there.
     before: Option<FocusHandle>,
     pub(crate) test: ConnTest,
+    /// Bumped by each test and each edit: a result for older values is
+    /// dropped when it arrives.
+    test_run: u64,
+    /// Any edit to what the test used clears its result.
+    _edits: Vec<Subscription>,
     _url_changes: Subscription,
     /// Host, database, user and file edits keep the Name hint current.
     _name_hint: Vec<Subscription>,
@@ -4140,6 +4145,8 @@ impl Workspace {
             focus: cx.focus_handle(),
             before,
             test: ConnTest::Idle,
+            test_run: 0,
+            _edits: Vec::new(),
             _url_changes: url_changes,
             _name_hint: name_hint,
             name,
@@ -4162,8 +4169,47 @@ impl Workspace {
             key_file,
             error: None,
         });
+        if let Some(f) = &self.form {
+            let watched = [
+                &f.host,
+                &f.port,
+                &f.database,
+                &f.user,
+                &f.password,
+                &f.path,
+                &f.ca_file,
+                &f.cert_file,
+                &f.key_file,
+            ]
+            .map(|e| e.clone());
+            let edits = watched
+                .iter()
+                .map(|e| {
+                    cx.subscribe_in(e, window, |this, _, ev: &InputEvent, _, cx| {
+                        if matches!(ev, InputEvent::Change) {
+                            this.forget_test(cx);
+                        }
+                    })
+                })
+                .collect();
+            if let Some(f) = &mut self.form {
+                f._edits = edits;
+            }
+        }
         self.refresh_name_hint(window, cx);
         cx.notify();
+    }
+
+    /// The fields changed: the last test result no longer says anything
+    /// about them.
+    fn forget_test(&mut self, cx: &mut Context<Self>) {
+        if let Some(f) = &mut self.form {
+            if !matches!(f.test, ConnTest::Idle) {
+                f.test = ConnTest::Idle;
+                f.test_run += 1;
+                cx.notify();
+            }
+        }
     }
 
     /// The empty Name field shows the name the connection will get.
@@ -4526,9 +4572,14 @@ impl Workspace {
             }
             Ok::<_, DriverError>(done(what))
         });
-        if let Some(f) = &mut self.form {
-            f.test = ConnTest::Testing;
-        }
+        let run = match &mut self.form {
+            Some(f) => {
+                f.test = ConnTest::Testing;
+                f.test_run += 1;
+                f.test_run
+            }
+            None => 0,
+        };
         cx.spawn_in(window, async move |this, cx| {
             let executor = cx.background_executor().clone();
             let result = pending
@@ -4537,7 +4588,7 @@ impl Workspace {
                 .map_err(DriverError::connect)
                 .and_then(|r| r);
             let _ = this.update(cx, |this, cx| {
-                if let Some(f) = &mut this.form {
+                if let Some(f) = this.form.as_mut().filter(|f| f.test_run == run) {
                     f.test = match result {
                         Ok(msg) => ConnTest::Ok(msg),
                         Err(e) => ConnTest::Failed(e.message),
