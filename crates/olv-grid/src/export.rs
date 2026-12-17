@@ -247,7 +247,9 @@ pub fn save_rows(
     dest: &std::path::Path,
     format: Format,
     columns: Vec<Column>,
-    rows: Vec<Vec<Value>>,
+    rows: std::sync::Arc<Vec<Vec<Value>>>,
+    // The rows as shown (sorted, filtered); `None` = all, as they came.
+    order: Option<std::sync::Arc<Vec<u32>>>,
     progress: &Progress,
 ) -> io::Result<u64> {
     let mut part = dest.as_os_str().to_owned();
@@ -261,9 +263,14 @@ pub fn save_rows(
             progress.clone(),
         );
         sink.columns(columns);
-        let mut rows = rows.into_iter();
+        let all = order.is_none();
+        let order = order.unwrap_or_default();
+        let mut shown: Box<dyn Iterator<Item = &Vec<Value>>> = match all {
+            true => Box::new(rows.iter()),
+            false => Box::new(order.iter().filter_map(|&i| rows.get(i as usize))),
+        };
         loop {
-            let chunk: Vec<Vec<Value>> = rows.by_ref().take(500).collect();
+            let chunk: Vec<Vec<Value>> = shown.by_ref().take(500).cloned().collect();
             if chunk.is_empty() || !sink.rows(chunk) {
                 break;
             }

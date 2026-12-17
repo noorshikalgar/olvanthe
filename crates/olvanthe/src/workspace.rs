@@ -46,6 +46,9 @@ const WRAP_AGAIN_BELOW: usize = 100 * 1024;
 
 /// Rows kept in the grid for one statement. More stay on the server.
 const FETCH_LIMIT: usize = 200_000;
+/// Up to this many rows, a sort or filter runs at once (a few ms); above it,
+/// off the UI thread.
+const VIEW_INLINE_ROWS: usize = 20_000;
 /// A paused query left alone this long is closed, so it does not hold a
 /// transaction (and its locks) on the server.
 pub(crate) const PAGE_IDLE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
@@ -236,6 +239,15 @@ enum RunEvent {
 pub(crate) struct Doc {
     /// "Query 3", shown on the tab.
     title: String,
+    /// A sort or filter of many rows is being worked out off the UI thread.
+    pub(crate) sorting: bool,
+    /// The query as the user wrote it, while the grid shows it run again
+    /// with ORDER BY (a sort on the server).
+    pub(crate) server_base: Option<String>,
+    /// The column it is sorted by, named before the new rows' columns come.
+    server_sort_name: Option<String>,
+    /// Bumped by each sort or filter, so an older one finishing late is dropped.
+    view_gen: u64,
     /// Schemas (PG) or databases (MySQL) of the connection, and the one in
     /// use; `None` for SQLite or before connecting.
     pub(crate) namespaces: Option<olv_drivers::Namespaces>,
@@ -274,6 +286,7 @@ pub(crate) struct Doc {
     tx_since: Option<Instant>,
     pending: Option<PendingDanger>,
     value_panel: Option<ValuePanel>,
+    pub(crate) filter_bar: Option<FilterBar>,
     /// A tab per statement that returned rows in the last run.
     result_tabs: Vec<ResultTab>,
     shown_result: usize,
@@ -646,6 +659,7 @@ pub(crate) fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("Focus SQL editor", Box::new(FocusEditor)),
         ("Show query history", Box::new(ShowHistory)),
         ("Show cell value (JSON, hex)", Box::new(ShowValue)),
+        ("Filter results", Box::new(FilterResults)),
         ("Copy selected cell", Box::new(CopyCell)),
         ("Copy selected row (tab-separated)", Box::new(CopyRow)),
         ("Export results as CSV", Box::new(ExportCsv)),
@@ -829,6 +843,15 @@ pub(crate) struct ResultTab {
     /// Parked here while another tab is shown; `None` for the shown one
     /// (its rows live in the grid).
     pub(crate) set: Option<olv_grid::ResultSet>,
+}
+
+/// The filter row above the grid: which rows of the loaded result show.
+pub(crate) struct FilterBar {
+    pub(crate) input: Entity<InputState>,
+    /// Data column; `None` = any column.
+    pub(crate) col: Option<usize>,
+    pub(crate) op: olv_grid::view::FilterOp,
+    _changes: Subscription,
 }
 
 /// The value viewer beside the grid: one cell in full.
@@ -1124,6 +1147,8 @@ impl Workspace {
         let table = cx.new(|cx| {
             TableState::new(ResultDelegate::default(), window, cx)
                 .cell_selectable(true)
+                // A header click sorts instead.
+                .col_selectable(false)
                 .row_header(false)
         });
         let (target_mark, flash_mark) = editor.update(cx, |e, cx| {
@@ -1131,6 +1156,17 @@ impl Workspace {
                 e.create_gutter_decorations_collection(Vec::new(), cx),
                 e.create_range_decorations_collection(Vec::new(), cx),
             )
+        });
+        let id = editor.entity_id();
+        let ws = cx.entity().downgrade();
+        table.update(cx, |t, _| {
+            t.delegate_mut().on_sort = Some(std::rc::Rc::new(move |col, window, cx| {
+                let _ = ws.update(cx, |this, cx| {
+                    if this.doc.id() == id {
+                        this.sort_column(col, window, cx);
+                    }
+                });
+            }));
         });
         let schema = crate::completion::SharedSchema::default();
         editor.update(cx, |e, _| {
@@ -1219,9 +1255,14 @@ impl Workspace {
             tx_since: None,
             pending: None,
             value_panel: None,
+            filter_bar: None,
             result_tabs: Vec::new(),
             shown_result: 0,
             result_sql: None,
+            sorting: false,
+            server_base: None,
+            server_sort_name: None,
+            view_gen: 0,
             preview_sql: None,
             run_origins: Vec::new(),
             run_index: 0,
@@ -1921,19 +1962,24 @@ impl Workspace {
         }
         let sql = self.doc.result_sql.clone().unwrap_or_default();
         let format = self.export_format(kind, &sql);
-        let (columns, rows) = {
-            let r = &self.doc.table.read(cx).delegate().result;
-            (r.columns.clone(), r.rows.clone())
+        // As shown: sorted and filtered here.
+        let (columns, rows, order) = {
+            let d = self.doc.table.read(cx).delegate();
+            (
+                d.result.columns.clone(),
+                d.result.rows.clone(),
+                d.view.clone(),
+            )
         };
         let progress = olv_grid::export::Progress::default();
         let (p, dest) = (progress.clone(), path.clone());
         let pending = io::spawn(async move {
-            olv_grid::export::save_rows(&dest, format, columns, rows, &p).map_err(|e| {
-                match e.kind() {
+            olv_grid::export::save_rows(&dest, format, columns, rows, order, &p).map_err(
+                |e| match e.kind() {
                     std::io::ErrorKind::Interrupted => DriverError::cancelled(),
                     _ => DriverError::query(format!("Writing the file failed: {e}")),
-                }
-            })
+                },
+            )
         });
         self.watch_export(path, progress, pending, cx);
     }
@@ -2058,6 +2104,7 @@ impl Workspace {
         self.doc.shown_result = ix;
         self.doc.result_sql = self.doc.result_tabs.get(ix).map(|t| t.sql.clone());
         self.doc.value_panel = None;
+        self.doc.filter_bar = None;
         self.sync_more(cx);
         cx.notify();
     }
@@ -2126,16 +2173,454 @@ impl Workspace {
         Some(strip.into_any_element())
     }
 
-    // ---- value viewer -----------------------------------------------------------------
+    // ---- sort and filter here ----------------------------------------------------------
 
-    fn cell_value(&self, row: usize, col: usize, cx: &App) -> Option<Value> {
+    /// A header click: ascending, descending, then back to the server's order.
+    /// When more rows wait on the server, asks: the loaded rows here, or all
+    /// of them on the server.
+    pub(crate) fn sort_column(&mut self, col: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let d = self.doc.table.read(cx).delegate();
+        let now = d.sort.or(d.server_sort);
+        let next = match now {
+            Some(s) if s.col == col && !s.descending => Some(olv_grid::view::Sort {
+                col,
+                descending: true,
+            }),
+            Some(s) if s.col == col => None,
+            _ => Some(olv_grid::view::Sort {
+                col,
+                descending: false,
+            }),
+        };
+        let running = matches!(self.doc.run, RunState::Running { .. });
+        if self.result_is_partial() && !running {
+            return self.open_sort_menu(next, window, cx);
+        }
+        self.sort_here(next, cx);
+    }
+
+    fn sort_here(&mut self, next: Option<olv_grid::view::Sort>, cx: &mut Context<Self>) {
         self.doc
+            .table
+            .update(cx, |t, _| t.delegate_mut().sort = next);
+        self.refresh_view(cx);
+    }
+
+    /// The query as the user wrote it, when it can run again sorted.
+    fn sortable_sql(&self) -> Option<String> {
+        let sql = self
+            .doc
+            .server_base
+            .clone()
+            .or(self.doc.result_sql.clone())?;
+        let sql = sql.trim().trim_end_matches(';').trim().to_owned();
+        (!sql.is_empty() && olv_sql::is_read_only(&sql)).then_some(sql)
+    }
+
+    /// Runs the query again, sorted by the server (`None`: as it was).
+    /// By column position, so any name, quoting or duplicate works.
+    pub(crate) fn sort_on_server(
+        &mut self,
+        next: Option<olv_grid::view::Sort>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(base) = self.sortable_sql() else {
+            self.info(
+                Level::Warning,
+                "Only a query that reads (SELECT, WITH…) can run again sorted.",
+            );
+            return cx.notify();
+        };
+        let sql = match next {
+            Some(s) => format!(
+                "select * from (\n{base}\n) olv_sorted\norder by {} {}",
+                s.col + 1,
+                if s.descending { "desc" } else { "asc" }
+            ),
+            None => base.clone(),
+        };
+        let name = next.and_then(|s| {
+            let d = self.doc.table.read(cx).delegate();
+            d.result.columns.get(s.col).map(|c| c.name.clone())
+        });
+        self.preview(sql, window, cx);
+        self.doc.server_sort_name = name;
+        // After `start`, which clears both.
+        self.doc.server_base = next.map(|_| base);
+        self.doc
+            .table
+            .update(cx, |t, _| t.delegate_mut().server_sort = next);
+        cx.notify();
+    }
+
+    fn open_sort_menu(
+        &mut self,
+        next: Option<olv_grid::view::Sort>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let at = window.mouse_position();
+        let ws = cx.entity().downgrade();
+        let loaded = self.doc.table.read(cx).delegate().result.rows.len() as u64;
+        let server_sorted = self.doc.server_base.is_some();
+        let can_rerun = self.sortable_sql().is_some();
+        let (here, there) = match next {
+            Some(s) => {
+                let way = if s.descending {
+                    "descending"
+                } else {
+                    "ascending"
+                };
+                (
+                    format!("Sort the {} loaded here, {way}", rows_word(loaded)),
+                    Some(format!(
+                        "Sort all rows on the server, {way} (runs the query again)"
+                    )),
+                )
+            }
+            None => (
+                "Show the loaded rows as they came".to_owned(),
+                server_sorted.then(|| "Run the query again without the sort".to_owned()),
+            ),
+        };
+        let there = there.filter(|_| can_rerun);
+        let icon = match next {
+            Some(s) if s.descending => icons::sort_down(),
+            Some(_) => icons::sort_up(),
+            None => icons::reopen(),
+        };
+        window.defer(cx, move |window, cx| {
+            let menu_ws = ws.clone();
+            let menu = PopupMenu::build(window, cx, move |menu, _, cx| {
+                let ws_here = menu_ws.clone();
+                let mut menu = crate::menu_state::track_menu(menu, cx)
+                    .min_w(px(MENU_MIN_W + 60.))
+                    .item(
+                        PopupMenuItem::new(here)
+                            .icon(icons::in_menu(icon))
+                            .on_click(move |_, _, cx| {
+                                let _ = ws_here.update(cx, |this, cx| this.sort_here(next, cx));
+                            }),
+                    );
+                if let Some(there) = there {
+                    let ws_there = menu_ws.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(there)
+                            .icon(icons::in_menu(icons::server()))
+                            .on_click(move |_, window, cx| {
+                                let _ = ws_there
+                                    .update(cx, |this, cx| this.sort_on_server(next, window, cx));
+                            }),
+                    );
+                }
+                menu
+            });
+            menu.focus_handle(cx).focus(window, cx);
+            let sub = window.subscribe(&menu, cx, {
+                let ws = ws.clone();
+                move |_, _: &DismissEvent, _, cx| {
+                    let _ = ws.update(cx, |this, cx| {
+                        this.cell_menu = None;
+                        cx.notify();
+                    });
+                }
+            });
+            let _ = ws.update(cx, |this, cx| {
+                this.cell_menu = Some((at, menu, sub));
+                cx.notify();
+            });
+        });
+    }
+
+    /// Works the shown rows out again from the sort and the filter. Many
+    /// rows: off the UI thread, the footer says so meanwhile.
+    pub(crate) fn refresh_view(&mut self, cx: &mut Context<Self>) {
+        let (rows, columns, filter, sort) = {
+            let d = self.doc.table.read(cx).delegate();
+            (
+                d.result.rows.clone(),
+                d.result.columns.clone(),
+                d.filter.clone(),
+                d.sort,
+            )
+        };
+        self.doc.view_gen += 1;
+        let gen = self.doc.view_gen;
+        if rows.len() <= VIEW_INLINE_ROWS {
+            let view = olv_grid::view::view(&rows, &columns, filter.as_ref(), sort);
+            self.doc.sorting = false;
+            self.set_view(view, cx);
+            return;
+        }
+        self.doc.sorting = true;
+        let doc_id = self.doc.id();
+        let job = cx
+            .background_executor()
+            .spawn(async move { olv_grid::view::view(&rows, &columns, filter.as_ref(), sort) });
+        cx.spawn(async move |this, cx| {
+            let view = job.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.doc.id() == doc_id && this.doc.view_gen == gen {
+                    this.doc.sorting = false;
+                    this.set_view(view, cx);
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The footer's word on a sort or filter done here (not the database's
+    /// collation: said in the sort's tooltip-free words).
+    fn view_footer(&self, cx: &App) -> Vec<(Icon, String)> {
+        let d = self.doc.table.read(cx).delegate();
+        let mut out = Vec::new();
+        if self.doc.sorting {
+            out.push((icons::spinner(), "Sorting…".into()));
+            return out;
+        }
+        let by_server = d.sort.is_none() && d.server_sort.is_some();
+        if let Some(s) = d.sort.or(d.server_sort) {
+            let name = match (by_server, d.result.columns.get(s.col)) {
+                (false, Some(c)) => c.name.clone(),
+                // Running: the new columns are not here yet.
+                _ => self.doc.server_sort_name.clone().unwrap_or_default(),
+            };
+            let (icon, way) = match s.descending {
+                true => (icons::sort_down(), "descending"),
+                false => (icons::sort_up(), "ascending"),
+            };
+            out.push((
+                icon.text_color(colors::accent()),
+                match by_server {
+                    true => format!("Sorted by the server by {name}, {way}"),
+                    false => format!("Sorted here by {name}, {way}"),
+                },
+            ));
+        }
+        if d.filter.as_ref().is_some_and(|f| !f.is_empty()) {
+            out.push((
+                icons::filter().text_color(colors::accent()),
+                format!(
+                    "{} of {} shown",
+                    fmt_count(d.shown() as u64),
+                    fmt_count(d.result.rows.len() as u64)
+                ),
+            ));
+        }
+        out
+    }
+
+    /// Ctrl+F in the grid, the Filter button: opens the filter row (or puts
+    /// the cursor back in it).
+    pub(crate) fn filter_results(
+        &mut self,
+        _: &FilterResults,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.doc.table.read(cx).delegate().result.columns.is_empty() {
+            self.info(
+                Level::Info,
+                "Run a query first: the filter works on its rows.",
+            );
+            return cx.notify();
+        }
+        self.doc.output_tab = OutputTab::Results;
+        self.show_output = true;
+        if let Some(bar) = &self.doc.filter_bar {
+            bar.input.update(cx, |s, cx| s.focus(window, cx));
+            return cx.notify();
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter the loaded rows…"));
+        let changes = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.apply_filter(cx);
+            }
+        });
+        input.update(cx, |s, cx| s.focus(window, cx));
+        self.doc.filter_bar = Some(FilterBar {
+            input,
+            col: None,
+            op: olv_grid::view::FilterOp::Contains,
+            _changes: changes,
+        });
+        cx.notify();
+    }
+
+    /// The bar's words become the grid's filter.
+    pub(crate) fn apply_filter(&mut self, cx: &mut Context<Self>) {
+        let filter = self
+            .doc
+            .filter_bar
+            .as_ref()
+            .map(|b| olv_grid::view::Filter {
+                col: b.col,
+                op: b.op,
+                text: b.input.read(cx).value().to_string(),
+            });
+        let filter = filter.filter(|f| !f.is_empty());
+        self.doc
+            .table
+            .update(cx, |t, _| t.delegate_mut().filter = filter);
+        self.refresh_view(cx);
+    }
+
+    /// Esc or the clear button: every loaded row again.
+    pub(crate) fn close_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.doc.filter_bar = None;
+        self.apply_filter(cx);
+        self.doc.table.focus_handle(cx).focus(window, cx);
+    }
+
+    fn set_filter_col(&mut self, col: Option<usize>, cx: &mut Context<Self>) {
+        if let Some(b) = &mut self.doc.filter_bar {
+            b.col = col;
+        }
+        self.apply_filter(cx);
+    }
+
+    fn set_filter_op(
+        &mut self,
+        op: olv_grid::view::FilterOp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(b) = &mut self.doc.filter_bar {
+            b.op = op;
+            if op.takes_text() {
+                b.input.update(cx, |s, cx| s.focus(window, cx));
+            }
+        }
+        self.apply_filter(cx);
+    }
+
+    fn render_filter_bar(&self, bar: &FilterBar, cx: &mut Context<Self>) -> AnyElement {
+        let columns: Vec<String> = self
+            .doc
             .table
             .read(cx)
             .delegate()
             .result
-            .value(row, col)
-            .cloned()
+            .columns
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        let col_label = bar
+            .col
+            .and_then(|c| columns.get(c).cloned())
+            .unwrap_or_else(|| "Any column".into());
+        let (now_col, now_op) = (bar.col, bar.op);
+        let ws = cx.entity().downgrade();
+        let ws_op = ws.clone();
+        h_flex()
+            .id("filter-bar")
+            .debug_selector(|| "filter-bar".into())
+            .flex_shrink_0()
+            .h(px(34.))
+            .px_2()
+            .gap_1()
+            .border_b_1()
+            .border_color(colors::border())
+            .child(
+                icons::filter()
+                    .size(px(14.))
+                    .text_color(colors::text_muted()),
+            )
+            .child(
+                button("filter-col")
+                    .debug_selector(|| "filter-col".into())
+                    .outline()
+                    .small()
+                    .label(col_label)
+                    .dropdown_caret(true)
+                    .tooltip("Which column to look in")
+                    .dropdown_menu(move |menu, _, cx| {
+                        let mut menu = crate::menu_state::track_menu(menu, cx)
+                            .min_w(px(MENU_MIN_W))
+                            .max_h(px(360.))
+                            .scrollable(true);
+                        let choices = std::iter::once((None, "Any column".to_owned())).chain(
+                            columns
+                                .iter()
+                                .cloned()
+                                .enumerate()
+                                .map(|(i, n)| (Some(i), n)),
+                        );
+                        for (col, name) in choices {
+                            let ws = ws.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(name).checked(col == now_col).on_click(
+                                    move |_, _, cx| {
+                                        let _ =
+                                            ws.update(cx, |this, cx| this.set_filter_col(col, cx));
+                                    },
+                                ),
+                            );
+                        }
+                        menu
+                    }),
+            )
+            .child(
+                button("filter-op")
+                    .debug_selector(|| "filter-op".into())
+                    .outline()
+                    .small()
+                    .label(now_op.label())
+                    .dropdown_caret(true)
+                    .dropdown_menu(move |menu, _, cx| {
+                        let mut menu =
+                            crate::menu_state::track_menu(menu, cx).min_w(px(MENU_MIN_W));
+                        for op in olv_grid::view::FilterOp::ALL {
+                            let ws = ws_op.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(op.label())
+                                    .checked(op == now_op)
+                                    .on_click(move |_, window, cx| {
+                                        let _ = ws.update(cx, |this, cx| {
+                                            this.set_filter_op(op, window, cx)
+                                        });
+                                    }),
+                            );
+                        }
+                        menu
+                    }),
+            )
+            .child(div().flex_1().min_w_0().when(now_op.takes_text(), |d| {
+                d.child(Input::new(&bar.input).small().cleanable(false))
+            }))
+            .child(
+                button("filter-close")
+                    .debug_selector(|| "filter-close".into())
+                    .ghost()
+                    .small()
+                    .icon(icons::filter_off())
+                    .tooltip("Clear the filter (Esc)")
+                    .on_click(cx.listener(|this, _, window, cx| this.close_filter(window, cx))),
+            )
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    this.close_filter(window, cx);
+                }
+            }))
+            .into_any_element()
+    }
+
+    fn set_view(&mut self, view: Option<Vec<u32>>, cx: &mut Context<Self>) {
+        self.doc.table.update(cx, |t, cx| {
+            t.delegate_mut().view = view.map(std::sync::Arc::new);
+            t.refresh(cx);
+        });
+        cx.notify();
+    }
+
+    // ---- value viewer -----------------------------------------------------------------
+
+    /// A cell by its place on screen (sorted, filtered).
+    fn cell_value(&self, row: usize, col: usize, cx: &App) -> Option<Value> {
+        self.doc.table.read(cx).delegate().value(row, col).cloned()
     }
 
     /// Opens (or moves) the value viewer to a cell, in the mode that suits it.
@@ -2200,16 +2685,7 @@ impl Workspace {
         let Some((r, _)) = self.selected_data_cell(cx) else {
             return self.info(Level::Info, "Select a cell to copy its row.");
         };
-        let Some(row) = self
-            .doc
-            .table
-            .read(cx)
-            .delegate()
-            .result
-            .rows
-            .get(r)
-            .cloned()
-        else {
+        let Some(row) = self.doc.table.read(cx).delegate().row(r).cloned() else {
             return;
         };
         let text = row_tsv(&row);
@@ -2245,7 +2721,8 @@ impl Workspace {
                     .get(c)
                     .map(|x| x.name.clone())
                     .unwrap_or_default(),
-                res.rows.len(),
+                // As shown: after the filter.
+                t.delegate().shown(),
             )
         };
         // Built after this click is handled, so the press does not take the
@@ -2336,14 +2813,13 @@ impl Workspace {
     /// e.g. to paste into an `in (…)` list or a spreadsheet column.
     fn copy_column(&mut self, c: usize, cx: &mut Context<Self>) {
         let (name, text, n) = {
-            let t = self.doc.table.read(cx);
-            let res = &t.delegate().result;
-            let Some(col) = res.columns.get(c) else {
+            let d = self.doc.table.read(cx).delegate();
+            let Some(col) = d.result.columns.get(c) else {
                 return;
             };
-            let lines: Vec<String> = res
-                .rows
-                .iter()
+            // As shown: sorted and filtered here.
+            let lines: Vec<String> = d
+                .shown_rows()
                 .map(|row| match row.get(c) {
                     None | Some(Value::Null) => String::new(),
                     Some(v) => crate::value_view::copy_text(v, crate::value_view::Mode::Text),
@@ -3416,6 +3892,13 @@ impl Workspace {
             t.delegate_mut().reset(Vec::new());
             t.refresh(cx);
         });
+        // New rows: the old filter's words may not fit them.
+        self.doc.filter_bar = None;
+        // A server sort is set again by `sort_on_server` after this.
+        self.doc.server_base = None;
+        self.doc
+            .table
+            .update(cx, |t, _| t.delegate_mut().server_sort = None);
         self.doc.result_tabs.clear();
         self.doc.shown_result = 0;
         self.doc.run_index = 0;
@@ -3550,10 +4033,19 @@ impl Workspace {
                 });
                 self.doc.shown_result = self.doc.result_tabs.len() - 1;
             }
-            RunEvent::Rows(rows) => self.doc.table.update(cx, |t, cx| {
-                t.delegate_mut().push_rows(rows);
-                t.refresh(cx);
-            }),
+            RunEvent::Rows(rows) => {
+                let viewed = self.doc.table.update(cx, |t, cx| {
+                    let d = t.delegate_mut();
+                    d.push_rows(rows);
+                    let viewed = d.sort.is_some() || d.filter.is_some();
+                    t.refresh(cx);
+                    viewed
+                });
+                // A new page joins the sort and the filter.
+                if viewed {
+                    self.refresh_view(cx);
+                }
+            }
             RunEvent::StatementDone { sql, result, wrote } => {
                 let connection = self
                     .active_config()
@@ -8249,6 +8741,31 @@ impl Workspace {
                 )
                 .on_click(cx.listener(|this, _, w, cx| this.show_value(&ShowValue, w, cx)))
         });
+        let filter_btn = (has_rows && self.doc.output_tab == OutputTab::Results).then(|| {
+            button("filter-results")
+                .debug_selector(|| "filter-results".into())
+                .small()
+                .icon(icons::filter())
+                .label("Filter")
+                .when(self.doc.filter_bar.is_some(), |b| b.primary())
+                .when(self.doc.filter_bar.is_none(), |b| b.ghost())
+                .tooltip(format!(
+                    "Show only the loaded rows that match ({}+F in the grid)",
+                    mod_key()
+                ))
+                .on_click(cx.listener(|this, _, w, cx| {
+                    if this.doc.filter_bar.is_some() {
+                        this.close_filter(w, cx)
+                    } else {
+                        this.filter_results(&FilterResults, w, cx)
+                    }
+                }))
+        });
+        let filter_bar = self
+            .doc
+            .filter_bar
+            .as_ref()
+            .map(|b| self.render_filter_bar(b, cx));
         // A preview reads rows; it changed nothing. Say so beside the count.
         let preview_chip = (self.doc.output_tab == OutputTab::Results
             && self.doc.preview_sql.is_some()
@@ -8441,6 +8958,7 @@ impl Workspace {
                 _ => v_flex()
                     .size_full()
                     .children(result_tabs)
+                    .children(filter_bar)
                     .child(
                         h_flex()
                             .flex_1()
@@ -8582,6 +9100,8 @@ impl Workspace {
             }
             RunState::Idle => Vec::new(),
         };
+        let mut footer = footer;
+        footer.extend(self.view_footer(cx));
 
         v_flex()
             .size_full()
@@ -8614,6 +9134,7 @@ impl Workspace {
                         h_flex()
                             .gap_1()
                             .pr_2()
+                            .children(filter_btn)
                             .children(export_btn)
                             .children(value_btn)
                             .child(
@@ -9134,6 +9655,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::open_palette))
             .on_action(cx.listener(Self::show_history_action))
             .on_action(cx.listener(Self::show_value))
+            .on_action(cx.listener(Self::filter_results))
             .on_action(cx.listener(Self::copy_cell))
             .on_action(cx.listener(Self::copy_row))
             .on_action(cx.listener(Self::export_csv))

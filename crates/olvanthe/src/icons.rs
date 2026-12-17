@@ -95,6 +95,10 @@ icons! {
     copy_row => "rows-2",
     copy_column => "columns-3",
     column_name => "heading",
+    sort_up => "arrow-up",
+    sort_down => "arrow-down",
+    filter => "funnel",
+    filter_off => "funnel-x",
 }
 
 #[cfg(test)]

@@ -2,6 +2,9 @@
 //! text for display, column widths and the copy formats.
 
 pub mod export;
+pub mod view;
+
+use std::sync::Arc;
 
 use olv_drivers::{Column, Value};
 
@@ -12,25 +15,27 @@ pub const CELL_DISPLAY_CHARS: usize = 200;
 #[derive(Debug, Default, Clone)]
 pub struct ResultSet {
     pub columns: Vec<Column>,
-    pub rows: Vec<Vec<Value>>,
+    /// Shared, so a sort or a filter can read them off the UI thread; a
+    /// change copies them only while such a job still holds them.
+    pub rows: Arc<Vec<Vec<Value>>>,
 }
 
 impl ResultSet {
     pub fn new(columns: Vec<Column>) -> Self {
         Self {
             columns,
-            rows: Vec::new(),
+            rows: Arc::new(Vec::new()),
         }
     }
 
     pub fn clear(&mut self) {
         self.columns.clear();
-        self.rows.clear();
+        self.rows = Arc::new(Vec::new());
     }
 
     pub fn push_rows(&mut self, rows: Vec<Vec<Value>>) {
         let first = self.rows.is_empty();
-        self.rows.extend(rows);
+        Arc::make_mut(&mut self.rows).extend(rows);
         if first {
             self.infer_numeric();
         }

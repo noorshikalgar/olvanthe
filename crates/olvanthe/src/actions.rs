@@ -31,6 +31,7 @@ actions!(
         CancelDanger,
         ShowHistory,
         ShowValue,
+        FilterResults,
         CopyCell,
         CopyRow,
         ExportCsv,
@@ -130,6 +131,7 @@ pub fn bind_keys(cx: &mut App) {
         cx.bind_keys([
             KeyBinding::new(m!("c"), CopyCell, ctx),
             KeyBinding::new(m!("shift-c"), CopyRow, ctx),
+            KeyBinding::new(m!("f"), FilterResults, ctx),
         ]);
     }
 

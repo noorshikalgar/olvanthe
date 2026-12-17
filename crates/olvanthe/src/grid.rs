@@ -1,16 +1,24 @@
 //! The results grid: a virtual table over [`olv_grid::ResultSet`].
 
+use gpui_kit::component::h_flex;
 use gpui_kit::component::table::{Column, TableDelegate, TableState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
+use std::sync::Arc;
+
 use olv_drivers::Value;
+use olv_grid::view::{Filter, Sort};
 use olv_grid::ResultSet;
 
 use crate::colors;
 use crate::colors::type_scale as ts;
+use crate::icons;
 
 /// Asks for the next page when the grid is scrolled near its end.
 pub type LoadMore = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// A click on a column's header (data column): the workspace sorts.
+pub type OnSort = std::rc::Rc<dyn Fn(usize, &mut Window, &mut App)>;
 
 #[derive(Default)]
 pub struct ResultDelegate {
@@ -19,6 +27,17 @@ pub struct ResultDelegate {
     /// More rows wait on the server: scrolling near the end loads them.
     pub has_more: bool,
     pub on_load_more: Option<LoadMore>,
+    pub on_sort: Option<OnSort>,
+    /// Sorted here, by this column.
+    pub sort: Option<Sort>,
+    /// The rows came sorted from the server (the query ran again with
+    /// ORDER BY). Kept by `reset`: the workspace sets and clears it.
+    pub server_sort: Option<Sort>,
+    /// Only rows that match, here.
+    pub filter: Option<Filter>,
+    /// The rows shown, in order (row numbers into `result.rows`), while
+    /// sorted or filtered; `None` = all, as the server sent them.
+    pub view: Option<Arc<Vec<u32>>>,
 }
 
 /// The grid's first column is the row number; data column `c` is grid
@@ -56,22 +75,66 @@ impl ResultDelegate {
         self.result = ResultSet::new(columns);
         self.widths.clear();
         self.has_more = false;
+        self.clear_view();
     }
 
     /// Takes the result out (for another result tab), leaving it empty.
     pub fn take(&mut self) -> ResultSet {
         self.widths.clear();
         self.has_more = false;
+        self.clear_view();
         std::mem::take(&mut self.result)
     }
 
     /// Shows a finished result again, sized from its first rows.
     pub fn load(&mut self, result: ResultSet) {
         self.has_more = false;
+        self.clear_view();
         self.result = result;
         self.widths = (0..self.result.columns.len())
             .map(|c| self.result.column_width(c, MONO_ADVANCE))
             .collect();
+    }
+
+    /// Back to every row in the server's order.
+    pub fn clear_view(&mut self) {
+        self.sort = None;
+        self.filter = None;
+        self.view = None;
+    }
+
+    /// Rows on screen (after the filter).
+    pub fn shown(&self) -> usize {
+        match &self.view {
+            Some(v) => v.len(),
+            None => self.result.rows.len(),
+        }
+    }
+
+    /// The row in `result.rows` behind a row on screen.
+    pub fn data_row(&self, shown: usize) -> Option<usize> {
+        match &self.view {
+            Some(v) => v.get(shown).map(|&i| i as usize),
+            None => (shown < self.result.rows.len()).then_some(shown),
+        }
+    }
+
+    /// A cell by its place on screen.
+    pub fn value(&self, shown: usize, col: usize) -> Option<&Value> {
+        self.result.value(self.data_row(shown)?, col)
+    }
+
+    /// A row by its place on screen.
+    pub fn row(&self, shown: usize) -> Option<&Vec<Value>> {
+        self.result.rows.get(self.data_row(shown)?)
+    }
+
+    /// The rows on screen, in order.
+    pub fn shown_rows(&self) -> Box<dyn Iterator<Item = &Vec<Value>> + '_> {
+        match &self.view {
+            Some(v) => Box::new(v.iter().filter_map(|&i| self.result.rows.get(i as usize))),
+            None => Box::new(self.result.rows.iter()),
+        }
     }
 
     pub fn push_rows(&mut self, rows: Vec<Vec<Value>>) {
@@ -143,14 +206,14 @@ impl TableDelegate for ResultDelegate {
     }
 
     fn rows_count(&self, _: &App) -> usize {
-        self.result.rows.len()
+        self.shown()
     }
 
     fn column(&self, col_ix: usize, _: &App) -> Column {
         let Some(col_ix) = data_col(col_ix) else {
             // Row numbers: pinned, not part of the selection.
             return Column::new("row-number", "#")
-                .width(px(number_width(self.result.rows.len())))
+                .width(px(number_width(self.shown())))
                 .fixed_left()
                 .text_right()
                 .resizable(false)
@@ -192,11 +255,9 @@ impl TableDelegate for ResultDelegate {
                 .into_any_element();
         };
         let numeric = self.result.columns.get(col_ix).is_some_and(|c| c.numeric);
-        let is_null = self
-            .result
-            .value(row_ix, col_ix)
-            .is_some_and(Value::is_null);
-        let text = self.result.cell_text(row_ix, col_ix);
+        let value = self.value(row_ix, col_ix);
+        let is_null = value.is_some_and(Value::is_null);
+        let text = value.map(olv_grid::display_text).unwrap_or_default();
         div()
             .debug_selector(move || format!("cell-{row_ix}-{col_ix}"))
             .w_full()
@@ -230,16 +291,45 @@ impl TableDelegate for ResultDelegate {
                 .into_any_element();
         };
         let c = &self.result.columns[col_ix];
-        div()
-            .w_full()
+        let sorted = self.sort.or(self.server_sort).filter(|s| s.col == col_ix);
+        let on_sort = self.on_sort.clone();
+        let name = div()
+            .min_w_0()
             .overflow_hidden()
             .text_ellipsis()
             .whitespace_nowrap()
+            .child(c.name.clone());
+        // The whole header sorts: ascending, descending, then as sent.
+        h_flex()
+            .id(("sort-col", col_ix))
+            .debug_selector(move || format!("th-{col_ix}"))
+            .w_full()
+            .gap_1()
             .text_size(px(ts::SMALL))
             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
             .text_color(colors::text_soft())
-            .when(c.numeric, |d| d.text_right().pr_1())
-            .child(c.name.clone())
+            .when(c.numeric, |d| d.justify_end().pr_1())
+            .when(on_sort.is_some(), |d| d.cursor_pointer())
+            .child(name)
+            .when_some(sorted, |d, s| {
+                let icon = match s.descending {
+                    true => icons::sort_down(),
+                    false => icons::sort_up(),
+                };
+                d.child(
+                    div()
+                        .debug_selector(move || format!("sorted-{col_ix}"))
+                        .flex_shrink_0()
+                        .text_color(colors::accent())
+                        .child(icon.size(px(12.))),
+                )
+            })
+            .on_click(move |_, window, cx| {
+                if let Some(f) = &on_sort {
+                    cx.stop_propagation();
+                    f(col_ix, window, cx);
+                }
+            })
             .into_any_element()
     }
 
@@ -268,9 +358,34 @@ impl TableDelegate for ResultDelegate {
         Some(px(chars as f32 * MONO_ADVANCE))
     }
 
+    /// No rows: a filter that matches none says so in words.
+    fn render_empty(
+        &mut self,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> impl IntoElement {
+        let filtered = !self.result.rows.is_empty() && self.view.is_some();
+        h_flex()
+            .size_full()
+            .justify_center()
+            .gap_2()
+            .text_size(px(ts::BODY))
+            .text_color(colors::text_muted())
+            .when(filtered, |d| {
+                d.debug_selector(|| "no-match".into())
+                    .child(icons::filter_off().size(px(16.)))
+                    .child("No loaded row matches the filter.")
+            })
+            .into_any_element()
+    }
+
     fn cell_label(&self, row_ix: usize, col_ix: usize, _: &App) -> Option<SharedString> {
         Some(match data_col(col_ix) {
-            Some(c) => self.result.cell_text(row_ix, c).into(),
+            Some(c) => self
+                .value(row_ix, c)
+                .map(olv_grid::display_text)
+                .unwrap_or_default()
+                .into(),
             None => format!("row {}", row_ix + 1).into(),
         })
     }

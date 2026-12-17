@@ -222,7 +222,8 @@ fn export_rows(
         &dest,
         format,
         rows.0.columns.clone(),
-        rows.0.rows.clone(),
+        std::sync::Arc::new(rows.0.rows.clone()),
+        None,
         &olv_grid::export::Progress::default(),
     )
     .map_err(|e| format!("cannot write {}: {e}", dest.display()))?;

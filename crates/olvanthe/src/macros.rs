@@ -1728,7 +1728,7 @@ impl Workspace {
         self.doc.title = title;
         let set = olv_grid::ResultSet {
             columns: rows.0.columns.clone(),
-            rows: rows.0.rows.clone(),
+            rows: std::sync::Arc::new(rows.0.rows.clone()),
         };
         let n = set.rows.len() as u64;
         self.doc.table.update(cx, |t, cx| {

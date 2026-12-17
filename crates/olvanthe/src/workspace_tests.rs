@@ -6553,3 +6553,294 @@ fn a_key_passphrase_goes_to_the_keychain(cx: &mut TestAppContext) {
     assert_eq!(secrets.get(pp_id).unwrap(), None);
     let _ = std::fs::remove_file(&enc);
 }
+
+/// The column's values as shown, top to bottom.
+fn shown_column(f: &Fixture, col: usize) -> Vec<String> {
+    f.ws.read_with(&f.cx, |w, cx| {
+        let d = w.doc.table.read(cx).delegate();
+        (0..d.shown())
+            .map(|r| d.value(r, col).map(|v| v.to_string()).unwrap_or_default())
+            .collect()
+    })
+}
+
+fn footer_words(f: &Fixture) -> Vec<String> {
+    f.ws.read_with(&f.cx, |w, cx| {
+        w.view_footer(cx).into_iter().map(|(_, s)| s).collect()
+    })
+}
+
+/// A header click sorts the rows here: ascending, descending, then back
+/// to the server's order. Numbers by value, NULLs last both ways; the
+/// arrow and the footer say so; copy takes the row as shown.
+#[gpui::test]
+fn clicking_a_header_sorts_the_rows(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    wait(&mut f, "connected", |w| {
+        matches!(w.doc.conn, ConnState::Connected { .. })
+    });
+    set_sql(
+        &mut f,
+        "select column1 as n, column2 as name from (values (10, 'b'), (2, null), (9.5, 'A'), (null, 'c'));",
+    );
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "rows", finished);
+    assert_eq!(shown_column(&f, 0), ["10", "2", "9.5", "NULL"]);
+    assert!(!on_screen(&mut f, "sorted-0"));
+
+    click(&mut f, "th-0");
+    assert_eq!(shown_column(&f, 0), ["2", "9.5", "10", "NULL"]);
+    assert!(on_screen(&mut f, "sorted-0"), "the arrow shows");
+    assert_eq!(footer_words(&f), ["Sorted here by n, ascending"]);
+
+    click(&mut f, "th-0");
+    assert_eq!(shown_column(&f, 0), ["10", "9.5", "2", "NULL"]);
+    assert_eq!(footer_words(&f), ["Sorted here by n, descending"]);
+
+    // Copy follows what is on screen.
+    f.cx.update(|_, cx| {
+        f.ws.update(cx, |w, cx| {
+            w.doc.table.update(cx, |t, cx| {
+                t.set_selected_cell(1, crate::grid::grid_col(1), cx)
+            })
+        })
+    });
+    f.cx.simulate_keystrokes("ctrl-shift-c");
+    let copied =
+        f.cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
+    assert_eq!(copied.as_deref(), Some("9.5\tA"));
+
+    click(&mut f, "th-0");
+    assert_eq!(shown_column(&f, 0), ["10", "2", "9.5", "NULL"], "as sent");
+    assert!(!on_screen(&mut f, "sorted-0"));
+    assert!(footer_words(&f).is_empty());
+
+    // Text ignores case; another column takes the sort over.
+    click(&mut f, "th-1");
+    assert_eq!(shown_column(&f, 1), ["A", "b", "c", "NULL"]);
+    assert!(on_screen(&mut f, "sorted-1") && !on_screen(&mut f, "sorted-0"));
+
+    // A new run starts unsorted.
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "rows", finished);
+    assert_eq!(shown_column(&f, 0), ["10", "2", "9.5", "NULL"]);
+    assert!(footer_words(&f).is_empty());
+}
+
+/// Many rows sort off the UI thread: the footer says "Sorting…" until the
+/// rows are in order.
+#[gpui::test]
+fn a_big_sort_runs_in_the_background(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    wait(&mut f, "connected", |w| {
+        matches!(w.doc.conn, ConnState::Connected { .. })
+    });
+    // Bigger than the result, so all of it is loaded (no "more rows").
+    f.ws.update(&mut f.cx, |w, _| w.page_rows = 40_000);
+    set_sql(
+        &mut f,
+        "with recursive n(x) as (select 1 union all select x + 1 from n where x < 30000) select x from n;",
+    );
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "rows", finished);
+    assert_eq!(rows(&f), 30_000);
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.sort_column(0, window, cx)));
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.sort_column(0, window, cx)));
+    assert!(
+        f.ws.read_with(&f.cx, |w, _| w.doc.sorting),
+        "off the UI thread"
+    );
+    assert_eq!(footer_words(&f), ["Sorting…"]);
+    wait(&mut f, "sorted", |w| !w.doc.sorting);
+    let top = shown_column(&f, 0);
+    assert_eq!(
+        &top[..3],
+        ["30000", "29999", "29998"],
+        "only the last sort counts"
+    );
+    assert_eq!(footer_words(&f), ["Sorted here by x, descending"]);
+}
+
+/// The filter row: Ctrl+F in the grid opens it with the cursor in it;
+/// typing keeps the loaded rows that match (any column, ignoring case);
+/// a column and "is NULL" narrow it; no match says so; Esc brings every
+/// row back. With a sort, both apply.
+#[gpui::test]
+fn the_filter_row_keeps_matching_rows(cx: &mut TestAppContext) {
+    use olv_grid::view::FilterOp;
+    let mut f = setup(cx, Environment::Local);
+    wait(&mut f, "connected", |w| {
+        matches!(w.doc.conn, ConnState::Connected { .. })
+    });
+    set_sql(
+        &mut f,
+        "select column1 as id, column2 as name from (values (1, 'Alice Smith'), (2, null), (10, 'bob'), (11, 'Smithers'));",
+    );
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "rows", finished);
+    assert!(!on_screen(&mut f, "filter-bar"));
+    assert!(on_screen(&mut f, "filter-results"), "the Filter button");
+
+    // Ctrl+F from the grid.
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| {
+        let focus = gpui_kit::Focusable::focus_handle(&ws.read(cx).doc.table, cx);
+        focus.focus(window, cx);
+    });
+    f.cx.simulate_keystrokes("ctrl-f");
+    assert!(on_screen(&mut f, "filter-bar"));
+    f.cx.simulate_input("SMITH");
+    f.cx.run_until_parked();
+    assert_eq!(shown_column(&f, 0), ["1", "11"]);
+    assert_eq!(footer_words(&f), ["2 of 4 shown"]);
+
+    // Sorted too: both apply.
+    click(&mut f, "th-0");
+    click(&mut f, "th-0");
+    assert_eq!(shown_column(&f, 0), ["11", "1"]);
+    click(&mut f, "th-0");
+
+    // One column: "1" in the id column only.
+    let input = f.ws.read_with(&f.cx, |w, _| {
+        w.doc.filter_bar.as_ref().unwrap().input.clone()
+    });
+    f.cx.update(|window, cx| input.update(cx, |s, cx| s.set_value("1".to_owned(), window, cx)));
+    f.cx.update(|_, cx| ws.update(cx, |w, cx| w.set_filter_col(Some(0), cx)));
+    assert_eq!(shown_column(&f, 0), ["1", "10", "11"]);
+    f.cx.update(|window, cx| {
+        ws.update(cx, |w, cx| {
+            w.set_filter_col(Some(1), cx);
+            w.set_filter_op(FilterOp::IsNull, window, cx)
+        })
+    });
+    assert_eq!(shown_column(&f, 0), ["2"]);
+
+    // Nothing matches: the grid says so.
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.set_filter_op(FilterOp::Equals, window, cx)));
+    f.cx.update(|window, cx| {
+        input.update(cx, |s, cx| s.set_value("nobody".to_owned(), window, cx))
+    });
+    f.cx.update(|_, cx| ws.update(cx, |w, cx| w.apply_filter(cx)));
+    assert!(shown_column(&f, 0).is_empty());
+    assert!(on_screen(&mut f, "no-match"));
+    assert_eq!(footer_words(&f), ["0 of 4 shown"]);
+
+    // Esc: the row closes, every row is back.
+    f.cx.update(|window, cx| input.update(cx, |s, cx| s.focus(window, cx)));
+    f.cx.simulate_keystrokes("escape");
+    assert!(!on_screen(&mut f, "filter-bar"));
+    assert_eq!(shown_column(&f, 0), ["1", "2", "10", "11"]);
+    assert!(footer_words(&f).is_empty());
+
+    // The button opens it; a new run closes it.
+    click(&mut f, "filter-results");
+    assert!(on_screen(&mut f, "filter-bar"));
+    set_sql(&mut f, "select 1 as x;");
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "rows", finished);
+    assert!(!on_screen(&mut f, "filter-bar"));
+}
+
+/// More rows wait on the server: a header click asks. "Here" sorts the
+/// loaded page; "on the server" runs the query again with ORDER BY (by
+/// position) and the arrow and footer say the server sorted it; the third
+/// click can run it again without the sort.
+#[gpui::test]
+fn a_partial_result_can_sort_on_the_server(cx: &mut TestAppContext) {
+    use olv_grid::view::Sort;
+    let mut f = setup(cx, Environment::Local);
+    wait(&mut f, "connected", |w| {
+        matches!(w.doc.conn, ConnState::Connected { .. })
+    });
+    let query = "with recursive n(x) as (select 1 union all select x + 1 from n where x < 1200) select x, 'r' || x as label from n;";
+    set_sql(&mut f, query);
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "first page", finished);
+    assert_eq!(rows(&f), 500);
+    assert!(f.ws.read_with(&f.cx, |w, _| w.result_is_partial()));
+
+    click(&mut f, "th-0");
+    assert!(
+        f.ws.read_with(&f.cx, |w, _| w.cell_menu.is_some()),
+        "asks: here or on the server"
+    );
+    let ws = f.ws.clone();
+    // Here: only the loaded 500.
+    f.cx.update(|_, cx| {
+        ws.update(cx, |w, cx| {
+            w.cell_menu = None;
+            w.sort_here(
+                Some(Sort {
+                    col: 0,
+                    descending: true,
+                }),
+                cx,
+            )
+        })
+    });
+    assert_eq!(shown_column(&f, 0)[0], "500");
+    f.cx.update(|_, cx| ws.update(cx, |w, cx| w.sort_here(None, cx)));
+
+    // On the server: all 1,200, sorted there.
+    f.cx.update(|window, cx| {
+        ws.update(cx, |w, cx| {
+            w.sort_on_server(
+                Some(Sort {
+                    col: 0,
+                    descending: true,
+                }),
+                window,
+                cx,
+            )
+        })
+    });
+    // Named while it runs, before the new columns come.
+    assert_eq!(footer_words(&f), ["Sorted by the server by x, descending"]);
+    wait(&mut f, "sorted run", finished);
+    assert_eq!(&shown_column(&f, 0)[..2], ["1200", "1199"]);
+    assert!(
+        on_screen(&mut f, "sorted-0"),
+        "the arrow shows the server's sort"
+    );
+    assert_eq!(footer_words(&f), ["Sorted by the server by x, descending"]);
+    let sql =
+        f.ws.read_with(&f.cx, |w, _| w.doc.result_sql.clone().unwrap());
+    assert!(sql.ends_with("olv_sorted\norder by 1 desc"), "{sql}");
+
+    // Another column on the server: wraps the user's query, not the last one.
+    f.cx.update(|window, cx| {
+        ws.update(cx, |w, cx| {
+            w.sort_on_server(
+                Some(Sort {
+                    col: 1,
+                    descending: false,
+                }),
+                window,
+                cx,
+            )
+        })
+    });
+    wait(&mut f, "sorted run", finished);
+    assert_eq!(
+        &shown_column(&f, 1)[..3],
+        ["r1", "r10", "r100"],
+        "text order"
+    );
+    let sql =
+        f.ws.read_with(&f.cx, |w, _| w.doc.result_sql.clone().unwrap());
+    assert_eq!(sql.matches("olv_sorted").count(), 1, "{sql}");
+
+    // Back to the query as written.
+    click(&mut f, "th-1");
+    click(&mut f, "th-1");
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.sort_on_server(None, window, cx)));
+    wait(&mut f, "plain run", finished);
+    assert_eq!(&shown_column(&f, 0)[..2], ["1", "2"]);
+    assert!(!on_screen(&mut f, "sorted-1"));
+    assert!(footer_words(&f).is_empty());
+    assert_eq!(
+        f.ws.read_with(&f.cx, |w, _| w.doc.result_sql.clone().unwrap()),
+        query.trim_end_matches(';')
+    );
+}
