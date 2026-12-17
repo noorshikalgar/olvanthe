@@ -122,6 +122,14 @@ pub enum SshAuth {
     Agent,
 }
 
+/// `localhost`, `127.0.0.1`, `::1`: a server on this PC.
+pub fn is_loopback(host: &str) -> bool {
+    let h = host.trim_start_matches('[').trim_end_matches(']');
+    h.eq_ignore_ascii_case("localhost")
+        || h.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// How a database connection uses TLS. The names follow PostgreSQL's
 /// `sslmode`; MySQL's `ssl-mode` values map onto the same five.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -157,6 +165,18 @@ impl TlsMode {
             TlsMode::Require => "Require",
             TlsMode::VerifyCa => "Verify CA",
             TlsMode::VerifyFull => "Verify full",
+        }
+    }
+
+    /// [`explain`](Self::explain), in `engine`'s own terms.
+    pub fn explain_for(self, engine: Engine) -> &'static str {
+        match (engine, self) {
+            // SQL Server encrypts the sign-in whatever the setting.
+            (Engine::SqlServer, TlsMode::Off) => {
+                "Only the sign-in is encrypted, not the data. Only for servers on this PC or a \
+                 trusted network."
+            }
+            _ => self.explain(),
         }
     }
 
@@ -297,9 +317,20 @@ impl ConnectionConfig {
         c
     }
 
-    /// The TLS settings in force ([`TlsMode::Prefer`] when none are saved).
+    /// The TLS settings in force. None saved: [`TlsMode::Prefer`]; for SQL
+    /// Server what it did before it had a Security row (encrypted always,
+    /// the certificate checked unless the server is on this PC).
     pub fn tls(&self) -> TlsSettings {
-        self.tls.clone().unwrap_or_default()
+        self.tls.clone().unwrap_or_else(|| TlsSettings {
+            mode: match self.engine {
+                Engine::SqlServer if is_loopback(self.host.as_deref().unwrap_or("localhost")) => {
+                    TlsMode::Require
+                }
+                Engine::SqlServer => TlsMode::VerifyFull,
+                _ => TlsMode::Prefer,
+            },
+            ..Default::default()
+        })
     }
 
     /// The name the server's certificate must carry.

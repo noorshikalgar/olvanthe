@@ -172,16 +172,7 @@ pub fn command_for(
             if let Some(db) = &config.database {
                 args.extend(["-d".to_owned(), db.clone()]);
             }
-            // As the SQL tabs do: a local or tunnelled server's certificate
-            // is trusted as it is; any other must be one this PC trusts.
-            let local = host.eq_ignore_ascii_case("localhost")
-                || host
-                    .trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback());
-            if local {
-                args.push("-C".to_owned());
-            }
+            args.extend(sqlcmd_tls_args(config));
             let mut opts = SpawnOptions::new(sqlcmd.to_string_lossy(), args);
             if let Some(p) = password {
                 opts.env.insert("SQLCMDPASSWORD".into(), p.to_owned());
@@ -223,6 +214,26 @@ fn is_file(p: &Path) -> bool {
 /// name, so Verify full becomes Verify CA there (the CA is still checked).
 /// MariaDB's client has no CA-only check: both verify modes check the CA
 /// and the name there, stricter rather than silently weaker.
+fn sqlcmd_tls_args(config: &ConnectionConfig) -> Vec<String> {
+    let tls = config.tls();
+    let mut args = match tls.mode {
+        // Optional: only the sign-in is encrypted, as in the SQL tabs.
+        TlsMode::Off => vec!["-No", "-C"],
+        TlsMode::Prefer | TlsMode::Require => vec!["-Nm", "-C"],
+        // sqlcmd takes no CA file and has no CA-only check: both check the
+        // CA (this PC's) and the name, stricter rather than weaker.
+        TlsMode::VerifyCa | TlsMode::VerifyFull => vec!["-Nm"],
+    }
+    .into_iter()
+    .map(str::to_owned)
+    .collect::<Vec<_>>();
+    if let (true, Some(name)) = (tls.mode.checks_ca(), &config.tls_name) {
+        // Through a tunnel: the certificate names the real host.
+        args.extend(["-F".to_owned(), name.clone()]);
+    }
+    args
+}
+
 fn mysql_tls_args(config: &ConnectionConfig, mariadb: bool) -> Vec<String> {
     let tls = config.tls();
     let tunnelled = config.tls_name.is_some();
@@ -387,6 +398,31 @@ mod tests {
     }
 
     #[test]
+    fn tls_settings_reach_sqlcmd() {
+        let mut c = ConnectionConfig::new("ms", Engine::SqlServer);
+        // Saved before the Security row: as the SQL tabs do.
+        c.host = Some("localhost".into());
+        assert_eq!(sqlcmd_tls_args(&c), ["-Nm", "-C"]);
+        c.host = Some("db.example.com".into());
+        assert_eq!(sqlcmd_tls_args(&c), ["-Nm"]);
+        let mode = |c: &mut ConnectionConfig, mode| {
+            c.tls = Some(olv_core::TlsSettings {
+                mode,
+                ..Default::default()
+            })
+        };
+        mode(&mut c, TlsMode::Off);
+        assert_eq!(sqlcmd_tls_args(&c), ["-No", "-C"]);
+        mode(&mut c, TlsMode::Require);
+        assert_eq!(sqlcmd_tls_args(&c), ["-Nm", "-C"]);
+        // Through a tunnel the real name is checked.
+        mode(&mut c, TlsMode::VerifyCa);
+        c.host = Some("127.0.0.1".into());
+        c.tls_name = Some("db.example.com".into());
+        assert_eq!(sqlcmd_tls_args(&c), ["-Nm", "-F", "db.example.com"]);
+    }
+
+    #[test]
     fn tls_settings_reach_the_mysql_client() {
         let mut c = ConnectionConfig::new("shop", Engine::Mysql);
         c.host = Some("db.example.com".into());
@@ -503,7 +539,16 @@ mod tests {
         assert!(opts.args.iter().all(|a| !a.contains("s3cret")));
         assert_eq!(
             opts.args,
-            ["-S", "tcp:127.0.0.1,51433", "-U", "sa", "-d", "erp", "-C"]
+            [
+                "-S",
+                "tcp:127.0.0.1,51433",
+                "-U",
+                "sa",
+                "-d",
+                "erp",
+                "-Nm",
+                "-C"
+            ]
         );
         // A remote server's certificate is checked.
         c.host = Some("sql.corp.example".into());

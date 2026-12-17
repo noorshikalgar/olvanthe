@@ -1,12 +1,12 @@
 //! TLS set-up shared by the drivers: which certificates to trust, the CA
-//! and client files, and plain words for what went wrong. PostgreSQL and
-//! ClickHouse use the rustls config built here; MySQL's driver builds its
-//! own from the bytes in [`TlsFiles`].
+//! and client files, and plain words for what went wrong. PostgreSQL,
+//! SQL Server and ClickHouse use the rustls config built here; MySQL's
+//! driver builds its own from the bytes in [`TlsFiles`].
 
 use std::error::Error as StdError;
 use std::io;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use olv_core::{ConnectionConfig, TlsMode, TlsSettings};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -80,6 +80,36 @@ fn expand(path: &str) -> PathBuf {
 }
 
 pub(crate) fn client_config(tls: &TlsSettings) -> Result<ClientConfig, DriverError> {
+    build(tls, false, |v| v)
+}
+
+/// Why the last certificate was refused, kept by [`recording_config`].
+pub(crate) type Refusal = Arc<Mutex<Option<rustls::Error>>>;
+
+/// [`client_config`] for a driver whose errors lose rustls's own error
+/// (tiberius turns it into text): the refusal is kept on the side.
+/// `old_certs`: when the certificate is not checked, an X.509 v1 one is
+/// taken too (SQL Server makes one itself when none is set up).
+pub(crate) fn recording_config(
+    tls: &TlsSettings,
+    old_certs: bool,
+) -> Result<(ClientConfig, Refusal), DriverError> {
+    let refusal = Refusal::default();
+    let kept = refusal.clone();
+    let config = build(tls, old_certs, move |inner| {
+        Arc::new(Recorder {
+            inner,
+            refusal: kept.clone(),
+        })
+    })?;
+    Ok((config, refusal))
+}
+
+fn build(
+    tls: &TlsSettings,
+    old_certs: bool,
+    wrap: impl Fn(Arc<dyn ServerCertVerifier>) -> Arc<dyn ServerCertVerifier>,
+) -> Result<ClientConfig, DriverError> {
     let provider = ring();
     let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
@@ -100,11 +130,17 @@ pub(crate) fn client_config(tls: &TlsSettings) -> Result<ClientConfig, DriverErr
         };
         builder
             .dangerous()
-            .with_custom_certificate_verifier(verifier)
+            .with_custom_certificate_verifier(wrap(verifier))
     } else {
+        let any = AnyCertificate(provider);
+        let verifier: Arc<dyn ServerCertVerifier> = if old_certs {
+            Arc::new(OldCertsToo(any))
+        } else {
+            Arc::new(any)
+        };
         builder
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider)))
+            .with_custom_certificate_verifier(wrap(verifier))
     };
     match (nonempty(&tls.cert_file), nonempty(&tls.key_file)) {
         (None, None) => Ok(builder.with_no_client_auth()),
@@ -323,6 +359,12 @@ impl Explain {
                         .into()
                 }
                 C::Revoked => "the server's certificate has been revoked".into(),
+                _ if is_old_cert(err) => {
+                    "the server's certificate is an old X.509 v1 one (SQL Server makes one \
+                     itself when none is set up), which cannot be checked. Give the server a \
+                     proper certificate, or use Require to encrypt without checking"
+                        .into()
+                }
                 other => format!("the server's certificate is not valid ({other:?})"),
             },
             rustls::Error::AlertReceived(a) => match (a, &self.cert_file) {
@@ -416,6 +458,114 @@ impl ServerCertVerifier for AnyCertificate {
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+/// rustls (webpki) cannot read an X.509 v1 certificate.
+fn is_old_cert(e: &rustls::Error) -> bool {
+    matches!(e, rustls::Error::InvalidCertificate(CertificateError::Other(o))
+        if format!("{o:?}").contains("UnsupportedCertVersion"))
+}
+
+/// [`AnyCertificate`] that also takes an X.509 v1 certificate. Its
+/// handshake signature cannot be checked, which proves nothing anyway when
+/// the certificate itself is not checked.
+#[derive(Debug)]
+struct OldCertsToo(AnyCertificate);
+
+impl ServerCertVerifier for OldCertsToo {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        self.0
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp, now)
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        match self.0.verify_tls12_signature(message, cert, dss) {
+            Err(e) if is_old_cert(&e) => Ok(HandshakeSignatureValid::assertion()),
+            r => r,
+        }
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        match self.0.verify_tls13_signature(message, cert, dss) {
+            Err(e) if is_old_cert(&e) => Ok(HandshakeSignatureValid::assertion()),
+            r => r,
+        }
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.0.supported_verify_schemes()
+    }
+}
+
+/// Passes everything to `inner`, keeping why a certificate was refused.
+#[derive(Debug)]
+struct Recorder {
+    inner: Arc<dyn ServerCertVerifier>,
+    refusal: Refusal,
+}
+
+impl ServerCertVerifier for Recorder {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let r = self
+            .inner
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp, now);
+        if let Err(e) = &r {
+            if let Ok(mut slot) = self.refusal.lock() {
+                *slot = Some(e.clone());
+            }
+        }
+        r
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+
+    fn root_hint_subjects(&self) -> Option<&[rustls::DistinguishedName]> {
+        self.inner.root_hint_subjects()
     }
 }
 

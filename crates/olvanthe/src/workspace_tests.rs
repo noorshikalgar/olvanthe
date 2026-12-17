@@ -3088,6 +3088,44 @@ fn prod_checks_certificates_unless_the_user_chose(cx: &mut TestAppContext) {
     assert!(on_screen(&mut f, "tls-require"));
 }
 
+/// SQL Server has a Security row now: no client certificate fields (it
+/// signs in by password), Off says the sign-in stays encrypted, and a
+/// connection saved before the row shows what it did then.
+#[gpui::test]
+fn sql_server_has_a_security_row(cx: &mut TestAppContext) {
+    use olv_core::{Engine, TlsMode};
+    let mut f = setup(cx, Environment::Local);
+    f.cx.simulate_keystrokes("ctrl-n");
+    f.cx.run_until_parked();
+    click(&mut f, "eng-mssql");
+    assert!(on_screen(&mut f, "tls-verify-ca"));
+    click(&mut f, "tls-require");
+    assert!(!on_screen(&mut f, "tls-files"), "no client certificate");
+    click(&mut f, "tls-off");
+    f.ws.read_with(&f.cx, |w, _| {
+        let form = w.form.as_ref().unwrap();
+        assert!(TlsMode::Off
+            .explain_for(form.engine)
+            .starts_with("Only the sign-in is encrypted"));
+    });
+    click(&mut f, "form-cancel");
+    // Saved before the row: Require on this PC, Verify full elsewhere.
+    for (host, want) in [
+        ("localhost", TlsMode::Require),
+        ("db.corp", TlsMode::VerifyFull),
+    ] {
+        let mut ms = ConnectionConfig::new("ms", Engine::SqlServer);
+        ms.host = Some(host.into());
+        let id = ms.id;
+        f.ws.update(&mut f.cx, |w, _| w.store.upsert(ms).unwrap());
+        let ws = f.ws.clone();
+        f.cx.update(|window, cx| ws.update(cx, |w, cx| w.edit_connection(id, window, cx)));
+        f.cx.run_until_parked();
+        assert_eq!(form_tls(&f), want, "{host}");
+        click(&mut f, "form-cancel");
+    }
+}
+
 /// File mistakes are said in the dialog, before any connect.
 #[gpui::test]
 fn the_dialog_checks_the_tls_files(cx: &mut TestAppContext) {

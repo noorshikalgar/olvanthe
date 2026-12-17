@@ -5,10 +5,10 @@
 //! parameterised path, would scope them to one call.) A batch may hold
 //! several statements with no `;` between them; the first result is shown.
 //!
-//! The connection is always encrypted. A server on this machine, or one
-//! reached through an SSH tunnel (which arrives on 127.0.0.1), is trusted
-//! as it is: its certificate names the real host, or is self-signed. Any
-//! other server must present a certificate this PC trusts.
+//! Security follows the connection's TLS mode, checked by the shared
+//! rustls set-up (`crate::tls`) through a hook in the vendored tiberius.
+//! Off still encrypts the sign-in (SQL Server always does). Saved before
+//! the Security row: Require on this PC, Verify full elsewhere.
 //!
 //! SQL Server has no read-only session, so read-only connections refuse
 //! statements that change data here, before they are sent.
@@ -18,13 +18,13 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures::TryStreamExt;
-use olv_core::ConnectionConfig;
+use olv_core::{ConnectionConfig, TlsMode};
 use tiberius::{AuthMethod, Client, ColumnData, ColumnType, Config, EncryptionLevel, QueryItem};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
-use crate::{is_loopback, Transport};
+use crate::Transport;
 use crate::{
     pageable, CancelHandle, Capabilities, CheckInfo, Column, ColumnInfo, ColumnRef, DriverError,
     ErrorKind, ForeignKey, IndexInfo, NamespaceKind, Namespaces, ResultSink, Role, Session,
@@ -49,8 +49,7 @@ pub struct MsSqlSession {
     paged: Option<Paged>,
     side: Option<Conn>,
     read_only: bool,
-    /// On this PC any certificate is taken (a local Docker's own one).
-    trusts_any: bool,
+    transport: Transport,
 }
 
 /// A query running in its own task, which owns the connection while it
@@ -102,16 +101,71 @@ impl MsSqlSession {
             config.user.as_deref().unwrap_or("sa"),
             password.unwrap_or(""),
         ));
-        c.encryption(EncryptionLevel::Required);
-        if is_loopback(host) {
-            c.trust_cert();
-        }
+        let tls = config.tls();
+        let mode = tls.mode;
+        // SQL Server signs in over TLS even when Off, without a check; it
+        // takes no client certificate.
+        let (rustls, refusal) = crate::tls::recording_config(
+            &olv_core::TlsSettings {
+                mode: if mode == TlsMode::Off {
+                    TlsMode::Require
+                } else {
+                    mode
+                },
+                ca_file: tls.ca_file.clone(),
+                cert_file: None,
+                key_file: None,
+            },
+            true,
+        )?;
+        c.rustls_client_config(Arc::new(rustls));
+        let name = config.tls_server_name();
+        c.hostname_in_certificate(&name);
+        c.encryption(match mode {
+            TlsMode::Off => EncryptionLevel::Off,
+            TlsMode::Prefer => EncryptionLevel::On,
+            _ => EncryptionLevel::Required,
+        });
         let read_only = config.is_read_only();
         if read_only {
             // Routes to a readable secondary in an availability group.
             c.readonly(true);
         }
-        let conn = open(&c).await?;
+        let why = crate::tls::Explain {
+            host: name,
+            ca_file: tls.ca_file.clone().filter(|f| !f.trim().is_empty()),
+            cert_file: None,
+        };
+        let said = |mut e: DriverError| {
+            if let Some(cert) = refusal.lock().ok().and_then(|mut r| r.take()) {
+                e.message = why.say(&cert);
+                e.hint = None;
+            }
+            e
+        };
+        let mut transport = match mode {
+            TlsMode::Off => Transport::Plain,
+            m => Transport::Tls {
+                verified: m.checks_ca(),
+            },
+        };
+        let conn = match open(&c).await.map_err(said) {
+            Err(e) if not_offered(&e) && mode == TlsMode::Prefer => {
+                // Prefer: plain when the server offers no TLS at all.
+                c.encryption(EncryptionLevel::NotSupported);
+                transport = Transport::Plain;
+                open(&c).await.map_err(said)?
+            }
+            Err(mut e) if not_offered(&e) => {
+                e.message = format!(
+                    "the server does not offer TLS, and Security is set to {}. Ask its admin \
+                     to turn TLS on, or set Security to Prefer",
+                    mode.label()
+                );
+                return Err(e);
+            }
+            r => r?,
+        };
         let (cancel, _) = watch::channel(0u64);
         let mut session = Self {
             conn: Some(conn),
@@ -120,7 +174,7 @@ impl MsSqlSession {
             paged: None,
             side: None,
             read_only,
-            trusts_any: is_loopback(host),
+            transport,
         };
         if let Some(sql) = &config.init_sql {
             session.batch(sql).await?;
@@ -259,11 +313,8 @@ impl MsSqlSession {
 
 #[async_trait]
 impl Session for MsSqlSession {
-    /// Always encrypted; the certificate is checked off this PC.
     fn transport(&self) -> Transport {
-        Transport::Tls {
-            verified: !self.trusts_any,
-        }
+        self.transport
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -871,13 +922,6 @@ async fn open_within(c: &Config, wait: Duration) -> Result<Conn, DriverError> {
             .map_err(|e| {
                 let mut err = map_err(&e, "");
                 err.kind = ErrorKind::Connect;
-                if matches!(e, tiberius::error::Error::Tls(_)) {
-                    err.hint = Some(
-                        "The server's certificate is not trusted by this PC. Install the \
-                         certificate (or its CA) in Windows, or connect through an SSH host."
-                            .into(),
-                    );
-                }
                 err
             })
     };
@@ -908,6 +952,12 @@ async fn dial(addr: &str) -> std::io::Result<TcpStream> {
         }
         r => r,
     }
+}
+
+/// The server would not encrypt (tiberius's words for it).
+fn not_offered(e: &DriverError) -> bool {
+    e.message
+        .contains("does not allow the requested encryption level")
 }
 
 /// Errors that end the session: the app reconnects and says so.
@@ -1147,10 +1197,10 @@ mod tests {
     #[test]
     fn loopback_hosts() {
         for h in ["localhost", "127.0.0.1", "::1", "[::1]", "LOCALHOST"] {
-            assert!(is_loopback(h), "{h}");
+            assert!(crate::is_loopback(h), "{h}");
         }
         for h in ["10.0.0.5", "db.example.com", "localhost.evil.com"] {
-            assert!(!is_loopback(h), "{h}");
+            assert!(!crate::is_loopback(h), "{h}");
         }
     }
 
@@ -1690,5 +1740,166 @@ mod tests {
         assert_eq!(e.kind, ErrorKind::Connect);
         assert_eq!(e.code.as_deref(), Some("18456"));
         assert!(e.message.contains("Login failed"), "{}", e.message);
+    }
+}
+
+#[cfg(test)]
+mod tls_tests {
+    //! Against the SQL Server TLS lab (`tools/mssql-tls-lab.sh`, on
+    //! 127.0.0.1:51434): `OLV_TEST_MSSQL_TLS=mssql://sa:<pw>@localhost:51434/master`.
+    //! Its certificate is for localhost only, signed by `target/tls-lab/ca.crt`.
+    use super::*;
+    use olv_core::{Engine, TlsSettings};
+    use std::path::PathBuf;
+
+    fn lab(file: &str) -> Option<String> {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tls-lab")
+            .join(file);
+        p.exists().then(|| p.to_string_lossy().into_owned())
+    }
+
+    fn from(
+        var: &str,
+        host: Option<&str>,
+        mode: Option<TlsMode>,
+        ca: Option<&str>,
+    ) -> Option<(ConnectionConfig, String)> {
+        let url = std::env::var(var).ok()?;
+        let rest = url.strip_prefix("mssql://")?;
+        let (auth, hostpart) = rest.rsplit_once('@')?;
+        let (user, pass) = auth.split_once(':')?;
+        let (hostport, db) = hostpart.split_once('/').unwrap_or((hostpart, "master"));
+        let (h, port) = hostport.split_once(':')?;
+        let mut c = ConnectionConfig::new("lab mssql", Engine::SqlServer);
+        c.host = Some(host.unwrap_or(h).into());
+        c.port = port.parse().ok();
+        c.user = Some(user.into());
+        c.database = Some(db.into());
+        c.tls = mode.map(|mode| TlsSettings {
+            mode,
+            ca_file: ca.and_then(lab),
+            ..Default::default()
+        });
+        Some((c, pass.to_owned()))
+    }
+
+    fn lab_config(host: &str, mode: TlsMode, ca: &str) -> Option<(ConnectionConfig, String)> {
+        let found = from("OLV_TEST_MSSQL_TLS", Some(host), Some(mode), Some(ca));
+        if found.is_none() {
+            eprintln!("OLV_TEST_MSSQL_TLS not set; skipping");
+        }
+        found
+    }
+
+    async fn connect(c: &ConnectionConfig, pass: &str) -> Result<MsSqlSession, DriverError> {
+        MsSqlSession::connect(c, Some(pass)).await
+    }
+
+    /// Whether this session's own link is encrypted, as the server sees it.
+    async fn encrypted(s: &mut MsSqlSession) -> bool {
+        let mut sink = crate::CollectSink::default();
+        s.execute(
+            "select encrypt_option from sys.dm_exec_connections where session_id = @@spid",
+            &mut sink,
+        )
+        .await
+        .unwrap();
+        matches!(&sink.rows[0][0], Value::Text(t) if t == "TRUE")
+    }
+
+    #[tokio::test]
+    async fn lab_verify_full_with_the_servers_ca() {
+        let Some((c, pass)) = lab_config("localhost", TlsMode::VerifyFull, "ca.crt") else {
+            return;
+        };
+        let mut s = connect(&c, &pass).await.unwrap();
+        assert_eq!(s.transport(), Transport::Tls { verified: true });
+        assert!(encrypted(&mut s).await);
+    }
+
+    /// Dialled by address, the certificate's name (localhost) does not
+    /// match: Verify full refuses, Verify CA takes it, and a CA that did not
+    /// sign it is refused by name.
+    #[tokio::test]
+    async fn lab_a_wrong_name_fails_full_but_passes_verify_ca() {
+        let Some((c, pass)) = lab_config("127.0.0.1", TlsMode::VerifyFull, "ca.crt") else {
+            return;
+        };
+        let e = connect(&c, &pass).await.err().expect("wrong name");
+        assert!(
+            e.message
+                .contains("not issued for 127.0.0.1 (it is for localhost)"),
+            "{}",
+            e.message
+        );
+        let (c, pass) = lab_config("127.0.0.1", TlsMode::VerifyCa, "ca.crt").unwrap();
+        let mut s = connect(&c, &pass).await.unwrap();
+        assert_eq!(s.transport(), Transport::Tls { verified: true });
+        assert!(encrypted(&mut s).await);
+        let (c, pass) = lab_config("127.0.0.1", TlsMode::VerifyCa, "other-ca.crt").unwrap();
+        let e = connect(&c, &pass).await.err().expect("other CA");
+        assert!(e.message.contains("other-ca.crt"), "{}", e.message);
+    }
+
+    /// Through a tunnel: dial 127.0.0.1, check the real name.
+    #[tokio::test]
+    async fn lab_a_tunnel_checks_the_real_host_name() {
+        let Some((mut c, pass)) = lab_config("127.0.0.1", TlsMode::VerifyFull, "ca.crt") else {
+            return;
+        };
+        c.tls_name = Some("localhost".into());
+        connect(&c, &pass).await.unwrap();
+        c.tls_name = Some("db.example.com".into());
+        let e = connect(&c, &pass).await.err().expect("wrong real name");
+        assert!(e.message.contains("db.example.com"), "{}", e.message);
+    }
+
+    /// Off encrypts only the sign-in; Prefer and Require the whole link.
+    #[tokio::test]
+    async fn lab_off_prefer_and_require() {
+        let Some((c, pass)) = lab_config("localhost", TlsMode::Off, "ca.crt") else {
+            return;
+        };
+        let mut s = connect(&c, &pass).await.unwrap();
+        assert_eq!(s.transport(), Transport::Plain);
+        assert!(!encrypted(&mut s).await);
+        for mode in [TlsMode::Prefer, TlsMode::Require] {
+            let (c, pass) = lab_config("127.0.0.1", mode, "ca.crt").unwrap();
+            let mut s = connect(&c, &pass).await.unwrap();
+            assert_eq!(
+                s.transport(),
+                Transport::Tls { verified: false },
+                "{mode:?}"
+            );
+            assert!(encrypted(&mut s).await, "{mode:?}");
+        }
+    }
+
+    /// SQL Server's own certificate (made when none is set up) is X.509
+    /// v1: taken when not checked, refused in words when checked.
+    #[tokio::test]
+    async fn its_own_old_certificate() {
+        let Some((c, pass)) = from("OLV_TEST_MSSQL", None, Some(TlsMode::Require), None) else {
+            eprintln!("OLV_TEST_MSSQL not set; skipping");
+            return;
+        };
+        connect(&c, &pass).await.unwrap();
+        let (c, pass) = from(
+            "OLV_TEST_MSSQL",
+            None,
+            Some(TlsMode::VerifyCa),
+            Some("ca.crt"),
+        )
+        .unwrap();
+        let e = connect(&c, &pass)
+            .await
+            .err()
+            .expect("v1 cannot be checked");
+        assert!(e.message.contains("old X.509 v1"), "{}", e.message);
+        // Saved before the Security row: on this PC, as it was.
+        let (c, pass) = from("OLV_TEST_MSSQL", None, None, None).unwrap();
+        let s = connect(&c, &pass).await.unwrap();
+        assert_eq!(s.transport(), Transport::Tls { verified: false });
     }
 }

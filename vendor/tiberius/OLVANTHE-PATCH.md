@@ -20,3 +20,14 @@ Reproduced with `waitfor delay` + cancel, then `select 7`, `select 8`:
 unpatched gives `[]`, `[7]`, `[8]`.
 
 Drop this folder and the `[patch]` entry when upstream fixes it.
+
+## Patch 2: a caller-built rustls config (search for `OLVANTHE PATCH`)
+
+`Config::rustls_client_config(Arc<ClientConfig>)` (src/client/config.rs) and its use at
+the top of `TlsStream::new` (src/client/tls_stream/rustls_tls_stream.rs).
+
+Olvanthe checks certificates the same way for every engine (Security: Prefer, Require,
+Verify CA, Verify full; a CA file *replaces* this PC's store rather than adding to it).
+tiberius can neither check the CA while ignoring the name, nor trust only a given CA.
+With this hook Olvanthe hands over its own rustls config; the name checked is
+`hostname_in_certificate` (or the host), and handshake errors come back unchanged.

@@ -69,6 +69,9 @@ pub struct Config {
         feature = "vendored-openssl"
     ))]
     pub(crate) client_cert: Option<ClientCertificate>,
+    // OLVANTHE PATCH: a caller-built rustls config (see `rustls_client_config`).
+    #[cfg(feature = "rustls")]
+    pub(crate) rustls_config: Option<std::sync::Arc<tokio_rustls::rustls::ClientConfig>>,
 }
 
 /// How the server certificate is trusted.
@@ -262,6 +265,8 @@ impl Default for Config {
                 feature = "vendored-openssl"
             ))]
             client_cert: None,
+            #[cfg(feature = "rustls")]
+            rustls_config: None,
         }
     }
 }
@@ -782,6 +787,21 @@ impl Config {
     ))]
     pub(crate) fn get_client_certificate(&self) -> Option<&ClientCertificate> {
         self.client_cert.as_ref()
+    }
+
+    /// OLVANTHE PATCH: use this rustls config for the TLS handshake. It
+    /// replaces every trust and client-certificate setting above (the
+    /// caller's verifier decides); the certificate is checked for
+    /// [`hostname_in_certificate`](Self::hostname_in_certificate), or the
+    /// host. Handshake errors come back unchanged, as [`Error::Io`].
+    ///
+    /// [`Error::Io`]: crate::error::Error::Io
+    #[cfg(feature = "rustls")]
+    pub fn rustls_client_config(
+        &mut self,
+        config: std::sync::Arc<tokio_rustls::rustls::ClientConfig>,
+    ) {
+        self.rustls_config = Some(config);
     }
 
     pub(crate) fn get_host(&self) -> &str {

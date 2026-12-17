@@ -28,13 +28,7 @@ pub use types::*;
 
 use olv_core::{ConnectionConfig, Engine, SecretStore};
 
-/// `localhost`, `127.0.0.1`, `::1`: a server on this PC.
-pub fn is_loopback(host: &str) -> bool {
-    let h = host.trim_start_matches('[').trim_end_matches(']');
-    h.eq_ignore_ascii_case("localhost")
-        || h.parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
-}
+pub use olv_core::is_loopback;
 
 /// Opens a session for a saved connection. Must be called inside a Tokio runtime.
 pub async fn connect(

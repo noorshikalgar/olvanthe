@@ -14,7 +14,7 @@ postgres = ["dep:tokio-postgres", "tls"]
 # Shared rustls set-up (certificate checks, CA and client files, messages).
 tls = ["dep:rustls", "dep:tokio-rustls", "dep:rustls-native-certs"]
 mysql = ["dep:mysql_async", "tls"]
-mssql = ["dep:tiberius", "dep:tokio-util"]
+mssql = ["dep:tiberius", "dep:tokio-util", "tls"]
 clickhouse = [
     "dep:hyper",
     "dep:hyper-util",

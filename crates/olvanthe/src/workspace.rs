@@ -4353,13 +4353,13 @@ impl Workspace {
                 config.user = Some(user).filter(|s| !s.is_empty());
                 if has_tls_settings(form.engine) {
                     let opt = |s: String| Some(s).filter(|s| !s.is_empty());
+                    let client =
+                        form.tls_mode != TlsMode::Off && takes_client_certificate(form.engine);
                     let tls = TlsSettings {
                         mode: form.tls_mode,
                         ca_file: opt(read(&form.ca_file, cx)).filter(|_| form.tls_mode.checks_ca()),
-                        cert_file: opt(read(&form.cert_file, cx))
-                            .filter(|_| form.tls_mode != TlsMode::Off),
-                        key_file: opt(read(&form.key_file, cx))
-                            .filter(|_| form.tls_mode != TlsMode::Off),
+                        cert_file: opt(read(&form.cert_file, cx)).filter(|_| client),
+                        key_file: opt(read(&form.key_file, cx)).filter(|_| client),
                     };
                     if tls.cert_file.is_some() != tls.key_file.is_some() {
                         return fail(
@@ -4784,6 +4784,12 @@ async fn open_target(
 /// Engines whose dialog has a Security row (the others always encrypt, or
 /// are files and SSH).
 fn has_tls_settings(engine: Engine) -> bool {
+    matches!(engine, Engine::Postgres | Engine::Mysql | Engine::SqlServer)
+}
+
+/// SQL Server signs in by password or Windows account, never by a TLS
+/// client certificate.
+fn takes_client_certificate(engine: Engine) -> bool {
     matches!(engine, Engine::Postgres | Engine::Mysql)
 }
 
@@ -6008,7 +6014,7 @@ impl Workspace {
                 .when(f.tls_mode == m, |b| b.primary())
                 .when(f.tls_mode != m, |b| b.outline())
                 .label(m.label())
-                .tooltip(m.explain())
+                .tooltip(m.explain_for(f.engine))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if let Some(form) = &mut this.form {
                         form.tls_mode = m;
@@ -6031,24 +6037,27 @@ impl Workspace {
                             .gap_1()
                             .children(TlsMode::ALL.map(mode_btn)),
                     )
-                    .child(small_text(mode.explain())),
+                    .child(small_text(mode.explain_for(f.engine))),
             )
             .when(mode.checks_ca(), |d| d.child(file("CA file", &f.ca_file)))
-            .when(mode != TlsMode::Off, |d| {
-                // Stacked: certificate paths are long, and half a path
-                // tells nothing.
-                d.child(
-                    v_flex()
-                        .id("tls-files")
-                        .debug_selector(|| "tls-files".into())
-                        .gap_2()
-                        .child(file("Client certificate", &f.cert_file))
-                        .child(file("Client key", &f.key_file))
-                        .child(small_text(
-                            "Only when the server asks for one. Only the file paths are saved.",
-                        )),
-                )
-            })
+            .when(
+                mode != TlsMode::Off && takes_client_certificate(f.engine),
+                |d| {
+                    // Stacked: certificate paths are long, and half a path
+                    // tells nothing.
+                    d.child(
+                        v_flex()
+                            .id("tls-files")
+                            .debug_selector(|| "tls-files".into())
+                            .gap_2()
+                            .child(file("Client certificate", &f.cert_file))
+                            .child(file("Client key", &f.key_file))
+                            .child(small_text(
+                                "Only when the server asks for one. Only the file paths are saved.",
+                            )),
+                    )
+                },
+            )
     }
 
     fn render_conn_dialog(&self, f: &ConnectionForm, cx: &mut Context<Self>) -> impl IntoElement {

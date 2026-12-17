@@ -10,8 +10,8 @@ mod tunnel;
 mod workspaces;
 
 pub use connection::{
-    ssh_route, CommitMode, ConnectionConfig, Engine, Environment, SshAuth, TlsMode, TlsSettings,
-    MAX_HOPS,
+    is_loopback, ssh_route, CommitMode, ConnectionConfig, Engine, Environment, SshAuth, TlsMode,
+    TlsSettings, MAX_HOPS,
 };
 pub use history::{History, HistoryEntry};
 pub use secrets::{KeyringSecrets, MemorySecrets, SecretError, SecretStore};

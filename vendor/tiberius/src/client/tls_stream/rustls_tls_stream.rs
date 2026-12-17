@@ -168,6 +168,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> TlsStream<S> {
     pub(super) async fn new(config: &Config, stream: S) -> crate::Result<Self> {
         event!(Level::DEBUG, "Performing a TLS handshake");
 
+        // OLVANTHE PATCH: a caller-built config replaces the trust settings.
+        if let Some(custom) = &config.rustls_config {
+            let mut client_config = (**custom).clone();
+            if matches!(config.encryption, crate::EncryptionLevel::Strict) {
+                client_config
+                    .alpn_protocols
+                    .push(super::TDS_ALPN_PROTOCOL_NAME.as_bytes().to_vec());
+            }
+            let name = ServerName::try_from(config.get_hostname_in_certificate())
+                .map_err(|e| crate::Error::Tls(e.to_string()))?
+                .to_owned();
+            let tls_stream = TlsConnector::from(Arc::new(client_config))
+                .connect(name, stream.compat())
+                .await?;
+            return Ok(TlsStream(tls_stream.compat()));
+        }
+
         let provider = resolve_crypto_provider(CryptoProvider::get_default().cloned());
 
         // Negotiate the best available protocol version (TLS 1.2 or 1.3), the
