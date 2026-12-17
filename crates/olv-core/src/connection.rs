@@ -176,6 +176,14 @@ impl TlsMode {
                 "Only the sign-in is encrypted, not the data. Only for servers on this PC or a \
                  trusted network."
             }
+            (Engine::ClickHouse, TlsMode::Off) => {
+                "Plain HTTP: the password and the data cross the network in clear text. Only \
+                 for servers on this PC or a trusted network."
+            }
+            (Engine::ClickHouse, TlsMode::Prefer) => {
+                "HTTPS without checking the certificate. On this PC plain HTTP too, whichever \
+                 answers; elsewhere never plain."
+            }
             _ => self.explain(),
         }
     }
@@ -318,8 +326,8 @@ impl ConnectionConfig {
     }
 
     /// The TLS settings in force. None saved: [`TlsMode::Prefer`]; for SQL
-    /// Server what it did before it had a Security row (encrypted always,
-    /// the certificate checked unless the server is on this PC).
+    /// Server and ClickHouse what they did before they had a Security row
+    /// (the certificate checked unless the server is on this PC).
     pub fn tls(&self) -> TlsSettings {
         self.tls.clone().unwrap_or_else(|| TlsSettings {
             mode: match self.engine {
@@ -327,6 +335,10 @@ impl ConnectionConfig {
                     TlsMode::Require
                 }
                 Engine::SqlServer => TlsMode::VerifyFull,
+                // ClickHouse: HTTP or HTTPS on this PC, checked HTTPS off it.
+                Engine::ClickHouse if !is_loopback(self.host.as_deref().unwrap_or("localhost")) => {
+                    TlsMode::VerifyFull
+                }
                 _ => TlsMode::Prefer,
             },
             ..Default::default()
@@ -564,6 +576,24 @@ mod tls_tests {
         assert_eq!(back.tls, c.tls);
         assert_eq!(back.tls_name, None);
         assert_eq!(back.tls_server_name(), "ep-x.neon.tech");
+    }
+
+    /// SQL Server and ClickHouse saved before their Security row keep what
+    /// they did then: checked off this PC, relaxed on it.
+    #[test]
+    fn old_sql_server_and_clickhouse_keep_their_checks() {
+        for (engine, local) in [
+            (Engine::SqlServer, TlsMode::Require),
+            (Engine::ClickHouse, TlsMode::Prefer),
+        ] {
+            let mut c = ConnectionConfig::new("old", engine);
+            for h in ["localhost", "127.0.0.1", "[::1]"] {
+                c.host = Some(h.into());
+                assert_eq!(c.tls().mode, local, "{engine:?} on {h}");
+            }
+            c.host = Some("db.corp".into());
+            assert_eq!(c.tls().mode, TlsMode::VerifyFull, "{engine:?} off this PC");
+        }
     }
 }
 

@@ -3157,6 +3157,39 @@ fn sql_server_has_a_security_row(cx: &mut TestAppContext) {
     }
 }
 
+/// ClickHouse has a Security row too: no client certificate fields, Off
+/// warns that the password travels in clear text, and one saved before
+/// shows Prefer on this PC, Verify full elsewhere.
+#[gpui::test]
+fn clickhouse_has_a_security_row(cx: &mut TestAppContext) {
+    use olv_core::{Engine, TlsMode};
+    let mut f = setup(cx, Environment::Local);
+    f.cx.simulate_keystrokes("ctrl-n");
+    f.cx.run_until_parked();
+    click(&mut f, "eng-ch");
+    assert!(on_screen(&mut f, "tls-verify-full"));
+    click(&mut f, "tls-require");
+    assert!(!on_screen(&mut f, "tls-files"), "no client certificate");
+    assert!(TlsMode::Off
+        .explain_for(Engine::ClickHouse)
+        .contains("password and the data cross the network in clear text"));
+    click(&mut f, "form-cancel");
+    for (host, want) in [
+        ("localhost", TlsMode::Prefer),
+        ("ch.corp", TlsMode::VerifyFull),
+    ] {
+        let mut ch = ConnectionConfig::new("ch", Engine::ClickHouse);
+        ch.host = Some(host.into());
+        let id = ch.id;
+        f.ws.update(&mut f.cx, |w, _| w.store.upsert(ch).unwrap());
+        let ws = f.ws.clone();
+        f.cx.update(|window, cx| ws.update(cx, |w, cx| w.edit_connection(id, window, cx)));
+        f.cx.run_until_parked();
+        assert_eq!(form_tls(&f), want, "{host}");
+        click(&mut f, "form-cancel");
+    }
+}
+
 /// File mistakes are said in the dialog, before any connect.
 #[gpui::test]
 fn the_dialog_checks_the_tls_files(cx: &mut TestAppContext) {

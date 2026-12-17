@@ -4835,7 +4835,10 @@ async fn open_target(
 /// Engines whose dialog has a Security row (the others always encrypt, or
 /// are files and SSH).
 fn has_tls_settings(engine: Engine) -> bool {
-    matches!(engine, Engine::Postgres | Engine::Mysql | Engine::SqlServer)
+    matches!(
+        engine,
+        Engine::Postgres | Engine::Mysql | Engine::SqlServer | Engine::ClickHouse
+    )
 }
 
 /// SQL Server signs in by password or Windows account, never by a TLS

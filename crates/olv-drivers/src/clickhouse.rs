@@ -5,10 +5,12 @@
 //! Catalog questions (the schema tree, completion) go outside the session,
 //! naming the database, so they work while a result is paused.
 //!
-//! Off this PC the connection is HTTPS and the certificate must be one this
-//! PC trusts: the password never crosses a network in clear text. On
-//! localhost (Docker, or an SSH tunnel, which arrives on 127.0.0.1) plain HTTP
-//! is fine, and HTTPS takes the certificate as it is.
+//! Security follows the connection's TLS mode. Off is plain HTTP. Prefer is
+//! HTTPS without a check, and on this PC (Docker, or an SSH tunnel, which
+//! arrives on 127.0.0.1) plain HTTP too, whichever answers: off this PC it
+//! never falls back to HTTP, which would send the password in clear text.
+//! Require and the Verify modes are HTTPS only. Saved before the Security
+//! row: Prefer on this PC, Verify full elsewhere (as before).
 //!
 //! Read-only connections run with `readonly=2`: the server itself refuses
 //! writes, and the setting cannot be lowered from inside the session.
@@ -22,7 +24,6 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::tls::AnyCertificate;
 use async_trait::async_trait;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
@@ -33,7 +34,7 @@ use hyper_util::client::legacy::connect::dns::{GaiResolver, Name};
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
-use olv_core::ConnectionConfig;
+use olv_core::{ConnectionConfig, TlsMode, TlsSettings};
 use tokio::sync::{mpsc, watch};
 
 use crate::{is_loopback, Transport};
@@ -65,8 +66,8 @@ pub struct ChSession {
     /// The session's current database, for questions asked outside it.
     database: String,
     budget: usize,
-    /// On this PC any certificate is taken.
-    trusts_any: bool,
+    /// HTTPS checks the certificate (Verify CA / full).
+    verified: bool,
 }
 
 /// Where requests go and how they sign in. Shared with a running query,
@@ -79,6 +80,8 @@ struct Server {
     password: String,
     session: String,
     read_only: bool,
+    /// What a TLS failure is told as.
+    why: crate::tls::Explain,
 }
 
 /// How a request runs.
@@ -128,46 +131,55 @@ impl ChSession {
         let host = config.host.as_deref().unwrap_or("localhost").to_owned();
         let port = config.port.unwrap_or(8123);
         let local = is_loopback(&host);
-        let https = https_first(&host, port);
+        let tls = config.tls();
+        let mode = tls.mode;
+        let schemes = schemes(mode, &host, port);
         let mut session = Self {
             server: Arc::new(Server {
-                http: client(local)?,
-                base: base_url(&host, port, https),
+                http: client(&tls, config.tls_name.as_deref())?,
+                base: base_url(&host, port, schemes[0]),
                 user: config.user.clone().unwrap_or_else(|| "default".into()),
                 password: password.unwrap_or("").to_owned(),
                 session: format!("olv-{}", uuid::Uuid::new_v4().simple()),
                 read_only: config.is_read_only(),
+                why: crate::tls::Explain {
+                    host: config.tls_server_name(),
+                    ca_file: tls.ca_file.clone().filter(|f| !f.trim().is_empty()),
+                    cert_file: None,
+                },
             }),
             cancel: Arc::new(watch::channel(0u64).0),
             paged: None,
             database: String::new(),
             budget: PAUSE_BUDGET,
-            trusts_any: local,
+            verified: mode.checks_ca(),
         };
         let db = config.database.clone().filter(|d| !d.is_empty());
-        let first = tokio::time::timeout(wait, session.hello(db.as_deref())).await;
-        let result = match first {
-            // A tunnel to an HTTPS port arrives on a plain local port: on
-            // this PC, a scheme that does not answer gets one more try.
-            Ok(Err(Hello::Transport(_))) if local => {
-                let mut s = Arc::try_unwrap(session.server)
-                    .ok()
-                    .expect("not shared yet");
-                s.base = base_url(&host, port, !https);
-                session.server = Arc::new(s);
-                tokio::time::timeout(wait, session.hello(db.as_deref())).await
+        let mut result = tokio::time::timeout(wait, session.hello(db.as_deref())).await;
+        for &https in &schemes[1..] {
+            if !matches!(result, Ok(Err(Hello::Transport(_)))) {
+                break;
             }
-            other => other,
-        };
+            let mut s = Arc::try_unwrap(session.server)
+                .ok()
+                .expect("not shared yet");
+            s.base = base_url(&host, port, https);
+            session.server = Arc::new(s);
+            result = tokio::time::timeout(wait, session.hello(db.as_deref())).await;
+        }
         match result {
             Ok(Ok(())) => {}
-            Ok(Err(Hello::Transport(mut e) | Hello::Server(mut e))) => {
+            Ok(Err(Hello::Tls(mut e) | Hello::Server(mut e))) => {
                 e.kind = ErrorKind::Connect;
-                if !local && e.hint.is_none() {
+                return Err(e);
+            }
+            Ok(Err(Hello::Transport(mut e))) => {
+                e.kind = ErrorKind::Connect;
+                if !local && mode != TlsMode::Off && e.hint.is_none() {
                     e.hint = Some(
-                        "Off this PC Olvanthe talks to ClickHouse over HTTPS only, so the \
-                         password never crosses the network in clear text. Use the server's \
-                         HTTPS port (usually 8443), or connect through an SSH host."
+                        "Olvanthe talks to ClickHouse over HTTPS here, so the password never \
+                         crosses the network in clear text. Use the server's HTTPS port \
+                         (usually 8443), or connect through an SSH host."
                             .into(),
                     );
                 }
@@ -325,13 +337,15 @@ impl ChSession {
 /// How the sign-in failed: no answer at all, or the server said no.
 enum Hello {
     Transport(DriverError),
+    /// The TLS handshake refused the server's certificate.
+    Tls(DriverError),
     Server(DriverError),
 }
 
 impl Hello {
     fn into_error(self) -> DriverError {
         match self {
-            Hello::Transport(e) | Hello::Server(e) => e,
+            Hello::Transport(e) | Hello::Tls(e) | Hello::Server(e) => e,
         }
     }
 }
@@ -365,7 +379,13 @@ impl Server {
                 .http
                 .request(self.request(sql, params, mode, format, id))
                 .await
-                .map_err(|e| Hello::Transport(transport_error(&e, &self.base)))?;
+                .map_err(|e| {
+                    // A refused certificate, in words; else where it failed.
+                    match self.why.reason(&e) {
+                        Some(why) => Hello::Tls(DriverError::connect(why)),
+                        None => Hello::Transport(transport_error(&e, &self.base)),
+                    }
+                })?;
             if resp.status().is_success() {
                 return Ok(resp);
             }
@@ -491,7 +511,7 @@ impl Session for ChSession {
     fn transport(&self) -> Transport {
         if self.server.base.starts_with("https") {
             Transport::Tls {
-                verified: !self.trusts_any,
+                verified: self.verified,
             }
         } else {
             Transport::Plain
@@ -1294,6 +1314,21 @@ fn quote(name: &str) -> String {
     olv_sql::quote_ident(name, olv_sql::QuoteStyle::Backtick)
 }
 
+/// The schemes to try, in order (true: HTTPS). Only Off is plain anywhere;
+/// only Prefer on this PC tries both (a tunnel to an HTTPS port arrives on
+/// a plain-looking local port). Off this PC Prefer never falls back to
+/// HTTP: ClickHouse sends the password with every request.
+fn schemes(mode: TlsMode, host: &str, port: u16) -> Vec<bool> {
+    match mode {
+        TlsMode::Off => vec![false],
+        TlsMode::Prefer if is_loopback(host) => {
+            let first = https_first(host, port);
+            vec![first, !first]
+        }
+        _ => vec![true],
+    }
+}
+
 /// HTTPS on the HTTPS ports and anywhere off this PC.
 fn https_first(host: &str, port: u16) -> bool {
     matches!(port, 443 | 8443) || !is_loopback(host)
@@ -1361,31 +1396,37 @@ impl tower_service::Service<Name> for LocalFirst {
     }
 }
 
-/// The HTTP client. Off this PC: certificates this PC trusts. On it: any
-/// certificate (a local Docker or a tunnel's far end names another host).
-fn client(local: bool) -> Result<Http, DriverError> {
-    let provider = crate::tls::ring();
-    let tls_err =
-        |e: &dyn std::fmt::Display| DriverError::connect(format!("TLS setup failed: {e}"));
-    let builder = hyper_rustls::HttpsConnectorBuilder::new();
-    let builder = if local {
-        let config = rustls::ClientConfig::builder_with_provider(provider.clone())
-            .with_safe_default_protocol_versions()
-            .map_err(|e| tls_err(&e))?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AnyCertificate(provider)))
-            .with_no_client_auth();
-        builder.with_tls_config(config)
-    } else {
-        builder
-            .with_provider_and_native_roots(provider)
-            .map_err(|e| tls_err(&e))?
+/// The HTTP client, its HTTPS checked as the Security mode says (no client
+/// certificate: ClickHouse signs in by password). `real_name`: through a
+/// tunnel, the name the certificate must carry.
+fn client(tls: &TlsSettings, real_name: Option<&str>) -> Result<Http, DriverError> {
+    let config = crate::tls::client_config(&TlsSettings {
+        mode: if tls.mode == TlsMode::Off {
+            TlsMode::Require
+        } else {
+            tls.mode
+        },
+        ca_file: tls.ca_file.clone(),
+        cert_file: None,
+        key_file: None,
+    })?;
+    let builder = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_tls_config(config)
+        .https_or_http();
+    let builder = match real_name.filter(|_| tls.mode.checks_ca()) {
+        Some(name) => {
+            let name = rustls::pki_types::ServerName::try_from(name.to_owned()).map_err(|_| {
+                DriverError::connect(format!("{name} is not a host name TLS can check"))
+            })?;
+            builder.with_server_name_resolver(hyper_rustls::FixedServerNameResolver::new(name))
+        }
+        None => builder,
     };
     let mut http = HttpConnector::new_with_resolver(LocalFirst(GaiResolver::new()));
     http.enforce_http(false);
     http.set_nodelay(true);
     http.set_connect_timeout(Some(CONNECT_WAIT));
-    let connector = builder.https_or_http().enable_http1().wrap_connector(http);
+    let connector = builder.enable_http1().wrap_connector(http);
     Ok(Client::builder(TokioExecutor::new())
         .pool_idle_timeout(Duration::from_secs(30))
         .build(connector))
@@ -1454,6 +1495,16 @@ mod tests {
         assert!(https_first("ch.corp.example", 8123));
         assert!(https_first("10.0.0.5", 8123));
         assert!(!https_first("127.0.0.1", 8123));
+        assert_eq!(schemes(TlsMode::Prefer, "localhost", 8123), [false, true]);
+        assert_eq!(schemes(TlsMode::Prefer, "127.0.0.1", 8443), [true, false]);
+        assert_eq!(
+            schemes(TlsMode::Prefer, "ch.corp", 8123),
+            [true],
+            "never plain off this PC"
+        );
+        assert_eq!(schemes(TlsMode::Require, "localhost", 8123), [true]);
+        assert_eq!(schemes(TlsMode::VerifyCa, "localhost", 8123), [true]);
+        assert_eq!(schemes(TlsMode::Off, "ch.corp", 8443), [false]);
         assert!(!https_first("localhost", 40111));
         assert!(https_first("localhost", 8443));
         assert_eq!(base_url("::1", 8123, false), "http://[::1]:8123/");
@@ -1508,7 +1559,14 @@ mod tests {
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
                 .await;
         });
-        let http = client(true).unwrap();
+        let http = client(
+            &TlsSettings {
+                mode: TlsMode::Prefer,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
         let url = format!("http://localhost:{port}/");
         let got = tokio::time::timeout(
             Duration::from_secs(5),
@@ -1875,5 +1933,129 @@ mod tests {
         assert_eq!(e.kind, ErrorKind::Connect);
         assert!(e.message.contains("Authentication failed"), "{}", e.message);
         assert!(!e.message.contains("not-the-password"));
+    }
+}
+
+#[cfg(test)]
+mod tls_tests {
+    //! Against the ClickHouse TLS lab (`tools/clickhouse-tls-lab.sh`: HTTPS
+    //! on 127.0.0.1:58443, HTTP on :58124):
+    //! `OLV_TEST_CH_TLS=clickhouse://olv:<pw>@localhost:58443/default`.
+    //! Its certificate is for localhost only, signed by `target/tls-lab/ca.crt`.
+    use super::*;
+    use olv_core::Engine;
+    use std::path::PathBuf;
+
+    fn lab(file: &str) -> Option<String> {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tls-lab")
+            .join(file);
+        p.exists().then(|| p.to_string_lossy().into_owned())
+    }
+
+    fn lab_config(
+        host: &str,
+        port: u16,
+        mode: TlsMode,
+        ca: &str,
+    ) -> Option<(ConnectionConfig, String)> {
+        let Ok(url) = std::env::var("OLV_TEST_CH_TLS") else {
+            eprintln!("OLV_TEST_CH_TLS not set; skipping");
+            return None;
+        };
+        let rest = url.strip_prefix("clickhouse://")?;
+        let (auth, _) = rest.rsplit_once('@')?;
+        let (user, pass) = auth.split_once(':')?;
+        let mut c = ConnectionConfig::new("lab ch tls", Engine::ClickHouse);
+        c.host = Some(host.into());
+        c.port = Some(port);
+        c.user = Some(user.into());
+        c.tls = Some(TlsSettings {
+            mode,
+            ca_file: lab(ca),
+            ..Default::default()
+        });
+        Some((c, pass.to_owned()))
+    }
+
+    async fn connect(c: &ConnectionConfig, pass: &str) -> Result<ChSession, DriverError> {
+        ChSession::connect(c, Some(pass)).await
+    }
+
+    #[tokio::test]
+    async fn lab_verify_full_with_the_servers_ca() {
+        let Some((c, pass)) = lab_config("localhost", 58443, TlsMode::VerifyFull, "ca.crt") else {
+            return;
+        };
+        let s = connect(&c, &pass).await.unwrap();
+        assert_eq!(s.transport(), Transport::Tls { verified: true });
+    }
+
+    /// Dialled by address, the certificate's name (localhost) does not
+    /// match: Verify full refuses in words, Verify CA takes it, and a CA
+    /// that did not sign it is named.
+    #[tokio::test]
+    async fn lab_a_wrong_name_fails_full_but_passes_verify_ca() {
+        let Some((c, pass)) = lab_config("127.0.0.1", 58443, TlsMode::VerifyFull, "ca.crt") else {
+            return;
+        };
+        let e = connect(&c, &pass).await.err().expect("wrong name");
+        assert!(
+            e.message
+                .contains("not issued for 127.0.0.1 (it is for localhost)"),
+            "{}",
+            e.message
+        );
+        assert!(
+            e.hint.is_none(),
+            "no HTTPS-port hint for a refused certificate"
+        );
+        let (c, pass) = lab_config("127.0.0.1", 58443, TlsMode::VerifyCa, "ca.crt").unwrap();
+        let s = connect(&c, &pass).await.unwrap();
+        assert_eq!(s.transport(), Transport::Tls { verified: true });
+        let (c, pass) = lab_config("127.0.0.1", 58443, TlsMode::VerifyCa, "other-ca.crt").unwrap();
+        let e = connect(&c, &pass).await.err().expect("other CA");
+        assert!(e.message.contains("other-ca.crt"), "{}", e.message);
+    }
+
+    /// Through a tunnel: dial 127.0.0.1, check the real name.
+    #[tokio::test]
+    async fn lab_a_tunnel_checks_the_real_host_name() {
+        let Some((mut c, pass)) = lab_config("127.0.0.1", 58443, TlsMode::VerifyFull, "ca.crt")
+        else {
+            return;
+        };
+        c.tls_name = Some("localhost".into());
+        connect(&c, &pass).await.unwrap();
+        c.tls_name = Some("ch.example.com".into());
+        let e = connect(&c, &pass).await.err().expect("wrong real name");
+        assert!(e.message.contains("ch.example.com"), "{}", e.message);
+    }
+
+    /// Off is plain HTTP; Prefer on this PC takes whichever answers;
+    /// Require is HTTPS only.
+    #[tokio::test]
+    async fn lab_off_prefer_and_require() {
+        let Some((c, pass)) = lab_config("localhost", 58124, TlsMode::Off, "ca.crt") else {
+            return;
+        };
+        let s = connect(&c, &pass).await.unwrap();
+        assert_eq!(s.transport(), Transport::Plain);
+        for (port, want) in [
+            (58124, Transport::Plain),
+            (58443, Transport::Tls { verified: false }),
+        ] {
+            let (c, pass) = lab_config("localhost", port, TlsMode::Prefer, "ca.crt").unwrap();
+            let s = connect(&c, &pass).await.unwrap();
+            assert_eq!(s.transport(), want, "prefer on {port}");
+        }
+        let (c, pass) = lab_config("localhost", 58443, TlsMode::Require, "ca.crt").unwrap();
+        let s = connect(&c, &pass).await.unwrap();
+        assert_eq!(s.transport(), Transport::Tls { verified: false });
+        let (c, pass) = lab_config("localhost", 58124, TlsMode::Require, "ca.crt").unwrap();
+        assert!(
+            connect(&c, &pass).await.is_err(),
+            "Require never speaks plain HTTP"
+        );
     }
 }
