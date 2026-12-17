@@ -146,7 +146,8 @@ fn build(
         (None, None) => Ok(builder.with_no_client_auth()),
         (Some(cert), Some(key)) => {
             let chain = certs_from(&cert)?;
-            let key_der = key_from(&key)?;
+            let passphrase = tls.key_passphrase.as_ref().map(|p| p.0.as_str());
+            let key_der = key_from(&key, passphrase)?;
             builder.with_client_auth_cert(chain, key_der).map_err(|e| {
                 DriverError::connect(match e {
                     rustls::Error::InconsistentKeys(_) => {
@@ -210,18 +211,45 @@ fn this_pc_roots() -> Result<RootCertStore, DriverError> {
     Ok(roots)
 }
 
-fn key_from(path: &str) -> Result<PrivateKeyDer<'static>, DriverError> {
-    let bytes = read(path, "key file")?;
-    if String::from_utf8_lossy(&bytes).contains("ENCRYPTED") {
-        return Err(DriverError::connect(format!(
-            "{path} is protected by a passphrase. Keys with a passphrase are not supported yet"
-        )));
-    }
+fn key_from(path: &str, passphrase: Option<&str>) -> Result<PrivateKeyDer<'static>, DriverError> {
+    let bytes = key_pem(path, passphrase)?;
     PrivateKeyDer::from_pem_slice(&bytes).map_err(|_| {
         DriverError::connect(format!(
             "{path} holds no PEM private key (a block starting \"-----BEGIN PRIVATE KEY-----\")"
         ))
     })
+}
+
+/// The key file's PEM, decrypted when it has a passphrase (PKCS#8, as
+/// `openssl pkcs8 -topk8` writes it).
+fn key_pem(path: &str, passphrase: Option<&str>) -> Result<Vec<u8>, DriverError> {
+    let bytes = read(path, "key file")?;
+    let text = String::from_utf8_lossy(&bytes);
+    if text.contains("Proc-Type: 4,ENCRYPTED") {
+        return Err(DriverError::connect(format!(
+            "{path} uses OpenSSL's old way of protecting a key, which Olvanthe cannot read. \
+             Convert it once: openssl pkcs8 -topk8 -v2 aes-256-cbc -in {path} -out new-key.pem"
+        )));
+    }
+    if !text.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----") {
+        return Ok(bytes);
+    }
+    let Some(passphrase) = passphrase.filter(|p| !p.is_empty()) else {
+        return Err(DriverError::connect(format!(
+            "{path} is protected by a passphrase. Enter it under Security (Key passphrase)"
+        )));
+    };
+    let unreadable = || DriverError::connect(format!("{path} is not a key file Olvanthe can read"));
+    let (_, doc) = pkcs8::SecretDocument::from_pem(&text).map_err(|_| unreadable())?;
+    let info =
+        pkcs8::EncryptedPrivateKeyInfoRef::try_from(doc.as_bytes()).map_err(|_| unreadable())?;
+    let key = info
+        .decrypt(passphrase)
+        .map_err(|_| DriverError::connect(format!("the passphrase for {path} is not right")))?;
+    let pem = key
+        .to_pem("PRIVATE KEY", pkcs8::LineEnding::LF)
+        .map_err(|_| unreadable())?;
+    Ok(pem.as_bytes().to_vec())
 }
 
 /// The bytes behind a connection's TLS files, for a driver that builds its
@@ -248,7 +276,10 @@ pub(crate) fn files(tls: &TlsSettings) -> Result<TlsFiles, DriverError> {
         _ => Vec::new(),
     };
     let identity = match (nonempty(&tls.cert_file), nonempty(&tls.key_file)) {
-        (Some(c), Some(k)) => Some((read(&c, "certificate file")?, read(&k, "key file")?)),
+        (Some(c), Some(k)) => {
+            let passphrase = tls.key_passphrase.as_ref().map(|p| p.0.as_str());
+            Some((read(&c, "certificate file")?, key_pem(&k, passphrase)?))
+        }
         _ => None,
     };
     Ok(TlsFiles {
@@ -619,7 +650,7 @@ impl ServerCertVerifier for AnyName {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use olv_core::Engine;
 
@@ -697,12 +728,81 @@ mod tests {
             "-----BEGIN ENCRYPTED PRIVATE KEY-----\nAAAA\n-----END ENCRYPTED PRIVATE KEY-----\n",
         )
         .unwrap();
-        assert!(key_from(&key.to_string_lossy())
+        assert!(key_from(&key.to_string_lossy(), None)
             .err()
             .unwrap()
             .message
-            .contains("passphrase"));
+            .contains("Enter it under Security (Key passphrase)"));
+        // OpenSSL's old encrypted form: how to convert it.
+        std::fs::write(
+            &key,
+            "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,00\n\nAAAA\n-----END RSA PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        assert!(key_from(&key.to_string_lossy(), Some("x"))
+            .err()
+            .unwrap()
+            .message
+            .contains("openssl pkcs8 -topk8"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The TLS lab's client key, protected by a passphrase made up here
+    /// (`openssl pkcs8 -topk8`): the file and the passphrase. `None` without
+    /// the lab or openssl.
+    pub(crate) fn encrypted_lab_key() -> Option<(PathBuf, String)> {
+        let lab = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tls-lab");
+        let plain = lab.join("client.key");
+        if !plain.exists() {
+            return None;
+        }
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos();
+        let passphrase = format!("lab-{nanos:x}");
+        let out = std::env::temp_dir().join(format!("olv-enc-{nanos:x}.key"));
+        let ok = std::process::Command::new("openssl")
+            .args(["pkcs8", "-topk8", "-v2", "aes-256-cbc", "-in"])
+            .arg(&plain)
+            .arg("-out")
+            .arg(&out)
+            .arg("-passout")
+            .arg(format!("pass:{passphrase}"))
+            .output()
+            .ok()?
+            .status
+            .success();
+        ok.then_some((out, passphrase))
+    }
+
+    #[test]
+    fn a_key_with_a_passphrase_opens_with_it() {
+        let Some((enc, pass)) = encrypted_lab_key() else {
+            eprintln!("no TLS lab or openssl; skipping");
+            return;
+        };
+        let path = enc.to_string_lossy().into_owned();
+        assert!(std::fs::read_to_string(&enc)
+            .unwrap()
+            .contains("ENCRYPTED PRIVATE KEY"));
+        let plain = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tls-lab/client.key")
+            .to_string_lossy()
+            .into_owned();
+        let opened = key_from(&path, Some(&pass)).unwrap();
+        assert_eq!(opened, key_from(&plain, None).unwrap(), "same key inside");
+        let wrong = key_from(&path, Some("not-it")).err().unwrap().message;
+        assert!(
+            wrong.contains("passphrase for") && wrong.contains("is not right"),
+            "{wrong}"
+        );
+        let none = key_from(&path, None).err().unwrap().message;
+        assert!(none.contains("Enter it under Security"), "{none}");
+        // MySQL gets the decrypted key as PEM.
+        let pem = key_pem(&path, Some(&pass)).unwrap();
+        assert!(String::from_utf8_lossy(&pem).starts_with("-----BEGIN PRIVATE KEY-----"));
+        let _ = std::fs::remove_file(&enc);
     }
 
     #[test]

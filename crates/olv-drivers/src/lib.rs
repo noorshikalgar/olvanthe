@@ -35,6 +35,21 @@ pub async fn connect(
     config: &ConnectionConfig,
     secrets: &dyn SecretStore,
 ) -> Result<Box<dyn Session>, DriverError> {
+    let mut with_key = None;
+    if config.tls.as_ref().is_some_and(|t| t.key_file.is_some()) {
+        // A client key's passphrase, for this connect only.
+        let passphrase = secrets
+            .get(olv_core::key_passphrase_id(config.id))
+            .map_err(|e| DriverError::connect(e.to_string()))?;
+        if let Some(p) = passphrase {
+            let mut c = config.clone();
+            if let Some(t) = c.tls.as_mut() {
+                t.key_passphrase = Some(olv_core::Hidden(p));
+            }
+            with_key = Some(c);
+        }
+    }
+    let config = with_key.as_ref().unwrap_or(config);
     let session: Box<dyn Session> = match config.engine {
         #[cfg(feature = "sqlite")]
         Engine::Sqlite => Box::new(sqlite::SqliteSession::open(config).await?),

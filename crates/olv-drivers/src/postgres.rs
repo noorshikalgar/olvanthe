@@ -999,10 +999,78 @@ mod pg_tls {
         }
     }
 
+    /// SCRAM-SHA-256-PLUS binds the sign-in to this TLS session, so a
+    /// man in the middle (possible when the certificate is not checked)
+    /// cannot relay it: the server sees another certificate's hash.
     impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream for RustlsStream<S> {
         fn channel_binding(&self) -> ChannelBinding {
-            ChannelBinding::none()
+            let (_, session) = self.0.get_ref();
+            match session
+                .peer_certificates()
+                .and_then(|c| c.first())
+                .and_then(|c| end_point(c))
+            {
+                Some(hash) => ChannelBinding::tls_server_end_point(hash),
+                None => ChannelBinding::none(),
+            }
         }
+    }
+
+    /// RFC 5929 `tls-server-end-point`: the hash of the server's
+    /// certificate, by the hash of its signature algorithm (SHA-256 for MD5
+    /// and SHA-1). `None` for algorithms PostgreSQL cannot bind either
+    /// (Ed25519, RSA-PSS): SCRAM then runs without the binding.
+    pub(super) fn end_point(cert: &[u8]) -> Option<Vec<u8>> {
+        const RSA: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01];
+        const ECDSA_SHA1: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x01];
+        const ECDSA: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03];
+        use ring::digest::{SHA256, SHA384, SHA512};
+        let oid = signature_oid(cert)?;
+        let hash = match oid {
+            [p @ .., 4 | 5 | 11] if p == RSA => &SHA256,
+            [p @ .., 12] if p == RSA => &SHA384,
+            [p @ .., 13] if p == RSA => &SHA512,
+            p if p == ECDSA_SHA1 => &SHA256,
+            [p @ .., 2] if p == ECDSA => &SHA256,
+            [p @ .., 3] if p == ECDSA => &SHA384,
+            [p @ .., 4] if p == ECDSA => &SHA512,
+            _ => return None,
+        };
+        Some(ring::digest::digest(hash, cert).as_ref().to_vec())
+    }
+
+    /// One DER element: tag, contents, what follows.
+    fn tlv(d: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+        let (&tag, d) = d.split_first()?;
+        let (&first, mut d) = d.split_first()?;
+        let len = if first < 0x80 {
+            first as usize
+        } else {
+            let n = (first & 0x7f) as usize;
+            if n == 0 || n > 4 || d.len() < n {
+                return None;
+            }
+            let len = d[..n].iter().fold(0usize, |l, &b| (l << 8) | b as usize);
+            d = &d[n..];
+            len
+        };
+        (d.len() >= len).then(|| (tag, &d[..len], &d[len..]))
+    }
+
+    /// Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm
+    /// SEQUENCE { algorithm OID, … }, signature }: the OID's bytes.
+    pub(super) fn signature_oid(cert: &[u8]) -> Option<&[u8]> {
+        let (0x30, body, _) = tlv(cert)? else {
+            return None;
+        };
+        let (_, _, after_tbs) = tlv(body)?;
+        let (0x30, alg, _) = tlv(after_tbs)? else {
+            return None;
+        };
+        let (0x06, oid, _) = tlv(alg)? else {
+            return None;
+        };
+        Some(oid)
     }
 }
 
@@ -1568,6 +1636,53 @@ mod tls_tests {
         }
     }
 
+    /// The certificate's hash for SCRAM channel binding, by its signature
+    /// algorithm; anything that is not a certificate gives none.
+    #[test]
+    fn end_point_hashes_by_the_signature_algorithm() {
+        use rustls::pki_types::{pem::PemObject, CertificateDer};
+        let Ok(cert) = CertificateDer::from_pem_file(certs().join("server.crt")) else {
+            eprintln!("no TLS lab certificates; skipping");
+            return;
+        };
+        // sha256WithRSAEncryption, 1.2.840.113549.1.1.11
+        assert_eq!(
+            pg_tls::signature_oid(&cert),
+            Some(&[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b][..])
+        );
+        let hash = pg_tls::end_point(&cert).unwrap();
+        assert_eq!(hash.len(), 32);
+        assert_eq!(
+            hash,
+            ring::digest::digest(&ring::digest::SHA256, &cert).as_ref()
+        );
+        assert_eq!(pg_tls::end_point(b"not a certificate"), None);
+        assert_eq!(pg_tls::end_point(&cert[..40]), None, "cut short");
+    }
+
+    /// The sign-in is bound to the TLS session (SCRAM-SHA-256-PLUS): with
+    /// channel binding required, the lab still lets us in.
+    #[tokio::test]
+    async fn scram_is_bound_to_the_tls_session() {
+        let Some((c, pass)) = lab(TlsMode::Require, None) else {
+            return;
+        };
+        let mut pg = tokio_postgres::Config::new();
+        pg.host(c.host.as_deref().unwrap())
+            .port(c.port.unwrap())
+            .user(c.user.as_deref().unwrap())
+            .password(pass.unwrap())
+            .dbname(c.database.as_deref().unwrap())
+            .ssl_mode(tokio_postgres::config::SslMode::Require)
+            .channel_binding(tokio_postgres::config::ChannelBinding::Require);
+        let tls = pg_tls::MakeRustls::new(crate::tls::setup(&c).unwrap());
+        let (client, conn) = pg.connect(tls).await.expect("bound sign-in");
+        let task = tokio::spawn(conn);
+        client.simple_query("select 1").await.unwrap();
+        drop(client);
+        let _ = task.await;
+    }
+
     #[tokio::test]
     async fn prefer_encrypts_and_off_does_not() {
         let Some((c, pass)) = lab(TlsMode::Prefer, None) else {
@@ -1660,6 +1775,26 @@ mod tls_tests {
         c.tls.as_mut().unwrap().key_file = file("server.key");
         let why = fails(&c, &None).await;
         assert!(why.contains("does not belong to the certificate"), "{why}");
+
+        // The same key behind a passphrase: the keychain has it.
+        let Some((enc, passphrase)) = crate::tls::tests::encrypted_lab_key() else {
+            eprintln!("no openssl; skipping the passphrase part");
+            return;
+        };
+        c.tls.as_mut().unwrap().key_file = Some(enc.to_string_lossy().into_owned());
+        let secrets = olv_core::MemorySecrets::default();
+        let Err(e) = crate::connect(&c, &secrets).await else {
+            panic!("no passphrase saved")
+        };
+        assert!(e.message.contains("Key passphrase"), "{}", e.message);
+        olv_core::SecretStore::set(&secrets, olv_core::key_passphrase_id(c.id), &passphrase)
+            .unwrap();
+        let mut s = crate::connect(&c, &secrets).await.unwrap();
+        assert!(format!("{:?}", c.tls).contains("key_passphrase: None"));
+        let mut sink = crate::CollectSink::default();
+        s.execute("select current_user", &mut sink).await.unwrap();
+        assert_eq!(sink.rows[0][0], Value::Text("certuser".into()));
+        let _ = std::fs::remove_file(&enc);
     }
 
     /// Cancel opens a second connection: it must use TLS too (the lab

@@ -2546,6 +2546,23 @@ fn palette_type(f: &mut Fixture, text: &str) {
     f.cx.run_until_parked();
 }
 
+/// "Edit connection" in the palette opens the dialog on the active one.
+#[gpui::test]
+fn palette_edits_the_active_connection(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let active =
+        f.ws.read_with(&f.cx, |w, _| w.doc.active)
+            .expect("one is active");
+    f.cx.simulate_keystrokes("ctrl-shift-p");
+    palette_type(&mut f, "edit conn");
+    f.cx.simulate_keystrokes("enter");
+    f.cx.run_until_parked();
+    f.ws.read_with(&f.cx, |w, _| {
+        assert!(w.palette.is_none());
+        assert_eq!(w.form.as_ref().expect("dialog open").editing, Some(active));
+    });
+}
+
 /// Ctrl+Shift+P opens it; Enter runs the picked command where focus was;
 /// Esc closes it.
 #[gpui::test]
@@ -3188,6 +3205,68 @@ fn clickhouse_has_a_security_row(cx: &mut TestAppContext) {
         assert_eq!(form_tls(&f), want, "{host}");
         click(&mut f, "form-cancel");
     }
+}
+
+/// Browse… fills a file field from the system's file picker: the CA file,
+/// and the SQLite file (whose name then becomes the Name hint). Cancelling
+/// the picker changes nothing.
+#[gpui::test]
+fn browse_fills_the_file_fields(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let ca = f._dir.path().join("corp-ca.pem");
+    f.cx.simulate_keystrokes("ctrl-n");
+    f.cx.run_until_parked();
+    click(&mut f, "tls-verify-full");
+    assert!(on_screen(&mut f, "browse-ca"));
+    // Below the fold of the test window: what its button runs.
+    let browse_ca = |f: &mut Fixture| {
+        let ws = f.ws.clone();
+        f.cx.update(|window, cx| {
+            ws.update(cx, |w, cx| {
+                let ca = w.form.as_ref().unwrap().ca_file.clone();
+                w.browse_into(ca, window, cx)
+            })
+        });
+        f.cx.run_until_parked();
+    };
+    browse_ca(&mut f);
+    assert!(f.cx.did_prompt_for_paths());
+    let picked = ca.clone();
+    f.cx.simulate_path_prompt_response(move |o| {
+        assert!(o.files && !o.directories && !o.multiple);
+        Some(vec![picked])
+    });
+    f.cx.run_until_parked();
+    assert_eq!(input_text(&f, |f| &f.ca_file), ca.display().to_string());
+    browse_ca(&mut f);
+    f.cx.simulate_path_prompt_response(|_| None);
+    f.cx.run_until_parked();
+    assert_eq!(
+        input_text(&f, |f| &f.ca_file),
+        ca.display().to_string(),
+        "cancel keeps it"
+    );
+
+    click(&mut f, "eng-sqlite");
+    click(&mut f, "browse-path");
+    let db = f._dir.path().join("shop.sqlite");
+    let picked = db.clone();
+    f.cx.simulate_path_prompt_response(move |_| Some(vec![picked]));
+    f.cx.run_until_parked();
+    assert_eq!(input_text(&f, |f| &f.path), db.display().to_string());
+    f.ws.read_with(&f.cx, |w, cx| {
+        let hint = w
+            .form
+            .as_ref()
+            .unwrap()
+            .name
+            .read(cx)
+            .presentation()
+            .placeholder()
+            .to_string();
+        assert!(hint.contains("shop"), "{hint}");
+    });
+    click(&mut f, "form-cancel");
 }
 
 /// File mistakes are said in the dialog, before any connect.
@@ -6331,4 +6410,146 @@ fn a_macro_opens_a_terminal_and_a_results_tab(cx: &mut TestAppContext) {
         assert_eq!(items.table.read(cx).delegate().result.rows.len(), 3);
         assert!(w.toast.as_ref().is_some_and(|t| t.contains("tabs")));
     });
+}
+
+/// A client key with a passphrase: the dialog takes it (masked), Test
+/// connection uses it, Save puts it in the keychain (never in the file),
+/// and it goes when the key file or the connection goes. The sign-in part
+/// needs the TLS lab (`OLV_TEST_PG_TLS`) and openssl.
+#[gpui::test]
+fn a_key_passphrase_goes_to_the_keychain(cx: &mut TestAppContext) {
+    use olv_core::SecretStore as _;
+    let mut f = setup(cx, Environment::Local);
+    let lab = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tls-lab");
+    let lab_url = std::env::var("OLV_TEST_PG_TLS").ok();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let passphrase = format!("pp-{nanos:x}");
+    let enc = std::env::temp_dir().join(format!("olv-journey-{nanos:x}.key"));
+    let made = lab.join("client.key").exists()
+        && std::process::Command::new("openssl")
+            .args(["pkcs8", "-topk8", "-v2", "aes-256-cbc", "-in"])
+            .arg(lab.join("client.key"))
+            .arg("-out")
+            .arg(&enc)
+            .arg("-passout")
+            .arg(format!("pass:{passphrase}"))
+            .output()
+            .is_ok_and(|o| o.status.success());
+    if !made {
+        // No lab certificates: any file stands in for the key.
+        std::fs::write(&enc, "not used").unwrap();
+    }
+    let path = |p: &std::path::Path| p.to_string_lossy().into_owned();
+    let (mut pg, password) = match &lab_url {
+        Some(url) => pg_config(url),
+        None => (
+            ConnectionConfig::new("certs", olv_core::Engine::Postgres),
+            String::new(),
+        ),
+    };
+    pg.user = Some("certuser".into());
+    pg.tls = Some(olv_core::TlsSettings {
+        mode: olv_core::TlsMode::VerifyFull,
+        ca_file: Some(path(&enc)),
+        cert_file: Some(path(&enc)),
+        key_file: Some(path(&enc)),
+        ..Default::default()
+    });
+    if made {
+        let t = pg.tls.as_mut().unwrap();
+        t.ca_file = Some(path(&lab.join("ca.crt")));
+        t.cert_file = Some(path(&lab.join("client.crt")));
+    }
+    let secrets = Arc::new(MemorySecrets::default());
+    let id = pg.id;
+    let pp_id = olv_core::key_passphrase_id(id);
+    f.ws.update(&mut f.cx, |w, _| {
+        w.store.upsert(pg.clone()).unwrap();
+        w.secrets = secrets.clone();
+    });
+    let _ = password;
+    let ws = f.ws.clone();
+    let edit = |f: &mut Fixture| {
+        let ws = f.ws.clone();
+        f.cx.update(|window, cx| ws.update(cx, |w, cx| w.edit_connection(id, window, cx)));
+        f.cx.run_until_parked();
+    };
+    let field = |f: &Fixture| {
+        f.ws.read_with(&f.cx, |w, _| {
+            w.form.as_ref().unwrap().key_passphrase.clone()
+        })
+    };
+    let hint = |f: &Fixture| {
+        let e = field(f);
+        f.ws.read_with(&f.cx, |_, cx| {
+            e.read(cx).presentation().placeholder().to_string()
+        })
+    };
+    edit(&mut f);
+    assert!(on_screen(&mut f, "key-passphrase"));
+    assert_eq!(hint(&f), "Only if the key has one");
+
+    if made && lab_url.is_some() {
+        // certuser signs in with the certificate alone: no password.
+        click(&mut f, "form-test");
+        wait(
+            &mut f,
+            "test failed",
+            |w| matches!(&w.form.as_ref().unwrap().test, ConnTest::Failed(m) if m.contains("Key passphrase")),
+        );
+        let e = field(&f);
+        let p = passphrase.clone();
+        f.cx.update(|window, cx| e.update(cx, |s, cx| s.set_value(p, window, cx)));
+        click(&mut f, "form-test");
+        wait(
+            &mut f,
+            "test passed",
+            |w| matches!(&w.form.as_ref().unwrap().test, ConnTest::Ok(m) if m.contains("· TLS ·")),
+        );
+    } else {
+        let e = field(&f);
+        let p = passphrase.clone();
+        f.cx.update(|window, cx| e.update(cx, |s, cx| s.set_value(p, window, cx)));
+    }
+    click(&mut f, "form-save");
+    assert!(f.ws.read_with(&f.cx, |w, _| w.form.is_none()), "saved");
+    assert_eq!(
+        secrets.get(pp_id).unwrap().as_deref(),
+        Some(passphrase.as_str())
+    );
+    let saved = f.ws.read_with(&f.cx, |w, _| {
+        std::fs::read_to_string(w.store.path()).unwrap()
+    });
+    assert!(!saved.contains(&passphrase), "never in the file");
+
+    // Editing again: kept, and an empty field keeps it.
+    edit(&mut f);
+    assert_eq!(hint(&f), "Saved in the keychain (type to change)");
+    click(&mut f, "form-save");
+    assert_eq!(
+        secrets.get(pp_id).unwrap().as_deref(),
+        Some(passphrase.as_str())
+    );
+
+    // No client key any more: the passphrase goes too.
+    edit(&mut f);
+    let (cert, key) = f.ws.read_with(&f.cx, |w, _| {
+        let form = w.form.as_ref().unwrap();
+        (form.cert_file.clone(), form.key_file.clone())
+    });
+    f.cx.update(|window, cx| {
+        cert.update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        key.update(cx, |s, cx| s.set_value(String::new(), window, cx));
+    });
+    click(&mut f, "form-save");
+    assert_eq!(secrets.get(pp_id).unwrap(), None);
+
+    // And with the connection.
+    secrets.set(pp_id, "again").unwrap();
+    f.cx.update(|_, cx| ws.update(cx, |w, cx| w.delete_connection(id, cx)));
+    assert_eq!(secrets.get(pp_id).unwrap(), None);
+    let _ = std::fs::remove_file(&enc);
 }

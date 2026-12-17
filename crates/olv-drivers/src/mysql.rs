@@ -2115,6 +2115,20 @@ mod tls_tests {
         tls.key_file = Some(lab("client.key").unwrap().to_string_lossy().into_owned());
         let mut s = MySqlSession::connect(&cfg, None).await.unwrap();
         assert_eq!(whoami(&mut s).await, "certuser@%");
+
+        // The same key behind a passphrase, from the keychain.
+        let Some((enc, passphrase)) = crate::tls::tests::encrypted_lab_key() else {
+            return;
+        };
+        cfg.tls.as_mut().unwrap().key_file = Some(enc.to_string_lossy().into_owned());
+        let secrets = olv_core::MemorySecrets::default();
+        olv_core::SecretStore::set(&secrets, olv_core::key_passphrase_id(cfg.id), &passphrase)
+            .unwrap();
+        let mut s = crate::connect(&cfg, &secrets).await.unwrap();
+        let mut sink = crate::CollectSink::default();
+        s.execute("SELECT CURRENT_USER()", &mut sink).await.unwrap();
+        assert_eq!(sink.rows[0][0], Value::Text("certuser@%".into()));
+        let _ = std::fs::remove_file(&enc);
     }
 
     #[tokio::test]

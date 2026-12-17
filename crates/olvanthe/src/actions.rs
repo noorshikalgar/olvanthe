@@ -26,6 +26,7 @@ actions!(
         Reconnect,
         Disconnect,
         CopyConnectionUrl,
+        EditConnection,
         ConfirmDanger,
         CancelDanger,
         ShowHistory,

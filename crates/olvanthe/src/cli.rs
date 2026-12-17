@@ -379,6 +379,7 @@ mod tests {
             ca_file: Some("C:/My Certs/ca.pem".into()),
             cert_file: Some("me.crt".into()),
             key_file: Some("me.key".into()),
+            ..Default::default()
         });
         let url = connection_url(&c);
         assert_eq!(url, "postgres://app_rw@db-1.internal:5432/orders?sslmode=verify-full&sslrootcert=C:/My%20Certs/ca.pem&sslcert=me.crt&sslkey=me.key");
@@ -437,6 +438,7 @@ mod tests {
             ca_file: Some("C:/certs/ca.pem".into()),
             cert_file: Some("me.crt".into()),
             key_file: Some("me.key".into()),
+            ..Default::default()
         });
         let a = args(&c, "mysql");
         for want in [

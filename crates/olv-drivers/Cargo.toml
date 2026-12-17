@@ -10,9 +10,9 @@ authors.workspace = true
 [features]
 default = ["sqlite", "postgres", "mysql", "mssql", "clickhouse"]
 sqlite = ["dep:rusqlite"]
-postgres = ["dep:tokio-postgres", "tls"]
+postgres = ["dep:tokio-postgres", "tls", "dep:ring"]
 # Shared rustls set-up (certificate checks, CA and client files, messages).
-tls = ["dep:rustls", "dep:tokio-rustls", "dep:rustls-native-certs"]
+tls = ["dep:rustls", "dep:tokio-rustls", "dep:rustls-native-certs", "dep:pkcs8"]
 mysql = ["dep:mysql_async", "tls"]
 mssql = ["dep:tiberius", "dep:tokio-util", "tls"]
 clickhouse = [
@@ -36,6 +36,8 @@ tokio.workspace = true
 futures.workspace = true
 rusqlite = { workspace = true, optional = true }
 tokio-postgres = { workspace = true, optional = true }
+ring = { workspace = true, optional = true }
+pkcs8 = { workspace = true, optional = true }
 mysql_async = { workspace = true, optional = true }
 tiberius = { workspace = true, optional = true }
 tokio-util = { workspace = true, optional = true }

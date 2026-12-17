@@ -1409,6 +1409,7 @@ fn client(tls: &TlsSettings, real_name: Option<&str>) -> Result<Http, DriverErro
         ca_file: tls.ca_file.clone(),
         cert_file: None,
         key_file: None,
+        key_passphrase: None,
     })?;
     let builder = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config(config)

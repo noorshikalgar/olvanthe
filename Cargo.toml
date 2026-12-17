@@ -21,6 +21,8 @@ olv-macro = { path = "crates/olv-macro" }
 gpui-kit = "=0.10.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
 tokio-postgres = "0.7"
+ring = "0.17"
+pkcs8 = { version = "0.11", features = ["encryption", "pem", "std"] }
 tiberius = { version = "0.13", default-features = false, features = ["tds73", "rustls"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 # ClickHouse over HTTP. All already built for gpui-kit; ring, as russh uses.

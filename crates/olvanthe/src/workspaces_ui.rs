@@ -505,6 +505,7 @@ impl Workspace {
         if let Ok(store) = ConnectionStore::load(self.workspaces.connections_path(id)) {
             for c in store.all() {
                 let _ = self.secrets.delete(c.id);
+                let _ = self.secrets.delete(olv_core::key_passphrase_id(c.id));
             }
         }
         match self.workspaces.remove(id) {

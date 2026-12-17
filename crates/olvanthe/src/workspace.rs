@@ -186,6 +186,8 @@ pub(crate) struct ConnectionForm {
     pub(crate) ca_file: Entity<InputState>,
     pub(crate) cert_file: Entity<InputState>,
     pub(crate) key_file: Entity<InputState>,
+    /// The client key's passphrase (masked; kept in the keychain).
+    pub(crate) key_passphrase: Entity<InputState>,
     error: Option<String>,
 }
 
@@ -669,6 +671,7 @@ pub(crate) fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("Connect / reconnect", Box::new(Reconnect)),
         ("Disconnect", Box::new(Disconnect)),
         ("Copy connection URL", Box::new(CopyConnectionUrl)),
+        ("Edit connection", Box::new(EditConnection)),
         (
             "Open connection in terminal (CLI)",
             Box::new(OpenInTerminal),
@@ -4130,6 +4133,21 @@ impl Workspace {
         let ca_file = tls_file(&tls.ca_file, "Empty: the CAs this PC trusts", window, cx);
         let cert_file = tls_file(&tls.cert_file, "client.crt (PEM)", window, cx);
         let key_file = tls_file(&tls.key_file, "client.key (PEM)", window, cx);
+        let has_key_passphrase = saved.as_ref().is_some_and(|c| {
+            matches!(
+                self.secrets.get(olv_core::key_passphrase_id(c.id)),
+                Ok(Some(_))
+            )
+        });
+        let passphrase_hint = match has_key_passphrase {
+            true => "Saved in the keychain (type to change)",
+            false => "Only if the key has one",
+        };
+        let key_passphrase = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder(passphrase_hint)
+        });
         // New: the URL first (paste and go). Editing: the name.
         if edit.is_some() {
             name.update(cx, |s, cx| s.focus(window, cx));
@@ -4167,6 +4185,7 @@ impl Workspace {
             ca_file,
             cert_file,
             key_file,
+            key_passphrase,
             error: None,
         });
         if let Some(f) = &self.form {
@@ -4180,6 +4199,7 @@ impl Workspace {
                 &f.ca_file,
                 &f.cert_file,
                 &f.key_file,
+                &f.key_passphrase,
             ]
             .map(|e| e.clone());
             let edits = watched
@@ -4406,6 +4426,7 @@ impl Workspace {
                         ca_file: opt(read(&form.ca_file, cx)).filter(|_| form.tls_mode.checks_ca()),
                         cert_file: opt(read(&form.cert_file, cx)).filter(|_| client),
                         key_file: opt(read(&form.key_file, cx)).filter(|_| client),
+                        key_passphrase: None,
                     };
                     if tls.cert_file.is_some() != tls.key_file.is_some() {
                         return fail(
@@ -4460,6 +4481,26 @@ impl Workspace {
                 cx.notify();
                 return;
             }
+        }
+        // The key's passphrase: kept while a key file is set, gone with it.
+        let passphrase_id = olv_core::key_passphrase_id(config.id);
+        let passphrase = self
+            .form
+            .as_ref()
+            .map(|f| f.key_passphrase.read(cx).value().to_string())
+            .unwrap_or_default();
+        let has_key = config.tls.as_ref().is_some_and(|t| t.key_file.is_some());
+        let kept = match (has_key, passphrase.is_empty()) {
+            (true, false) => self.secrets.set(passphrase_id, &passphrase),
+            (true, true) => Ok(()),
+            (false, _) => self.secrets.delete(passphrase_id),
+        };
+        if let Err(e) = kept {
+            if let Some(f) = &mut self.form {
+                f.error = Some(e.to_string());
+            }
+            cx.notify();
+            return;
         }
         let id = config.id;
         if let Err(e) = self.store.upsert(config) {
@@ -4520,9 +4561,15 @@ impl Workspace {
             return;
         };
         let route = olv_core::ssh_route(self.store.all(), &config);
+        let passphrase = self
+            .form
+            .as_ref()
+            .map(|f| f.key_passphrase.read(cx).value().to_string())
+            .filter(|p| !p.is_empty());
         let secrets: Arc<dyn SecretStore> = Arc::new(TypedPassword {
             id: config.id,
             password: Some(password).filter(|p| !p.is_empty()),
+            passphrase,
             inner: self.secrets.clone(),
         });
         let pool = self.ssh_pool.clone();
@@ -4738,6 +4785,7 @@ impl Workspace {
             return;
         }
         let _ = self.secrets.delete(id);
+        let _ = self.secrets.delete(olv_core::key_passphrase_id(id));
         self.save_session(cx);
         self.info(Level::Info, format!("Deleted {name}."));
         cx.notify();
@@ -4865,14 +4913,21 @@ fn transport_words(t: Transport, host: &str, tunnel: bool) -> Option<(bool, &'st
 struct TypedPassword {
     id: Uuid,
     password: Option<String>,
+    /// The client key's passphrase, when typed.
+    passphrase: Option<String>,
     inner: Arc<dyn SecretStore>,
 }
 
 impl SecretStore for TypedPassword {
     fn get(&self, id: Uuid) -> Result<Option<String>, olv_core::SecretError> {
-        match (&self.password, id == self.id) {
-            (Some(p), true) => Ok(Some(p.clone())),
-            _ => self.inner.get(id),
+        let typed = match id {
+            _ if id == self.id => &self.password,
+            _ if id == olv_core::key_passphrase_id(self.id) => &self.passphrase,
+            _ => &None,
+        };
+        match typed {
+            Some(p) => Ok(Some(p.clone())),
+            None => self.inner.get(id),
         }
     }
     fn set(&self, id: Uuid, secret: &str) -> Result<(), olv_core::SecretError> {
@@ -6041,6 +6096,76 @@ impl Workspace {
             })
     }
 
+    /// A path field with a Browse… button that fills it from the system's
+    /// file picker.
+    fn file_input(
+        &self,
+        id: &'static str,
+        e: &Entity<InputState>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let target = e.clone();
+        h_flex()
+            .gap_1()
+            .child(div().flex_1().min_w_0().child(Input::new(e)))
+            .child(
+                button(id)
+                    .debug_selector(move || id.into())
+                    .outline()
+                    .small()
+                    .icon(icons::folder())
+                    .label("Browse…")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.browse_into(target.clone(), window, cx)
+                    })),
+            )
+            .into_any_element()
+    }
+
+    /// Opens the file picker; the picked file's full path goes in `target`.
+    pub(crate) fn browse_into(
+        &mut self,
+        target: Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let picked = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let paths = match picked.await {
+                Ok(Ok(Some(paths))) => paths,
+                // Cancelled: nothing changes.
+                Ok(Ok(None)) => return,
+                Ok(Err(e)) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(f) = &mut this.form {
+                            f.error = Some(format!("Could not open the file picker: {e}"));
+                        }
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(_) => return,
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                let text = path.display().to_string();
+                target.update(cx, |s, cx| s.set_value(text, window, cx));
+                // Setting a value in code sends no change event.
+                this.forget_test(cx);
+                this.refresh_name_hint(window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// The dialog's Security row: the TLS mode, what it does, and the
     /// files it may need.
     fn render_tls_fields(&self, f: &ConnectionForm, cx: &mut Context<Self>) -> impl IntoElement {
@@ -6051,14 +6176,21 @@ impl Workspace {
                 .text_color(colors::text_soft())
                 .child(t)
         };
-        let file = |t: &'static str, e: &Entity<InputState>| {
+        let file = |t: &'static str, input: AnyElement| {
             v_flex()
                 .flex_1()
                 .min_w_0()
                 .gap_1()
                 .child(label(t))
-                .child(Input::new(e))
+                .child(input)
         };
+        let ca = self.file_input("browse-ca", &f.ca_file, cx);
+        let cert = self.file_input("browse-cert", &f.cert_file, cx);
+        let key = self.file_input("browse-key", &f.key_file, cx);
+        let passphrase = div()
+            .debug_selector(|| "key-passphrase".into())
+            .child(Input::new(&f.key_passphrase).mask_toggle())
+            .into_any_element();
         let mode_btn = |m: TlsMode| {
             let id = format!("tls-{}", m.label().to_lowercase().replace(' ', "-"));
             let sel = id.clone();
@@ -6093,7 +6225,7 @@ impl Workspace {
                     )
                     .child(small_text(mode.explain_for(f.engine))),
             )
-            .when(mode.checks_ca(), |d| d.child(file("CA file", &f.ca_file)))
+            .when(mode.checks_ca(), |d| d.child(file("CA file", ca)))
             .when(
                 mode != TlsMode::Off && takes_client_certificate(f.engine),
                 |d| {
@@ -6104,10 +6236,11 @@ impl Workspace {
                             .id("tls-files")
                             .debug_selector(|| "tls-files".into())
                             .gap_2()
-                            .child(file("Client certificate", &f.cert_file))
-                            .child(file("Client key", &f.key_file))
+                            .child(file("Client certificate", cert))
+                            .child(file("Client key", key))
+                            .child(file("Key passphrase", passphrase))
                             .child(small_text(
-                                "Only when the server asks for one. Only the file paths are saved.",
+                                "Only when the server asks for one. The file paths are saved; the passphrase goes to the keychain.",
                             )),
                     )
                 },
@@ -6292,7 +6425,7 @@ impl Workspace {
             body = body.child(field("Name", input(&f.name))).child(
                 v_flex()
                     .gap_1()
-                    .child(field("File", input(&f.path)))
+                    .child(field("File", self.file_input("browse-path", &f.path, cx)))
                     .child(small_text("The full path to the .sqlite or .db file.")),
             );
         }
@@ -6321,7 +6454,10 @@ impl Workspace {
                     ),
                 )
                 .when(f.ssh_auth == SshAuthChoice::Key, |d| {
-                    d.child(field("Key file", input(&f.path)))
+                    d.child(field(
+                        "Key file",
+                        self.file_input("browse-key-file", &f.path, cx),
+                    ))
                 })
                 .when(f.ssh_auth != SshAuthChoice::Agent, |d| {
                     d.child(
@@ -7844,6 +7980,18 @@ impl Workspace {
         }
     }
 
+    /// The palette's "Edit connection": the active one.
+    fn edit_active_connection(
+        &mut self,
+        _: &EditConnection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.doc.active {
+            self.edit_connection(id, window, cx);
+        }
+    }
+
     fn close_active_tab(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
         self.close_tab(self.active_tab, window, cx);
     }
@@ -8982,6 +9130,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::reconnect))
             .on_action(cx.listener(Self::disconnect))
             .on_action(cx.listener(Self::copy_connection_url))
+            .on_action(cx.listener(Self::edit_active_connection))
             .on_action(cx.listener(Self::open_palette))
             .on_action(cx.listener(Self::show_history_action))
             .on_action(cx.listener(Self::show_value))

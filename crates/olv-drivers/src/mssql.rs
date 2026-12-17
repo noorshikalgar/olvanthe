@@ -115,6 +115,7 @@ impl MsSqlSession {
                 ca_file: tls.ca_file.clone(),
                 cert_file: None,
                 key_file: None,
+                key_passphrase: None,
             },
             true,
         )?;

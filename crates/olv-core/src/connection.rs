@@ -223,8 +223,25 @@ impl TlsMode {
     }
 }
 
+/// A secret held in memory for a moment (never saved): its Debug text says
+/// nothing.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Hidden(pub String);
+
+impl std::fmt::Debug for Hidden {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<hidden>")
+    }
+}
+
+/// Where the keychain keeps a connection's client-key passphrase: next to
+/// its password, under an id made from the connection's.
+pub fn key_passphrase_id(id: Uuid) -> Uuid {
+    Uuid::from_u128(id.as_u128() ^ 0x6b65_7970_6173_7370_6872_6173_6521_0001)
+}
+
 /// TLS settings of a database connection. File paths only: a key's
-/// passphrase would go in the keychain, never here.
+/// passphrase lives in the keychain and is filled in for a connect only.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TlsSettings {
     #[serde(default)]
@@ -236,9 +253,13 @@ pub struct TlsSettings {
     /// A client certificate (PEM), for servers that ask for one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert_file: Option<String>,
-    /// The client certificate's private key (PEM, not encrypted).
+    /// The client certificate's private key (PEM; PKCS#8 when it has a
+    /// passphrase).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_file: Option<String>,
+    /// The key's passphrase, from the keychain for this connect. Never saved.
+    #[serde(skip)]
+    pub key_passphrase: Option<Hidden>,
 }
 
 /// A saved connection profile. It never holds a secret: passwords live in
