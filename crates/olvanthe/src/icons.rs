@@ -44,7 +44,9 @@ icons! {
     view => "eye",
     // Toolbar
     play => "play",
-    run_script => "file-play",
+    run_script => "list-video",
+    format => "text-align-start",
+    explain => "list-tree",
     stop => "square",
     commit => "check",
     rollback => "undo-2",
@@ -88,7 +90,6 @@ icons! {
     edit => "pencil",
     delete => "trash",
     arrow_right => "arrow-right",
-    switcher => "chevrons-up-down",
     workspace => "layers",
     ok_check => "check",
     generate => "wand-sparkles",
@@ -101,6 +102,10 @@ icons! {
     sort_down => "arrow-down",
     filter => "funnel",
     filter_off => "funnel-x",
+    panel_left => "panel-left",
+    index => "hash",
+    schema => "folder",
+    column => "columns-2",
 }
 
 #[cfg(test)]

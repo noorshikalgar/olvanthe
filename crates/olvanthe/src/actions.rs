@@ -8,6 +8,9 @@ actions!(
         RunStatement,
         RunScript,
         PreviewAffectedRows,
+        FormatSql,
+        ExplainQuery,
+        FocusSideFind,
         CancelQuery,
         Commit,
         Rollback,
@@ -100,6 +103,8 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new(m!("."), CancelQuery, ctx),
             KeyBinding::new(m!("alt-enter"), Commit, ctx),
             KeyBinding::new("alt-enter", PreviewAffectedRows, ctx),
+            KeyBinding::new("shift-alt-f", FormatSql, ctx),
+            KeyBinding::new(m!("e"), ExplainQuery, ctx),
             KeyBinding::new(m!("alt-backspace"), Rollback, ctx),
             KeyBinding::new(m!("alt-a"), ToggleCommitMode, ctx),
             KeyBinding::new(m!("b"), ToggleSidePanel, ctx),
@@ -136,6 +141,14 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new(m!("f"), FilterResults, ctx),
         ]);
     }
+
+    // "/" jumps to the side's find field, but never while typing: not in a
+    // text field or editor, not in a terminal.
+    cx.bind_keys([KeyBinding::new(
+        "/",
+        FocusSideFind,
+        Some("Workspace && !Input && !Terminal"),
+    )]);
 
     // A macro tab: Ctrl+S saves the file.
     cx.bind_keys([

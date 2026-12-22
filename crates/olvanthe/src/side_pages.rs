@@ -399,11 +399,8 @@ impl Workspace {
             SettingsSection::Appearance => {
                 body = body.child(section("Theme"));
                 for (t, about) in [
-                    (
-                        ThemeChoice::Dark,
-                        "Warm dark grey with a soft orange accent. The default.",
-                    ),
-                    (ThemeChoice::Light, "Warm off-white, never pure white."),
+                    (ThemeChoice::Light, "Clean near-white with calm greys. The default."),
+                    (ThemeChoice::Dark, "Soft slate: dark, but not too dark."),
                     (
                         ThemeChoice::Bathory,
                         "Pure black, grey text, burnt-orange accent.",

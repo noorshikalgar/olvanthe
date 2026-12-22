@@ -210,6 +210,8 @@ pub(crate) enum ConfirmAction {
     /// Not destructive: asked only because terminals or tunnels would close.
     SwitchWorkspace(String),
     DeleteWorkspace(String),
+    /// Point this tab at a Prod connection: asked once, Enter keeps it as is.
+    SwitchToProd(Uuid),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -425,9 +427,12 @@ pub struct Workspace {
     /// Looks a command-line client up (tests pass their own).
     find_cli: fn(&str) -> Option<std::path::PathBuf>,
     active_tab: usize,
-    /// Briefly outlines a connection row after "show me" from the status bar.
+    /// Briefly outlines a connection row (sidebar "show me").
     reveal: Option<Uuid>,
-    reveal_task: Option<Task<()>>,
+    /// Side tree rows flipped from their default open/closed state.
+    pub(crate) side_toggled: std::collections::HashSet<String>,
+    /// Databases the side lists but no tab uses: their tables, loaded once.
+    pub(crate) side_browse: HashMap<Uuid, sidebar::Browse>,
     /// `session.toml`: restored at start, saved as the user works.
     session_path: std::path::PathBuf,
     /// `<data folder>/macros`: one `.rhai` file per macro.
@@ -475,15 +480,13 @@ pub const AUTOSAVE: std::time::Duration = std::time::Duration::from_secs(2);
 /// Fixed chrome sizes the floating sidebar lines up with.
 /// The rail: 32 px buttons with 6 px on each side, the same 6 px gap the
 /// islands keep from each other and from the window edge.
-const RAIL_W: f32 = 44.;
+const RAIL_W: f32 = 52.;
 const TITLE_H: f32 = 40.;
-const STATUS_H: f32 = 28.;
+const STATUS_H: f32 = 24.;
 
 /// How long a status-bar note stays.
 pub(crate) const NOTE_FOR: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// How long a revealed connection row stays outlined.
-pub const REVEAL: std::time::Duration = std::time::Duration::from_millis(1200);
 
 /// How long the "this ran" fill stays.
 pub const FLASH: std::time::Duration = std::time::Duration::from_millis(450);
@@ -834,10 +837,19 @@ pub(crate) fn thousands(n: u64) -> String {
     out
 }
 
+/// The words put before a statement to read its plan, per engine.
+fn explain_prefix(engine: Option<Engine>) -> Option<&'static str> {
+    match engine? {
+        Engine::Postgres | Engine::Mysql | Engine::ClickHouse => Some("EXPLAIN "),
+        Engine::Sqlite => Some("EXPLAIN QUERY PLAN "),
+        _ => None,
+    }
+}
+
 /// Default panel sizes, until the user drags them.
-const SIDE_WIDTH: f32 = 232.;
-/// The old default width: a saved 280 was never chosen, so it becomes the new one.
-const OLD_SIDE_WIDTH: f32 = 280.;
+const SIDE_WIDTH: f32 = 260.;
+/// Old default widths: a saved one was never chosen, so it becomes the new one.
+const OLD_SIDE_WIDTHS: [f32; 2] = [280., 232.];
 /// The narrowest the sidebar goes.
 const SIDE_MIN: f32 = 180.;
 const OUTPUT_HEIGHT: f32 = 360.;
@@ -945,7 +957,7 @@ impl Workspace {
     ) -> Self {
         let doc = Self::new_doc("Query 1".into(), DEMO_SQL, window, cx);
         let first = doc.id();
-        let schema_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter tables"));
+        let schema_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Find a database or table"));
         let schema_filter_changes = cx.subscribe(&schema_filter, |_, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 cx.notify();
@@ -993,7 +1005,8 @@ impl Workspace {
             peek_focus: cx.focus_handle(),
             tabs: vec![MainTab::Query(first)],
             reveal: None,
-            reveal_task: None,
+            side_toggled: Default::default(),
+            side_browse: Default::default(),
             session_path: std::path::PathBuf::new(),
             macros_dir: std::path::PathBuf::new(),
             macro_list: Vec::new(),
@@ -1055,7 +1068,7 @@ impl Workspace {
             .clamp(details::DETAILS_MIN, details::DETAILS_MAX);
         this.side_width = saved
             .side_width
-            .filter(|w| *w != OLD_SIDE_WIDTH)
+            .filter(|w| !OLD_SIDE_WIDTHS.contains(w))
             .unwrap_or(SIDE_WIDTH)
             .clamp(SIDE_MIN, 520.);
         this.output_height = saved
@@ -2179,7 +2192,7 @@ impl Workspace {
                     .child(tab.name.clone())
                     .child(
                         div()
-                            .font_weight(FontWeight::NORMAL)
+                            .font_weight(FontWeight(crate::fonts::UI_WEIGHT))
                             .text_color(colors::text_muted())
                             .child(thousands(rows as u64)),
                     )
@@ -3765,6 +3778,92 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Lays the SQL out, one clause per line: the selection if there is one,
+    /// else the whole editor. Nothing runs; Ctrl+Z puts the old text back.
+    fn format_sql(&mut self, _: &FormatSql, window: &mut Window, cx: &mut Context<Self>) {
+        let dialect = match self.doc.active.and_then(|id| self.store.get(id)).map(|c| c.engine) {
+            Some(Engine::Postgres) => olv_sql::FormatDialect::Postgres,
+            Some(Engine::SqlServer) => olv_sql::FormatDialect::SqlServer,
+            _ => olv_sql::FormatDialect::Generic,
+        };
+        let changed = self.doc.editor.update(cx, |e, cx| {
+            let text = e.value().to_string();
+            let sel = e.selected_range();
+            let out = if !sel.is_empty() && sel.end <= text.len() {
+                let part = &text[sel.clone()];
+                let new = olv_sql::format_sql(part, dialect);
+                if new == part {
+                    return false;
+                }
+                e.replace(new, window, cx);
+                true
+            } else {
+                if text.trim().is_empty() {
+                    return false;
+                }
+                let new = olv_sql::format_sql(&text, dialect);
+                if new == text {
+                    return false;
+                }
+                e.replace_all(new, window, cx);
+                true
+            };
+            e.focus(window, cx);
+            out
+        });
+        if changed {
+            self.refresh_target(cx);
+            self.note(format!("Formatted · {}+Z to undo", mod_key()), window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Explain: the plan for the statement under the cursor (or the
+    /// selection), read with the engine's EXPLAIN. The statement itself is
+    /// not run; EXPLAIN ANALYZE is left to the user to type.
+    fn explain(&mut self, _: &ExplainQuery, window: &mut Window, cx: &mut Context<Self>) {
+        let engine = self.active_config().map(|c| c.engine);
+        let Some(prefix) = explain_prefix(engine) else {
+            let what = engine.map(|e| e.label().to_string()).unwrap_or("this tab".into());
+            self.info(
+                Level::Warning,
+                format!("Explain is not ready for {what} yet; type the plan query by hand."),
+            );
+            self.doc.output_tab = OutputTab::Messages;
+            cx.notify();
+            return;
+        };
+        let (text, cursor, selection) = self.doc.editor.read_with(cx, |e, _| {
+            (e.value().to_string(), e.cursor(), e.selected_range())
+        });
+        let Some((_, range)) = run_target(&text, cursor, selection) else {
+            return;
+        };
+        let stmt = text[range.clone()].trim().trim_end_matches(';').trim_end().to_owned();
+        let sql = if stmt
+            .split_whitespace()
+            .next()
+            .is_some_and(|w| w.eq_ignore_ascii_case("explain"))
+        {
+            stmt
+        } else {
+            format!("{prefix}{stmt}")
+        };
+        self.flash(vec![range], window, cx);
+        self.doc.run_origins = vec![None];
+        self.start(vec![sql], false, window, cx);
+    }
+
+    /// "/": the Databases side, with its find field focused.
+    fn focus_side_find(&mut self, _: &FocusSideFind, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_side = true;
+        self.focus_mode = false;
+        self.side_view = SideView::Connections;
+        let f = self.schema_filter.clone();
+        f.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
     fn run_script(&mut self, _: &RunScript, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.doc.editor.read_with(cx, |e, _| e.value().to_string());
         let parts = olv_sql::split(&text);
@@ -5267,7 +5366,33 @@ impl Workspace {
             ConfirmAction::DeleteTunnel(id) => self.delete_tunnel(id, cx),
             ConfirmAction::SwitchWorkspace(id) => self.switch_workspace(&id, window, cx),
             ConfirmAction::DeleteWorkspace(id) => self.delete_workspace(&id, window, cx),
+            ConfirmAction::SwitchToProd(id) => self.connect(id, window, cx),
         }
+    }
+
+    /// The address bar's picker: any database at any time, text kept.
+    /// Moving a tab onto Prod from somewhere else asks once first.
+    pub(crate) fn pick_connection(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let to_prod = self
+            .store
+            .get(id)
+            .is_some_and(|c| c.environment == Environment::Prod);
+        let from_prod = self
+            .active_config()
+            .is_some_and(|c| c.environment == Environment::Prod);
+        if to_prod && !from_prod && self.doc.active != Some(id) {
+            let name = self.store.get(id).map(|c| c.name.clone()).unwrap_or_default();
+            self.ask(
+                format!("Switch this tab to {name} (Prod)?"),
+                "Your text stays. From now on, Run changes real data.".into(),
+                "Switch to Prod",
+                ConfirmAction::SwitchToProd(id),
+                window,
+                cx,
+            );
+            return;
+        }
+        self.connect(id, window, cx);
     }
 
     /// Forgets a saved connection. Refused while a tab on it has an open
@@ -5307,7 +5432,16 @@ impl Workspace {
                 .on_action(
                     cx.listener(|this, _: &ConnDialogClose, w, cx| this.close_confirm(w, cx)),
                 )
-                .on_action(cx.listener(|this, _: &ConnDialogSubmit, w, cx| this.confirm_yes(w, cx)))
+                .on_action(cx.listener(|this, _: &ConnDialogSubmit, w, cx| {
+                    if matches!(
+                        this.confirm.as_ref().map(|c| &c.action),
+                        Some(ConfirmAction::SwitchToProd(_))
+                    ) {
+                        this.close_confirm(w, cx)
+                    } else {
+                        this.confirm_yes(w, cx)
+                    }
+                }))
                 .child(dialog_header(
                     c.title.clone(),
                     "confirm-close",
@@ -5341,7 +5475,10 @@ impl Workspace {
                                     _ => b.danger(),
                                 })
                                 .label(c.yes)
-                                .tooltip(format!("{} (Enter)", c.yes))
+                                .tooltip(match c.action {
+                                    ConfirmAction::SwitchToProd(_) => c.yes.to_string(),
+                                    _ => format!("{} (Enter)", c.yes),
+                                })
                                 .on_click(cx.listener(|this, _, w, cx| this.confirm_yes(w, cx))),
                         ),
                 ),
@@ -6001,6 +6138,26 @@ fn small_text(s: impl Into<SharedString>) -> Div {
         .child(s.into())
 }
 
+/// The environment as a small soft-tint tag after a name.
+pub(crate) fn env_word(env: Environment) -> Div {
+    // A soft-tint tag (docs/design/fresh/mockup.html, "Soft tint"): Title
+    // case, never bold; Prod red, Staging amber, the rest grey.
+    let (bg, fg) = match env {
+        Environment::Prod => (colors::prod_tag(), colors::error_text()),
+        Environment::Staging => (colors::stg_tag(), colors::warn()),
+        _ => (colors::bg_selected(), colors::text_soft()),
+    };
+    div()
+        .flex_shrink_0()
+        .px(px(4.))
+        .rounded(px(3.))
+        .line_height(px(16.))
+        .text_size(px(ts::SMALL))
+        .bg(bg)
+        .text_color(fg)
+        .child(env.label())
+}
+
 fn env_dot(env: Environment, filled: bool) -> Div {
     let d = div().size(px(7.)).rounded_full().flex_shrink_0();
     if filled {
@@ -6080,7 +6237,8 @@ impl Workspace {
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let light = colors::is_light();
         let m = mod_key();
-        TitleBar::new().child(
+        // Flat: the kit paints a top-to-bottom gradient by default.
+        TitleBar::new().bg(colors::canvas()).child(
             h_flex()
                 .relative()
                 .w_full()
@@ -6111,7 +6269,9 @@ impl Workspace {
                         .left(relative(0.5))
                         .ml(px(-220.))
                         .w(px(440.))
-                        .h(px(28.))
+                        // 4 px clear of the window's top edge and the bar's bottom.
+                        .top(px(4.))
+                        .h(px(26.))
                         .px_3()
                         .gap_2()
                         .rounded(px(8.))
@@ -6268,7 +6428,7 @@ impl Workspace {
     fn render_side_content(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         match self.side_view {
             SideView::History => self.render_history(cx).into_any_element(),
-            SideView::Connections => self.render_db_page(cx).into_any_element(),
+            SideView::Connections => self.render_db_page(window, cx).into_any_element(),
             SideView::Terminal => self.render_terminal_page(cx).into_any_element(),
             SideView::Tunnels => self.render_tunnels_page(window, cx).into_any_element(),
             SideView::Macros => self.render_macros_page(cx),
@@ -6386,7 +6546,7 @@ impl Workspace {
             h_flex()
                 .id(id)
                 .debug_selector(move || id.into())
-                .size(px(32.))
+                .size(px(36.))
                 .justify_center()
                 .rounded(px(8.))
                 .text_color(if active {
@@ -6410,9 +6570,11 @@ impl Workspace {
             .h_full()
             .flex_shrink_0()
             .items_center()
-            .gap(px(2.))
+            .gap_1()
             .pt_1()
             .pb_2()
+            .border_r_1()
+            .border_color(colors::border())
             .child(
                 item(
                     "act-connections",
@@ -7119,31 +7281,37 @@ impl Workspace {
     /// transaction is open, like any switch).
     fn render_connection_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let cfg = self.active_config();
-        let current = self.doc.active;
-        let choices: Vec<(Uuid, String, Environment)> = self
-            .store
-            .all()
-            .iter()
-            .filter(|c| c.engine != Engine::Ssh)
-            .map(|c| (c.id, c.name.clone(), c.environment))
-            .collect();
-        let ws = cx.entity().downgrade();
+        let tip = cfg
+            .map(|c| {
+                format!(
+                    "{} · {} · {}. Where this tab runs: change it here",
+                    c.name,
+                    c.environment.label(),
+                    c.engine.label()
+                )
+            })
+            .unwrap_or_else(|| "Pick where this tab runs".into());
         button("conn-picker")
             .debug_selector(|| "conn-picker".into())
             .small()
-            .outline()
+            .ghost()
+            .rounded(px(0.))
+            .child(icons::database().size(px(14.)).text_color(colors::text_muted()))
             .when_some(cfg, |b, c| {
-                b.child(env_dot(
-                    c.environment,
-                    matches!(self.doc.conn, ConnState::Connected { .. }),
-                ))
-                .child(c.name.clone())
+                b.child(
+                    div()
+                        .max_w(px(240.))
+                        .truncate()
+                        .text_color(colors::text())
+                        .child(c.name.clone()),
+                )
+                .child(env_word(c.environment))
             })
             .when(cfg.is_none(), |b| {
                 b.child(
                     div()
-                        .text_color(colors::text_muted())
-                        .child("Pick a connection"),
+                        .text_color(colors::focus())
+                        .child("Choose a database"),
                 )
             })
             .child(
@@ -7151,30 +7319,9 @@ impl Workspace {
                     .size(px(12.))
                     .text_color(colors::text_muted()),
             )
-            .tooltip("The connection this tab runs on")
-            .dropdown_menu(move |mut menu, _, cx| {
-                menu = crate::menu_state::track_menu(menu, cx).min_w(px(MENU_MIN_W));
-                for (id, name, env) in choices.clone() {
-                    let ws = ws.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(format!("{name}  ·  {}", env.label()))
-                            .checked(current == Some(id))
-                            .on_click(move |_, window, cx| {
-                                let _ = ws.update(cx, |this, cx| this.connect(id, window, cx));
-                            }),
-                    );
-                }
-                let ws = ws.clone();
-                menu.separator().item(
-                    PopupMenuItem::new("New connection…")
-                        .icon(icons::in_menu(icons::plus()))
-                        .action(Box::new(NewConnection))
-                        .on_click(move |_, window, cx| {
-                            let _ = ws
-                                .update(cx, |this, cx| this.open_form(&NewConnection, window, cx));
-                        }),
-                )
-            })
+            .tooltip(tip)
+            // A list with a find field drops under the chip (sidebar.rs).
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_switcher(window, cx)))
     }
 
     /// The tree and details panel share the tab's connection: while a query
@@ -7205,7 +7352,7 @@ impl Workspace {
                 .debug_selector(|| "namespace-picker".into())
                 .ghost()
                 .small()
-                .icon(icons::workspace())
+                .rounded(px(0.))
                 .label(current.clone().unwrap_or_else(|| none.to_string()))
                 .dropdown_caret(true)
                 .tooltip(format!(
@@ -7386,6 +7533,9 @@ impl Workspace {
         )
     }
 
+    /// The address bar: one row under the tabs that says where this tab runs
+    /// (database · env, schema) and then what to do with it. Run is the one
+    /// filled control (red on Prod); the rest are icons with tooltips.
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let cfg = self.active_config();
         let prod = cfg.is_some_and(|c| c.environment == Environment::Prod);
@@ -7397,119 +7547,108 @@ impl Workspace {
             .filter(|e| !e.has_transactions())
             .map(|e| e.label());
         let m = mod_key();
-        h_flex()
-            .min_h(px(40.))
+        let namespace = self.render_namespace_picker(cx);
+        let chip = h_flex()
+            .id("address-chip")
+            .h(px(28.))
             .flex_shrink_0()
-            .flex_wrap()
-            .gap_2()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(if prod { colors::error() } else { colors::border() })
+            .bg(colors::bg_base())
+            .overflow_hidden()
+            .child(self.render_connection_picker(cx))
+            .when_some(namespace, |d, p| {
+                d.child(div().w(px(1.)).h_full().bg(colors::border()))
+                    .child(p)
+            });
+        let icon_btn = |id: &'static str, icon: Icon, tip: String| {
+            button(id)
+                .debug_selector(move || id.into())
+                .ghost()
+                .small()
+                .icon(icon)
+                .tooltip(tip)
+        };
+        h_flex()
+            .relative()
+            .h(px(40.))
+            .flex_shrink_0()
+            .gap_1()
             .px_2()
-            .py_1()
             .border_b_1()
             .border_color(colors::border())
             .when(prod, |d| d.bg(colors::prod_tint()))
-            .child(self.render_connection_picker(cx))
-            .when_some(self.render_namespace_picker(cx), |d, p| d.child(p))
+            .child(chip)
             .when(cfg.is_some_and(|c| c.is_read_only()), |d| {
                 d.child(
                     h_flex()
                         .gap_1()
+                        .pl_1()
                         .text_color(colors::text_muted())
                         .child(icons::lock().size(px(12.)))
                         .child(small_text("Read-only")),
                 )
             })
-            .when(prod, |d| {
-                d.child(
+            .child(div().w(px(1.)).h(px(18.)).mx_1().bg(colors::border()))
+            .when(!running, |d| {
+                let label = match self.doc.target {
+                    Some((RunTarget::Selection, _)) => {
+                        format!("Run the selected text ({m}+Enter)")
+                    }
+                    _ => format!("Run statement ({m}+Enter)"),
+                };
+                // The one filled control on the bar. On Prod it is solid red,
+                // drawn here: the kit's custom colour only tints at rest.
+                let run: AnyElement = if prod && cfg.is_some() {
+                    let tip = label.clone();
                     div()
-                        .px_2()
-                        .h(px(20.))
+                        .id("run")
+                        .debug_selector(|| "run".into())
+                        .size(px(28.))
                         .flex()
                         .items_center()
-                        .rounded(px(4.))
-                        .bg(colors::error_soft())
-                        .border_1()
-                        .border_color(colors::error())
-                        .text_size(px(ts::SMALL))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(colors::error_text())
-                        .child("PROD"),
-                )
-            })
-            .child(div().flex_1())
-            .when(self.doc.tx_open, |d| {
-                d.child(
-                    button("commit")
-                        .debug_selector(|| "commit".into())
-                        .success()
-                        .small()
-                        .icon(icons::commit())
-                        .label("Commit")
-                        .tooltip(format!("Commit ({m}+Alt+Enter)"))
-                        .on_click(cx.listener(|this, _, w, cx| this.commit(&Commit, w, cx))),
-                )
-                .child(
-                    button("rollback")
-                        .debug_selector(|| "rollback".into())
-                        .small()
-                        .icon(icons::rollback())
-                        .label("Rollback")
-                        .tooltip(format!("Rollback ({m}+Alt+Backspace)"))
-                        .on_click(cx.listener(|this, _, w, cx| this.rollback(&Rollback, w, cx))),
-                )
-            })
-            .child(
-                button("commit-mode")
-                    .debug_selector(|| "commit-mode".into())
-                    .ghost()
-                    .small()
-                    .icon(icons::commit_mode())
-                    .label(if manual { "Manual" } else { "Auto" })
-                    .off(no_transactions.is_some())
-                    .tooltip(if let Some(e) = no_transactions {
-                        format!("{e} has no transactions: every statement is saved when it runs.")
-                    } else if manual {
-                        format!("Manual commit: changes wait for Commit. Switch ({m}+Alt+A)")
-                    } else {
-                        format!("Auto-commit: every statement is saved at once. Switch ({m}+Alt+A)")
-                    })
-                    .on_click(cx.listener(|this, _, w, cx| {
-                        this.toggle_commit_mode(&ToggleCommitMode, w, cx)
-                    })),
-            )
-            .when(!running, |d| {
-                d.child(
-                    button("run-script")
-                        .debug_selector(|| "run-script".into())
-                        .outline()
-                        .small()
-                        .icon(icons::run_script())
-                        .label("Run all")
-                        .tooltip(format!(
-                            "Run every statement, top to bottom ({m}+Shift+Enter)"
-                        ))
-                        .on_click(cx.listener(|this, _, w, cx| this.run_script(&RunScript, w, cx))),
-                )
-                .child(
-                    button("run")
-                        .debug_selector(|| "run".into())
-                        // The one filled control on the toolbar: an accent pill.
-                        .primary()
-                        .rounded(px(999.))
-                        .small()
-                        .icon(icons::play())
-                        .label(match self.doc.target {
-                            Some((RunTarget::Selection, _)) => "Run selection",
-                            _ => "Run",
-                        })
-                        .tooltip(match self.doc.target {
-                            Some((RunTarget::Selection, _)) => {
-                                format!("Run the selected text ({m}+Enter)")
-                            }
-                            _ => format!("Run the marked statement ({m}+Enter)"),
+                        .justify_center()
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .bg(colors::error())
+                        .text_color(gpui::white())
+                        .hover(|d| d.opacity(0.88))
+                        .active(|d| d.opacity(0.75))
+                        .child(icons::play().size(px(14.)))
+                        .tooltip(move |window, cx| {
+                            crate::menu_state::Tip::new(tip.clone()).build(window, cx)
                         })
                         .on_click(
                             cx.listener(|this, _, w, cx| this.run_statement(&RunStatement, w, cx)),
-                        ),
+                        )
+                        .into_any_element()
+                } else {
+                    button("run")
+                        .debug_selector(|| "run".into())
+                        .primary()
+                        .small()
+                        .icon(icons::play())
+                        .off(cfg.is_none())
+                        .tooltip(if cfg.is_none() {
+                            "Pick a database first".to_string()
+                        } else {
+                            label
+                        })
+                        .on_click(
+                            cx.listener(|this, _, w, cx| this.run_statement(&RunStatement, w, cx)),
+                        )
+                        .into_any_element()
+                };
+                d.child(run)
+                .child(
+                    icon_btn(
+                        "run-script",
+                        icons::run_script(),
+                        format!("Run all, top to bottom ({m}+Shift+Enter)"),
+                    )
+                    .off(cfg.is_none())
+                    .on_click(cx.listener(|this, _, w, cx| this.run_script(&RunScript, w, cx))),
                 )
             })
             .when(running, |d| {
@@ -7525,27 +7664,119 @@ impl Workspace {
                         .debug_selector(|| "cancel".into())
                         .danger()
                         .small()
-                        .when(cancelling, |b| {
-                            b.icon(icons::spinner()).label("Cancelling…")
-                        })
-                        .when(!cancelling, |b| b.icon(icons::stop()).label("Cancel"))
+                        .icon(if cancelling { icons::spinner() } else { icons::stop() })
                         .off(cancelling)
                         .tooltip(if cancelling {
                             "Waiting for the server to stop the query".to_string()
                         } else {
-                            format!("Cancel query ({m}+.)")
+                            format!("Stop the query ({m}+.)")
                         })
                         .on_click(
                             cx.listener(|this, _, w, cx| this.cancel_query(&CancelQuery, w, cx)),
                         ),
                 )
+                .child(
+                    icon_btn("run-script-off", icons::run_script(), "Running…".into()).off(true),
+                )
             })
+            .when(!running, |d| {
+                let ready = cfg.is_some() && explain_prefix(cfg.map(|c| c.engine)).is_some();
+                d.child(
+                    icon_btn(
+                        "explain",
+                        icons::explain(),
+                        if cfg.is_none() {
+                            "Pick a database first".into()
+                        } else if ready {
+                            format!("Explain: the plan, nothing is run ({m}+E)")
+                        } else {
+                            "Explain is not ready for this database yet".into()
+                        },
+                    )
+                    .off(!ready)
+                    .on_click(cx.listener(|this, _, w, cx| this.explain(&ExplainQuery, w, cx))),
+                )
+            })
+            .child(
+                icon_btn(
+                    "format-sql",
+                    icons::format(),
+                    "Format: one clause per line (Shift+Alt+F)".into(),
+                )
+                .on_click(cx.listener(|this, _, w, cx| this.format_sql(&FormatSql, w, cx))),
+            )
+            .when(self.doc.tx_open, |d| {
+                d.child(div().w(px(1.)).h(px(18.)).mx_1().bg(colors::border()))
+                    .child(
+                        button("commit")
+                            .debug_selector(|| "commit".into())
+                            .success()
+                            .small()
+                            .icon(icons::commit())
+                            .label("Commit")
+                            .tooltip(format!("Commit ({m}+Alt+Enter)"))
+                            .on_click(cx.listener(|this, _, w, cx| this.commit(&Commit, w, cx))),
+                    )
+                    .child(
+                        button("rollback")
+                            .debug_selector(|| "rollback".into())
+                            .small()
+                            .icon(icons::rollback())
+                            .label("Roll back")
+                            .tooltip(format!("Roll back ({m}+Alt+Backspace)"))
+                            .on_click(
+                                cx.listener(|this, _, w, cx| this.rollback(&Rollback, w, cx)),
+                            ),
+                    )
+            })
+            .child(div().flex_1())
+            .child(
+                button("commit-mode")
+                    .debug_selector(|| "commit-mode".into())
+                    .ghost()
+                    .small()
+                    .icon(icons::commit_mode())
+                    // Icon only: the status bar already says "Manual commit".
+                    .off(no_transactions.is_some())
+                    .tooltip(if let Some(e) = no_transactions {
+                        format!("{e} has no transactions: every statement is saved when it runs.")
+                    } else if manual {
+                        format!("Manual commit: changes wait for Commit. Switch ({m}+Alt+A)")
+                    } else {
+                        format!("Auto-commit: every statement is saved at once. Switch ({m}+Alt+A)")
+                    })
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.toggle_commit_mode(&ToggleCommitMode, w, cx)
+                    })),
+            )
+            .child(
+                icon_btn("tab-history", icons::history(), "History".into())
+                    .on_click(cx.listener(|this, _, w, cx| this.show_history(w, cx))),
+            )
+            .child(
+                icon_btn("tab-more", icons::more(), "More".into())
+                    .dropdown_menu(move |menu, _, cx| {
+                        crate::menu_state::track_menu(menu, cx)
+                            .min_w(px(MENU_MIN_W))
+                            .menu_with_icon(
+                                "Preview affected rows",
+                                icons::in_menu(icons::view()),
+                                Box::new(PreviewAffectedRows),
+                            )
+                            .separator()
+                            .menu("Reconnect", Box::new(Reconnect))
+                            .menu("Disconnect", Box::new(Disconnect))
+                            .menu("Open in terminal", Box::new(OpenInTerminal))
+                            .menu("Copy connection URL", Box::new(CopyConnectionUrl))
+                            .menu("Edit connection…", Box::new(EditConnection))
+                    }),
+            )
+            .when_some(self.switcher.as_ref(), |d, sw| d.child(self.render_switcher(sw, cx)))
     }
 
     fn render_tab_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         // The bar draws its bottom line per piece, so the active tab can
         // leave it out and join the editor below it.
-        let islands = self.layout == olv_core::LayoutStyle::Islands;
         // Past a handful of tabs, drop the connection name and cap titles so
         // more fit; the rest scroll, with the active one kept in view.
         let compact = self.tabs.len() > 5;
@@ -7553,12 +7784,14 @@ impl Workspace {
             self.tab_scroll.scroll_to_item(self.active_tab);
             self.tab_scrolled_to.set(Some(self.active_tab));
         }
+        // File-tab strip (docs/design/fresh/mockup.html): flush tabs split by
+        // hairlines on a grey strip; the active tab is the sheet's colour and
+        // opens into the address bar below (no line under it).
         let mut bar = h_flex()
             .id("tab-bar")
             .track_scroll(&self.tab_scroll)
             .size_full()
-            .px_1()
-            .gap_1()
+            .items_stretch()
             .overflow_x_scroll();
         for (ix, tab) in self.tabs.iter().enumerate() {
             let active = ix == self.active_tab;
@@ -7569,7 +7802,9 @@ impl Workspace {
                     let d = self.doc_ref(*id).expect("every SQL tab has a Doc");
                     running = matches!(d.run, RunState::Running { .. });
                     let conn = d.active.or(d.want).and_then(|c| self.store.get(c));
-                    subtitle = conn.filter(|_| !compact).map(|c| c.name.clone());
+                    // Where it runs lives in the address bar; the tab only
+                    // says so on hover.
+                    subtitle = conn.map(|c| format!("Runs on {} · {}", c.name, c.environment.label()));
                     (d.title.clone(), conn.map(|c| c.environment), true)
                 }
                 MainTab::Terminal(t) => {
@@ -7609,70 +7844,55 @@ impl Workspace {
                     .id(("tab", ix))
                     .debug_selector(move || format!("tab-{ix}"))
                     .relative()
-                    .h(px(if islands { 30. } else { 40. }))
-                    .pl_3()
-                    .pr(px(if closable { 6. } else { 14. }))
-                    .gap_2()
+                    .h_full()
+                    .pl(px(12.))
+                    .pr(px(if closable { 6. } else { 12. }))
+                    .gap(px(7.))
                     .flex_shrink_0()
                     .group("tab")
                     .cursor_pointer()
                     .text_size(px(ts::BODY))
-                    .when(islands, |d| d.rounded(px(7.)))
-                    .when(active, |d| {
-                        d.font_weight(FontWeight::MEDIUM).when(islands, |d| {
-                            d.bg(colors::bg_elevated())
-                                .border_1()
-                                .border_color(colors::border())
-                        })
-                    })
-                    .when(active && !islands, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .bottom_0()
-                                .left_2()
-                                .right_2()
-                                .h(px(2.))
-                                .rounded_full()
-                                .bg(colors::accent()),
-                        )
-                    })
+                    .border_r_1()
+                    .border_color(colors::border())
+                    .when(active, |d| d.bg(colors::bg_base()).text_color(colors::text()))
                     // One hover per element (GPUI panics on a second).
                     .when(!active, |d| {
-                        d.text_color(colors::text_muted()).hover(move |d| {
-                            let d = d.text_color(colors::text_soft());
-                            if islands {
-                                d.bg(colors::bg_panel())
-                            } else {
-                                d
-                            }
-                        })
+                        d.border_b_1()
+                            .text_color(colors::text_soft())
+                            .hover(|d| d.bg(colors::bg_selected()).text_color(colors::text()))
                     })
-                    // The connection's environment as a dot; a spinner
-                    // while it runs; the plain icon when there is none.
-                    .child(match (running, strip) {
-                        (false, Some(e)) => div()
-                            .size(px(8.))
-                            .rounded_full()
-                            .bg(colors::env(e))
-                            .into_any_element(),
-                        _ => icon.size(px(13.)).into_any_element(),
-                    })
+                    // Prod and Staging: a 2 px line across the top, so a
+                    // risky tab is seen from across the strip.
+                    .when_some(
+                        strip.filter(|e| matches!(e, Environment::Prod | Environment::Staging)),
+                        |d, e| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .right_0()
+                                    .h(px(2.))
+                                    .bg(if e == Environment::Prod {
+                                        colors::error()
+                                    } else {
+                                        colors::warn()
+                                    }),
+                            )
+                        },
+                    )
+                    .child(div().flex_shrink_0().text_color(colors::text_muted()).child(icon.size(px(14.))))
                     .child(
                         div()
-                            .max_w(px(if compact { 120. } else { 220. }))
+                            .max_w(px(if compact { 120. } else { 200. }))
                             .truncate()
                             .child(label),
                     )
-                    .children(subtitle.map(|t| {
-                        div()
-                            .max_w(px(160.))
-                            .truncate()
-                            .text_size(px(ts::SMALL))
-                            .font_weight(FontWeight::NORMAL)
-                            .text_color(colors::text_muted())
-                            .child(t)
-                    }))
+                    .when_some(subtitle, |d, t| {
+                        d.tooltip(move |window, cx| {
+                            crate::menu_state::Tip::new(t.clone()).build(window, cx)
+                        })
+                    })
                     .when(pinned, |d| {
                         d.child(
                             button(("unpin-tab", ix))
@@ -7738,14 +7958,26 @@ impl Workspace {
             }
         }
         let count = self.tabs.len();
-        let mut tools = h_flex().h_full().flex_shrink_0().px_1().gap_1();
-        tools = tools.when(count > 1, |bar| {
+        // Fade whichever edge has more tabs behind it.
+        let offset = self.tab_scroll.offset().x;
+        let max = self.tab_scroll.max_offset().x;
+        let more_left = offset < px(-1.);
+        let more_right = max > px(1.) && offset > -max + px(1.);
+        let mut tools = h_flex()
+            .h_full()
+            .flex_shrink_0()
+            .px_1()
+            .gap_1()
+            .border_b_1()
+            .border_color(colors::border());
+        // The full list only once some tabs are out of sight.
+        tools = tools.when(max > px(1.), |bar| {
             bar.child(
                 button("all-tabs")
                     .debug_selector(|| "all-tabs".into())
                     .ghost()
                     .small()
-                    .label(count.to_string())
+                    .label(format!("{count} tabs"))
                     .icon(icons::chevron_down())
                     .tooltip(format!("All {count} open tabs"))
                     .dropdown_menu(move |mut menu, _, cx| {
@@ -7769,7 +8001,7 @@ impl Workspace {
             )
         });
         let ws = cx.entity().downgrade();
-        let tools = tools.child(
+        let new_tab = div().flex().items_center().pl_1().border_b_1().border_color(colors::border()).child(
             button("new-tab")
                 .debug_selector(|| "new-tab".into())
                 .ghost()
@@ -7801,12 +8033,16 @@ impl Workspace {
                     )
                 }),
         );
-        // Fade whichever edge has more tabs behind it.
-        let offset = self.tab_scroll.offset().x;
-        let max = self.tab_scroll.max_offset().x;
-        let more_left = offset < px(-1.);
-        let more_right = max > px(1.) && offset > -max + px(1.);
-        let sheet = colors::bg_base();
+        // "+" sits right after the last tab; the rest of the strip carries
+        // the bottom hairline.
+        let bar = bar.child(new_tab).child(
+            div()
+                .flex_1()
+                .min_w(px(8.))
+                .border_b_1()
+                .border_color(colors::border()),
+        );
+        let sheet = colors::canvas();
         let fade = |left: bool| {
             let (from, to) = if left {
                 (
@@ -7828,12 +8064,11 @@ impl Workspace {
                 .when(!left, |d| d.right_0())
                 .bg(linear_gradient(90., from, to))
         };
-        // One hairline under the whole row (islands: none, the pill is enough).
         h_flex()
             .w_full()
-            .h(px(40.))
+            .h(px(34.))
             .flex_shrink_0()
-            .when(!islands, |d| d.border_b_1().border_color(colors::border()))
+            .bg(colors::canvas())
             .child(
                 div()
                     .relative()
@@ -8300,9 +8535,9 @@ impl Workspace {
 
     /// Whether the results panel is drawn for the tab in front.
     pub(crate) fn output_shown(&self) -> bool {
-        // A macro tab has its own run log.
+        // A macro tab's run log uses the same panel as Results.
         if matches!(self.tabs.get(self.active_tab), Some(MainTab::Macro(_))) {
-            return false;
+            return self.show_output;
         }
         if self.front_is_terminal() {
             self.term_output
@@ -8583,6 +8818,9 @@ impl Workspace {
             .on_action(cx.listener(Self::confirm_danger))
             .on_action(cx.listener(Self::cancel_danger))
             .on_action(cx.listener(Self::preview_affected_rows))
+            .on_action(cx.listener(Self::format_sql))
+            .on_action(cx.listener(Self::explain))
+            .on_action(cx.listener(Self::focus_side_find))
             .m_2()
             .p_3()
             .gap_2()
@@ -8711,7 +8949,17 @@ impl Workspace {
         (format!("Ln {line}, Col {col}"), target)
     }
 
-    fn render_output(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_output(&self, cx: &mut Context<Self>) -> AnyElement {
+        // A macro tab: its run log, in this same panel.
+        if let Some(MainTab::Macro(m)) = self.tabs.get(self.active_tab) {
+            let m = m.clone();
+            let log = m.update(cx, |m, cx| m.render_log(cx));
+            return v_flex()
+                .size_full()
+                .bg(colors::bg_base())
+                .child(log)
+                .into_any_element();
+        }
         // Built first: the tab closures below hold `cx`.
         let result_tabs = self.render_result_tabs(cx);
         let value_panel = self
@@ -8866,7 +9114,7 @@ impl Workspace {
                 .children(count.map(|n| {
                     div()
                         .text_size(px(ts::SMALL))
-                        .font_weight(FontWeight::NORMAL)
+                        .font_weight(FontWeight(crate::fonts::UI_WEIGHT))
                         .text_color(if t == OutputTab::Messages {
                             colors::error_text()
                         } else {
@@ -9218,6 +9466,7 @@ impl Workspace {
                         .when(fetch_buttons, |d| d.child(self.render_fetch_more(cx))),
                 )
             })
+            .into_any_element()
     }
 
     /// "More rows to load" with what loads them: Fetch next N (its caret
@@ -9312,128 +9561,17 @@ impl Workspace {
             }
             _ => None,
         };
+        // 24 px with a hairline across the whole window (mockup).
         h_flex()
-            .h(px(28.))
+            .h(px(STATUS_H))
             .flex_shrink_0()
             .gap_4()
             .px_3()
+            .border_t_1()
+            .border_color(colors::border())
             .text_size(px(ts::SMALL))
             .text_color(colors::text_muted())
-            .children(cfg.map(|c| {
-                let id = c.id;
-                let offline = matches!(
-                    self.doc.conn,
-                    ConnState::Failed(_) | ConnState::Disconnected
-                );
-                h_flex()
-                    .id("status-connection")
-                    .gap_2()
-                    .px_2()
-                    .h_full()
-                    .cursor_pointer()
-                    .hover(|d| d.bg(colors::bg_elevated()))
-                    .on_click(cx.listener(move |this, _, w, cx| this.reveal_connection(id, w, cx)))
-                    .tooltip(move |window, cx| {
-                        crate::menu_state::Tip::new(if offline {
-                            "Show in the tree and connect again"
-                        } else {
-                            "Show in the connection tree"
-                        })
-                        .build(window, cx)
-                    })
-                    .child(icons::plug().size(px(12.)))
-                    .child(env_dot(
-                        c.environment,
-                        matches!(self.doc.conn, ConnState::Connected { .. }),
-                    ))
-                    .child(div().text_color(colors::text()).child(c.name.clone()))
-                    // Environment as a word, not only the dot's colour.
-                    .child(
-                        div()
-                            .when(c.environment == Environment::Prod, |d| {
-                                d.text_color(colors::error_text())
-                                    .font_weight(FontWeight::BOLD)
-                            })
-                            .child(c.environment.label()),
-                    )
-                    .child(
-                        div()
-                            .text_color(colors::text_muted())
-                            .child(match &self.doc.conn {
-                                ConnState::Connected { .. } => "Connected",
-                                ConnState::Connecting => "Connecting…",
-                                ConnState::Failed(_) => "Not connected",
-                                ConnState::Disconnected => "Disconnected",
-                            }),
-                    )
-                    // Encrypted or not: a warning only for plain text over
-                    // the network.
-                    .when_some(
-                        match &self.doc.conn {
-                            ConnState::Connected {
-                                transport, tunnel, ..
-                            } => transport_words(
-                                *transport,
-                                c.host.as_deref().unwrap_or("localhost"),
-                                tunnel.is_some(),
-                            ),
-                            _ => None,
-                        },
-                        |d, (warn, words)| {
-                            d.child(
-                                h_flex()
-                                    .id("status-tls")
-                                    .debug_selector(|| "status-tls".into())
-                                    .gap_1()
-                                    .text_color(if warn {
-                                        colors::warn()
-                                    } else {
-                                        colors::text_muted()
-                                    })
-                                    .child(
-                                        if warn {
-                                            icons::lock_open()
-                                        } else {
-                                            icons::lock()
-                                        }
-                                        .size(px(12.)),
-                                    )
-                                    .child(words)
-                                    .tooltip(move |window, cx| {
-                                        crate::menu_state::Tip::new(match (warn, words) {
-                                            (true, _) => "Passwords and data cross the network in plain text. Set Security to Require or Verify full in Edit connection",
-                                            (false, "TLS") => "Encrypted, and the server's certificate was checked",
-                                            _ => "Encrypted, but the server's certificate was not checked (Security: Prefer or Require)",
-                                        })
-                                        .build(window, cx)
-                                    }),
-                            )
-                        },
-                    )
-                    // Which role: a superuser can do anything, so say so.
-                    .when_some(
-                        match &self.doc.conn {
-                            ConnState::Connected { role, .. } => role.clone(),
-                            _ => None,
-                        },
-                        |d, role| {
-                            d.child(
-                                div()
-                                    .text_color(colors::text_muted())
-                                    .child(format!("as {}", role.name)),
-                            )
-                            .when(role.superuser, |d| {
-                                d.child(
-                                    h_flex()
-                                        .gap_1()
-                                        .text_color(colors::warn())
-                                        .child(icons::superuser().size(px(12.)))
-                                        .child("superuser"),
-                                )
-                            })
-                        },
-                    )
-            }))
+            .child(self.render_connected_summary(cx))
             .children(self.render_export_status(cx))
             // Auto-commit is the norm and the toolbar shows it; manual commit
             // changes what Run means, so it stays in sight here too.
@@ -9527,6 +9665,78 @@ impl Workspace {
                     )
                 })
             })
+            .children(cfg.map(|c| {
+                h_flex()
+                    .gap_2()
+                    .flex_shrink_0()
+                    // Encrypted or not: a warning only for plain text over
+                    // the network.
+                    .when_some(
+                        match &self.doc.conn {
+                            ConnState::Connected {
+                                transport, tunnel, ..
+                            } => transport_words(
+                                *transport,
+                                c.host.as_deref().unwrap_or("localhost"),
+                                tunnel.is_some(),
+                            ),
+                            _ => None,
+                        },
+                        |d, (warn, words)| {
+                            d.child(
+                                h_flex()
+                                    .id("status-tls")
+                                    .debug_selector(|| "status-tls".into())
+                                    .gap_1()
+                                    .text_color(if warn {
+                                        colors::warn()
+                                    } else {
+                                        colors::text_muted()
+                                    })
+                                    .child(
+                                        if warn {
+                                            icons::lock_open()
+                                        } else {
+                                            icons::lock()
+                                        }
+                                        .size(px(12.)),
+                                    )
+                                    .child(words)
+                                    .tooltip(move |window, cx| {
+                                        crate::menu_state::Tip::new(match (warn, words) {
+                                            (true, _) => "Passwords and data cross the network in plain text. Set Security to Require or Verify full in Edit connection",
+                                            (false, "TLS") => "Encrypted, and the server's certificate was checked",
+                                            _ => "Encrypted, but the server's certificate was not checked (Security: Prefer or Require)",
+                                        })
+                                        .build(window, cx)
+                                    }),
+                            )
+                        },
+                    )
+                    // Which role: a superuser can do anything, so say so.
+                    .when_some(
+                        match &self.doc.conn {
+                            ConnState::Connected { role, .. } => role.clone(),
+                            _ => None,
+                        },
+                        |d, role| {
+                            d.child(
+                                div()
+                                    .text_color(colors::text_muted())
+                                    .child(format!("as {}", role.name)),
+                            )
+                            .when(role.superuser, |d| {
+                                d.child(
+                                    h_flex()
+                                        .gap_1()
+                                        .text_color(colors::warn())
+                                        .child(icons::superuser().size(px(12.)))
+                                        .child("superuser"),
+                                )
+                            })
+                        },
+                    )
+            }))
             .when_some(target, |d, (short, full, version)| {
                 let full_tip = full.clone();
                 d.when_some(short, |d, short| {
@@ -9566,28 +9776,95 @@ impl Workspace {
             })
     }
 
-    /// The status bar's connection: open the tree, outline the row for a
-    /// moment, and reconnect if the connection is down (that is why people
-    /// click a red "Not connected").
-    fn reveal_connection(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_side = true;
-        self.side_view = SideView::Connections;
-        self.open_switcher(window, cx);
-        self.reveal = Some(id);
-        self.reveal_task = Some(cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(REVEAL).await;
-            let _ = this.update(cx, |this, cx| {
-                this.reveal = None;
-                cx.notify();
-            });
-        }));
-        if matches!(
-            self.doc.conn,
-            ConnState::Failed(_) | ConnState::Disconnected
-        ) {
-            self.connect(id, window, cx);
+    /// Bottom left of the status bar: how many databases are connected across
+    /// all tabs (names on hover, click opens Databases), and a red count of
+    /// the ones that failed. A quick check without opening anything.
+    fn render_connected_summary(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut on: Vec<(Uuid, String, Environment)> = Vec::new();
+        let mut bad: Vec<(Uuid, String, Environment)> = Vec::new();
+        for doc in std::iter::once(&self.doc).chain(self.parked.iter()) {
+            let Some(id) = doc.active else { continue };
+            let Some(c) = self.store.get(id) else { continue };
+            let item = (id, c.name.clone(), c.environment);
+            match doc.conn {
+                ConnState::Connected { .. } if !on.iter().any(|x| x.0 == id) => on.push(item),
+                ConnState::Failed(_) if !bad.iter().any(|x| x.0 == id) => bad.push(item),
+                _ => {}
+            }
         }
-        cx.notify();
+        bad.retain(|b| !on.iter().any(|o| o.0 == b.0));
+        let n = on.len();
+        let list = |v: &[(Uuid, String, Environment)]| {
+            v.iter()
+                .map(|(_, name, env)| format!("{name} · {}", env.label()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let on_tip = if n == 0 {
+            "No database connected. Click to open Databases.".to_string()
+        } else {
+            format!("Connected:\n{}", list(&on))
+        };
+        let bad_tip = format!("Can't connect:\n{}", list(&bad));
+        h_flex()
+            .gap_1()
+            .flex_shrink_0()
+            .child(
+                h_flex()
+                    .id("status-connected")
+                    .debug_selector(|| "status-connected".into())
+                    .gap_2()
+                    .px_2()
+                    .h(px(22.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(colors::bg_selected()).text_color(colors::text()))
+                    .child(
+                        div()
+                            .size(px(8.))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .when(n > 0, |d| d.bg(colors::ok_text()))
+                            .when(n == 0, |d| d.border_1().border_color(colors::text_muted())),
+                    )
+                    .child(match n {
+                        0 => "No database connected".to_string(),
+                        1 => "1 database connected".to_string(),
+                        n => format!("{n} databases connected"),
+                    })
+                    .tooltip(move |window, cx| {
+                        crate::menu_state::Tip::new(on_tip.clone()).build(window, cx)
+                    })
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        this.show_connections(w, cx);
+                        this.focus_peek(w, cx);
+                    })),
+            )
+            .when(!bad.is_empty(), |d| {
+                let k = bad.len();
+                d.child(
+                    h_flex()
+                        .id("status-cant-connect")
+                        .debug_selector(|| "status-cant-connect".into())
+                        .gap_1()
+                        .px_2()
+                        .h(px(22.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .text_color(colors::error_text())
+                        .hover(|d| d.bg(colors::bg_selected()))
+                        .child(icons::warning().size(px(13.)))
+                        .child(format!("{k} can't connect"))
+                        .tooltip(move |window, cx| {
+                            crate::menu_state::Tip::new(bad_tip.clone()).build(window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.show_connections(w, cx);
+                            this.focus_peek(w, cx);
+                        })),
+                )
+            })
+            .into_any_element()
     }
 
     fn toggle_side(&mut self, _: &ToggleSidePanel, window: &mut Window, cx: &mut Context<Self>) {
@@ -9632,8 +9909,6 @@ fn quiet_divider() -> gpui_base::ResizeHandleRenderer {
     })
 }
 
-/// Corner of the work sheet: the same 8 px as dialogs and flyouts.
-const ISLAND_RADIUS: f32 = 8.;
 
 impl Workspace {
     /// The sidebar sits on the window itself: no box, no line. The work
@@ -9646,30 +9921,23 @@ impl Workspace {
             .child(content)
     }
 
-    /// The work sheet: tabs, editor and results on one rounded surface.
+    /// The work sheet: tabs, editor and results, flat against the side and
+    /// the title bar (docs/design/fresh/mockup.html): one hairline on the
+    /// left and on top, no gap, no rounding.
     fn frame_sheet(&self, content: impl IntoElement) -> impl IntoElement {
         // min_w_0 at every level: a wide child (many tabs) scrolls inside
         // instead of pushing the sheet past the window.
         div()
+            .debug_selector(|| "work-sheet".into())
             .size_full()
             .min_w_0()
-            .flex()
-            .pr(px(6.))
-            .pb(px(6.))
-            // No left gap: the sidebar (or the rail's own 6 px margin) is
-            // right there; the sheet's edge does the dividing.
-            .child(
-                div()
-                    .debug_selector(|| "work-sheet".into())
-                    .size_full()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .rounded(px(ISLAND_RADIUS))
-                    .bg(colors::bg_base())
-                    .border_1()
-                    .border_color(colors::border())
-                    .child(content),
-            )
+            .overflow_hidden()
+            .bg(colors::bg_base())
+            // The rail draws its own edge; the side's edge is this line.
+            .when(self.show_side && !self.focus_mode, |d| d.border_l_1())
+            .border_t_1()
+            .border_color(colors::border())
+            .child(content)
     }
 }
 
@@ -9688,6 +9956,9 @@ impl Render for Workspace {
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::run_statement))
             .on_action(cx.listener(Self::preview_affected_rows))
+            .on_action(cx.listener(Self::format_sql))
+            .on_action(cx.listener(Self::explain))
+            .on_action(cx.listener(Self::focus_side_find))
             .on_action(cx.listener(Self::run_script))
             .on_action(cx.listener(Self::cancel_query))
             .on_action(cx.listener(Self::commit))
@@ -9733,6 +10004,7 @@ impl Render for Workspace {
             .bg(colors::canvas())
             .text_color(colors::text())
             .font_family(crate::fonts::UI)
+            .font_weight(FontWeight(crate::fonts::UI_WEIGHT))
             .child(self.render_title_bar(cx))
             .child(
                 h_flex()

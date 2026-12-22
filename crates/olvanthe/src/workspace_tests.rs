@@ -230,8 +230,8 @@ fn theme_toggle_switches_and_saves(cx: &mut TestAppContext) {
 }
 
 /// The quiet frame: the sidebar sits on the window, the work area is the
-/// one panel, and the sidebar starts slim (232 px). The connection list is
-/// wider than that, so names are not cut.
+/// one panel, and the sidebar starts at the mockup's 260 px, wide enough
+/// for the find field's whole hint.
 #[gpui::test]
 fn the_frame_is_islands_with_a_slim_sidebar(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
@@ -243,15 +243,15 @@ fn the_frame_is_islands_with_a_slim_sidebar(cx: &mut TestAppContext) {
     );
     let side = f.cx.debug_bounds("side-frame").unwrap();
     assert!(
-        side.size.width <= gpui_kit::px(232.),
-        "slim sidebar: {:?}",
+        side.size.width <= gpui_kit::px(260.),
+        "sidebar: {:?}",
         side.size.width
     );
     // A second tab draws an inactive pill next to the active one.
     f.cx.simulate_keystrokes("ctrl-t");
     assert!(on_screen(&mut f, "tab-0") && on_screen(&mut f, "tab-1"));
 
-    click(&mut f, "conn-switcher");
+    click(&mut f, "conn-picker");
     let list = f.cx.debug_bounds("switcher").expect("list open");
     assert!(
         list.size.width >= gpui_kit::px(340.),
@@ -382,7 +382,7 @@ fn settings_open_as_a_dialog(cx: &mut TestAppContext) {
     // the whole process and other tests cycle it, so this clicks the current
     // one: it must still be saved. Switching is tested with Ctrl+K Ctrl+T.)
     for t in [
-        "set-theme-Dark",
+        "set-theme-Dusk",
         "set-theme-Light",
         "set-theme-Black Metal (Bathory)",
     ] {
@@ -398,7 +398,7 @@ fn settings_open_as_a_dialog(cx: &mut TestAppContext) {
     // The sections on the left switch the body.
     click(&mut f, "settings-nav-data");
     assert!(on_screen(&mut f, "open-data-dir"));
-    assert!(!on_screen(&mut f, "set-theme-Dark"));
+    assert!(!on_screen(&mut f, "set-theme-Dusk"));
 
     // Esc closes it.
     f.cx.simulate_keystrokes("escape");
@@ -2218,26 +2218,54 @@ fn typing_suggests_columns_of_the_query_table(cx: &mut TestAppContext) {
     });
 }
 
-/// Clicking the status-bar connection opens the tree and outlines the row.
+/// Bottom left of the status bar: how many databases are connected; a
+/// click opens the Databases side.
 #[gpui::test]
-fn status_bar_connection_reveals_it(cx: &mut TestAppContext) {
+fn status_bar_counts_connected_databases(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
-    wait(&mut f, "connected", |w| {
-        matches!(w.doc.conn, ConnState::Connected { .. })
-    });
+    assert!(on_screen(&mut f, "status-connected"));
+    assert!(!on_screen(&mut f, "status-cant-connect"));
     f.cx.simulate_keystrokes("ctrl-b");
-    let id = f.ws.read_with(&f.cx, |w, _| {
-        assert!(!w.show_side);
-        w.doc.active.unwrap()
-    });
-    f.cx.update(|window, cx| f.ws.update(cx, |w, cx| w.reveal_connection(id, window, cx)));
+    f.ws.read_with(&f.cx, |w, _| assert!(!w.show_side));
+    click(&mut f, "status-connected");
     f.ws.read_with(&f.cx, |w, _| {
         assert!(w.show_side);
-        assert_eq!(w.reveal, Some(id));
+        assert!(w.side_view == super::SideView::Connections);
     });
-    f.cx.executor().advance_clock(super::REVEAL);
+}
+
+/// Moving a tab onto Prod asks once; Enter keeps the tab where it was,
+/// the button switches it.
+#[gpui::test]
+fn switching_a_tab_to_prod_asks_first(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Dev);
+    let (dev, prod) = f.ws.update(&mut f.cx, |w, _| {
+        let mut c = ConnectionConfig::sqlite("test-prod", f.db.to_string_lossy());
+        c.environment = Environment::Prod;
+        c.read_only = Some(false);
+        let id = c.id;
+        w.store.upsert(c).unwrap();
+        (w.doc.active.unwrap(), id)
+    });
+    f.cx.update(|window, cx| f.ws.update(cx, |w, cx| w.pick_connection(prod, window, cx)));
+    f.ws.read_with(&f.cx, |w, _| {
+        assert!(matches!(
+            w.confirm.as_ref().map(|c| &c.action),
+            Some(super::ConfirmAction::SwitchToProd(_))
+        ));
+        assert_eq!(w.doc.active, Some(dev));
+    });
+    f.cx.simulate_keystrokes("enter");
     f.cx.run_until_parked();
-    f.ws.read_with(&f.cx, |w, _| assert_eq!(w.reveal, None));
+    f.ws.read_with(&f.cx, |w, _| {
+        assert!(w.confirm.is_none(), "Enter closes the question");
+        assert_eq!(w.doc.active, Some(dev), "Enter does not switch to Prod");
+    });
+    f.cx.update(|window, cx| f.ws.update(cx, |w, cx| w.pick_connection(prod, window, cx)));
+    click(&mut f, "confirm-yes");
+    wait(&mut f, "on prod", |w| {
+        w.doc.active == Some(prod) && matches!(w.doc.conn, ConnState::Connected { .. })
+    });
 }
 
 // ---- dropped connections (needs OLV_TEST_PG) ----------------------------------
@@ -3548,7 +3576,7 @@ fn open_sql_editor_from_the_tree_opens_a_new_tab(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
     add_sqlite(&mut f, "warehouse");
     let first_sql = editor_text(&f);
-    click(&mut f, "conn-switcher");
+    click(&mut f, "conn-picker");
     right_click(&mut f, "conn-warehouse");
     f.cx.simulate_keystrokes("down enter");
     wait(&mut f, "warehouse connected", |w| {
@@ -3581,7 +3609,7 @@ fn open_sql_editor_from_the_tree_opens_a_new_tab(cx: &mut TestAppContext) {
 fn the_lists_right_click_menu_works_with_the_mouse(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
     add_sqlite(&mut f, "warehouse");
-    click(&mut f, "conn-switcher");
+    click(&mut f, "conn-picker");
     right_click(&mut f, "conn-warehouse");
     assert!(crate::menu_state::menu_open(), "the menu is open");
     let list = f.cx.debug_bounds("switcher").expect("list open");
@@ -3619,43 +3647,40 @@ fn the_lists_right_click_menu_works_with_the_mouse(cx: &mut TestAppContext) {
     click(&mut f, "form-cancel");
 
     // No menu: a click outside closes the list.
-    click(&mut f, "conn-switcher");
+    click(&mut f, "conn-picker");
     let editor = f.cx.debug_bounds("editor").expect("editor");
     f.cx.simulate_click(editor.center(), gpui::Modifiers::none());
     f.cx.run_until_parked();
     assert!(!on_screen(&mut f, "switcher"));
 }
 
-/// A click on a connection in the tree never re-points a tab that holds
-/// SQL: it goes to the tab on that connection, or opens one.
+/// The side lists every database. Opening one no tab uses reads its
+/// tables without touching any tab; its "+" opens a new query on it.
 #[gpui::test]
-fn clicking_a_connection_goes_to_its_tab(cx: &mut TestAppContext) {
+fn the_side_tree_browses_any_database(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
     add_sqlite(&mut f, "warehouse");
-    click(&mut f, "conn-switcher");
-    click(&mut f, "conn-warehouse");
+    assert!(on_screen(&mut f, "db-test-db"));
+    assert!(on_screen(&mut f, "tbl-items"), "the front tab's database starts open");
+    click(&mut f, "db-warehouse");
+    wait(&mut f, "warehouse tables", |w| {
+        w.side_browse
+            .values()
+            .any(|b| matches!(b, super::sidebar::Browse::Ready { .. }))
+    });
+    f.cx.run_until_parked();
+    f.ws.read_with(&f.cx, |w, _| {
+        assert_eq!(w.query_docs().count(), 1, "no tab opened");
+        assert_eq!(w.active_config().unwrap().name, "test-db", "the tab still runs on test-db");
+    });
+    let id = f.ws.read_with(&f.cx, |w, _| {
+        w.store.all().iter().find(|c| c.name == "warehouse").unwrap().id
+    });
+    f.cx.update(|window, cx| f.ws.update(cx, |w, cx| w.open_query_tab(Some(id), "", window, cx)));
     wait(&mut f, "warehouse tab", |w| {
         matches!(w.doc.conn, ConnState::Connected { .. }) && w.query_docs().count() == 2
     });
     assert_eq!(front_connection(&f).as_deref(), Some("warehouse"));
-
-    click(&mut f, "conn-switcher");
-    click(&mut f, "conn-test-db");
-    f.ws.read_with(&f.cx, |w, _| {
-        assert_eq!(w.query_docs().count(), 2, "no third tab");
-        assert_eq!(w.active_tab, 0, "back to the tab already on test-db");
-    });
-
-    // A blank tab is simply used.
-    f.cx.simulate_keystrokes("ctrl-t");
-    click(&mut f, "conn-switcher");
-    click(&mut f, "conn-warehouse");
-    f.ws.read_with(&f.cx, |w, _| assert_eq!(w.query_docs().count(), 3));
-    assert_eq!(
-        front_connection(&f).as_deref(),
-        Some("warehouse"),
-        "went to the tab already on warehouse"
-    );
 }
 
 /// A query keeps running in its tab while the user works in another, and
@@ -3765,8 +3790,8 @@ fn the_picker_points_this_tab_at_another_connection(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
     add_sqlite(&mut f, "warehouse");
     click(&mut f, "conn-picker");
-    // Items: test-db, warehouse, then New connection.
-    f.cx.simulate_keystrokes("down down enter");
+    // The list starts on test-db (in use); the next one is warehouse.
+    f.cx.simulate_keystrokes("down enter");
     wait(&mut f, "warehouse connected", |w| {
         w.active_config().is_some_and(|c| c.name == "warehouse")
             && matches!(w.doc.conn, ConnState::Connected { .. })
@@ -4022,7 +4047,7 @@ fn history_row_opens_and_run_again_runs(cx: &mut TestAppContext) {
 #[gpui::test]
 fn plus_in_the_tree_opens_the_dialog(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
-    click(&mut f, "conn-switcher");
+    click(&mut f, "conn-picker");
     click(&mut f, "switcher-new");
     assert!(on_screen(&mut f, "form-save"));
     click(&mut f, "form-cancel");
@@ -4076,6 +4101,12 @@ fn switch_tabs_by_key_and_by_the_all_tabs_menu(cx: &mut TestAppContext) {
     f.cx.run_until_parked();
     assert_eq!(active(&f), start, "round and back");
 
+    // The full list shows only once tabs are out of sight.
+    assert!(!on_screen(&mut f, "all-tabs"), "three tabs fit: no list");
+    for _ in 0..30 {
+        f.cx.simulate_keystrokes("ctrl-t");
+    }
+    f.cx.run_until_parked();
     click(&mut f, "all-tabs");
     f.cx.simulate_keystrokes("down enter");
     f.cx.run_until_parked();
@@ -4114,7 +4145,7 @@ fn connections_can_be_edited_in_place(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
     let id = f.ws.read_with(&f.cx, |w, _| w.doc.active.unwrap());
     let before = connection_count(&f);
-    click(&mut f, "conn-switcher");
+    click(&mut f, "conn-picker");
     right_click(&mut f, "conn-test-db");
     // Last two items: Edit…, Delete….
     f.cx.simulate_keystrokes("up up enter");
@@ -4296,7 +4327,7 @@ fn the_switcher_finds_and_opens_a_connection(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
     add_sqlite(&mut f, "warehouse");
     add_sqlite(&mut f, "archive");
-    click(&mut f, "conn-switcher");
+    click(&mut f, "conn-picker");
     assert!(on_screen(&mut f, "switcher"));
     // Starts on the connection in use.
     let at = f.ws.read_with(&f.cx, |w, cx| {
@@ -4308,7 +4339,7 @@ fn the_switcher_finds_and_opens_a_connection(cx: &mut TestAppContext) {
     assert!(!on_screen(&mut f, "switcher"));
     assert_eq!(front_connection(&f).as_deref(), Some("test-db"));
 
-    click(&mut f, "conn-switcher");
+    click(&mut f, "conn-picker");
     f.cx.simulate_input("ware");
     f.cx.run_until_parked();
     let names = f.ws.read_with(&f.cx, |w, cx| {
@@ -6903,4 +6934,76 @@ fn a_refused_connection_shows_one_banner_with_the_fix(cx: &mut TestAppContext) {
         f.ws.read_with(&f.cx, |w, _| w.form.as_ref().and_then(|f| f.editing)),
         Some(id)
     );
+}
+
+/// Format lays the statement out one clause per line, and Ctrl+Z puts the
+/// old text back. Nothing runs.
+#[gpui::test]
+fn format_lays_sql_out_and_undo_brings_it_back(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let sql = "select id, name from items where id > 1 order by name";
+    set_sql(&mut f, sql);
+    f.cx.simulate_keystrokes("shift-alt-f");
+    let text = |f: &mut Fixture| {
+        f.ws.read_with(&f.cx, |w, cx| w.doc.editor.read(cx).value().to_string())
+    };
+    let out = text(&mut f);
+    assert!(out.contains("\nfrom items"), "{out}");
+    assert!(out.contains("\nwhere"), "{out}");
+    f.ws.read_with(&f.cx, |w, _| assert!(matches!(w.doc.run, RunState::Idle)));
+    f.cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(text(&mut f), sql);
+    click(&mut f, "format-sql");
+    assert!(text(&mut f).contains("\nfrom items"));
+}
+
+/// "/" jumps to the side's find field, but in the editor it is just a "/".
+#[gpui::test]
+fn slash_jumps_to_find_but_types_in_the_editor(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    set_sql(&mut f, "");
+    f.cx.simulate_keystrokes("/");
+    let (value, filter) = f.ws.read_with(&f.cx, |w, cx| {
+        (
+            w.doc.editor.read(cx).value().to_string(),
+            w.schema_filter.read(cx).value().to_string(),
+        )
+    });
+    assert_eq!(value, "/", "typed into the editor");
+    assert_eq!(filter, "");
+    // From the result grid (not a text field) it jumps, even with the side hidden.
+    set_sql(&mut f, "select 1 as n");
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "the run", finished);
+    f.cx.simulate_keystrokes("ctrl-b");
+    select_cell(&mut f, 0, 0);
+    f.cx.simulate_keystrokes("/");
+    let focused = f.ws.update_in(&mut f.cx, |w, window, cx| {
+        assert!(w.show_side, "the side opens");
+        gpui::Focusable::focus_handle(w.schema_filter.read(cx), cx).is_focused(window)
+    });
+    assert!(focused, "the find field has the caret");
+    f.cx.simulate_keystrokes("o r d");
+    f.ws.read_with(&f.cx, |w, cx| assert_eq!(w.schema_filter.read(cx).value(), "ord"));
+}
+
+/// Explain reads the plan of the statement under the cursor; the statement
+/// itself is not run and the editor is untouched.
+#[gpui::test]
+fn explain_shows_the_plan_without_running(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let sql = "delete from items where id = 1";
+    set_sql(&mut f, sql);
+    f.cx.simulate_keystrokes("ctrl-e");
+    wait(&mut f, "the plan", finished);
+    f.ws.read_with(&f.cx, |w, cx| {
+        assert!(w.doc.log.last().is_some_and(|l| l.ok));
+        assert!(w.doc.log.last().unwrap().sql.starts_with("EXPLAIN QUERY PLAN delete"));
+        assert_eq!(w.doc.editor.read(cx).value().to_string(), sql);
+    });
+    assert!(rows(&f) >= 1, "the plan has rows");
+    set_sql(&mut f, "select * from items");
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "the rows", finished);
+    assert_eq!(rows(&f), 3, "the delete was not run");
 }

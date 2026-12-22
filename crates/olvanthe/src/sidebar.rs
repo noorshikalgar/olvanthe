@@ -1,14 +1,16 @@
-//! The Databases page: the connection switcher card on top, a table filter,
-//! then the schema tree.
+//! The Databases side (docs/design/fresh/mockup.html): every database as a
+//! tree, database → schema → Tables / Views → table → columns, plus the
+//! connection switcher that drops under the address bar's database chip.
 //!
-//! A child of `workspace`, so it reads the workspace's own fields. Nothing in
-//! the tree runs SQL on a click: a click selects, the chevron or a double
-//! click opens, and everything else is in the right-click menu.
+//! A child of `workspace`, so it reads the workspace's own fields. The side
+//! never changes what a tab runs on: a click opens or closes a row, the hover
+//! icons open a new query, and the rest is in the right-click menu.
 
 use std::collections::HashSet;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
+use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::{h_flex, v_flex, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -173,8 +175,6 @@ impl Workspace {
         if let Some(s) = &mut self.switcher {
             s.highlight = at;
         }
-        self.show_side = true;
-        self.side_view = super::SideView::Connections;
         cx.notify();
     }
 
@@ -187,7 +187,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn toggle_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.switcher.is_some() {
             self.close_switcher(window, cx);
         } else {
@@ -205,10 +205,10 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Opens the picked connection the way a click on it always has.
+    /// Points this tab at the picked database (Prod asks first).
     pub(super) fn switcher_pick(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         self.close_switcher(window, cx);
-        self.open_connection(id, window, cx);
+        self.pick_connection(id, window, cx);
     }
 
     fn switcher_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -220,95 +220,7 @@ impl Workspace {
         }
     }
 
-    /// The card at the top of the sidebar: the connection this tab uses.
-    fn render_switcher_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let cfg = self.active_config();
-        let connected = matches!(self.doc.conn, ConnState::Connected { .. });
-        let open = self.switcher.is_some();
-        h_flex()
-            .id("conn-switcher")
-            .debug_selector(|| "conn-switcher".into())
-            .mx_2()
-            .mt_2()
-            .px_3()
-            .h(px(48.))
-            .flex_shrink_0()
-            .gap_3()
-            .rounded(px(8.))
-            .cursor_pointer()
-            // A card on the window colour: one step up, two when open.
-            .bg(if open {
-                colors::bg_selected()
-            } else {
-                colors::bg_elevated()
-            })
-            .border_1()
-            .border_color(colors::border())
-            .hover(|d| d.bg(colors::bg_selected()))
-            .when_some(cfg, |d, c| {
-                d.child(env_dot(c.environment, connected)).child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(ts::BODY))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(c.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(ts::SMALL))
-                                .text_color(colors::text_muted())
-                                .child(format!(
-                                    "{} · {}",
-                                    c.environment.label(),
-                                    engine_short(c.engine)
-                                )),
-                        ),
-                )
-            })
-            .when(cfg.is_none(), |d| {
-                d.child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .text_size(px(ts::BODY))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child("Pick a connection"),
-                        )
-                        .child(small_text("No database on this tab")),
-                )
-            })
-            .child(
-                icons::switcher()
-                    .size(px(14.))
-                    .text_color(colors::text_muted()),
-            )
-            // Not while the list is open: it would sit on top of the list.
-            .when(!open, |d| {
-                d.tooltip(|window, cx| {
-                    crate::menu_state::Tip::new("Switch connection").build(window, cx)
-                })
-            })
-            .on_click(cx.listener(|this, _, window, cx| this.toggle_switcher(window, cx)))
-            .context_menu({
-                let ws = cx.entity().downgrade();
-                let target = cfg.map(|c| (c.id, c.engine == Engine::Ssh));
-                move |menu, window, cx| match target {
-                    Some((id, ssh)) => connection_menu(ws.clone(), id, ssh)(menu, window, cx),
-                    None => menu,
-                }
-            })
-    }
-
-    /// The list under the card: find, pick, or add a connection. Right-click
-    /// a row for its menu (edit, delete, terminal…).
-    fn render_switcher(&self, s: &Switcher, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_switcher(&self, s: &Switcher, cx: &mut Context<Self>) -> impl IntoElement {
         let items = self.switcher_items(cx);
         let current = self.doc.active;
         let mut list = v_flex().p_1();
@@ -378,9 +290,8 @@ impl Workspace {
                     .context_menu(connection_menu(cx.entity().downgrade(), id, false)),
             );
         }
-        // Drawn over everything, anchored under the card, so it can be wider
-        // than a slim sidebar: names are what people scan for.
-        let width = (self.side_width - 16.).max(340.);
+        // Drawn over everything, anchored under the address bar's chip.
+        let width = 380.;
         let list_el = v_flex()
             .id("switcher")
             .debug_selector(|| "switcher".into())
@@ -456,7 +367,7 @@ impl Workspace {
                         this.open_form(&NewConnection, window, cx);
                     })),
             );
-        div().absolute().top(px(58.)).left_2().child(
+        div().absolute().top(px(38.)).left_2().child(
             deferred(anchored().snap_to_window_with_margin(px(8.)).child(list_el)).with_priority(1),
         )
     }
@@ -706,6 +617,7 @@ impl Workspace {
     }
 
     /// A group row: chevron, label, count on the right.
+    /// A group row under a table (Columns, Indexes, Keys): the tree's look.
     fn group_row(
         id: SharedString,
         label: &'static str,
@@ -713,119 +625,55 @@ impl Workspace {
         open: bool,
         indent: f32,
     ) -> Stateful<Div> {
+        let icon = match label {
+            "Columns" => Some(icons::column()),
+            "Indexes" => Some(icons::index()),
+            "Keys" => Some(icons::key()),
+            _ => None,
+        };
         let sel = id.clone();
         h_flex()
             .id(id)
             .debug_selector(move || sel.to_string())
             .h(px(28.))
             .pl(px(indent))
-            .pr_2()
-            .gap_1()
-            .rounded(px(6.))
+            .pr(px(6.))
+            .gap(px(6.))
             .cursor_pointer()
-            .text_color(colors::text_muted())
-            .hover(|d| d.bg(colors::bg_elevated()))
+            .text_color(colors::text_soft())
+            .hover(|d| d.bg(colors::bg_selected()).text_color(colors::text()))
             .child(
-                if open {
-                    icons::chevron_down()
-                } else {
-                    icons::chevron_right()
-                }
-                .size(px(12.)),
-            )
-            .child(div().flex_1().child(label))
-            .child(div().text_size(px(ts::SMALL)).child(count))
-    }
-
-    fn render_tree(&self, cx: &mut Context<Self>) -> Div {
-        let mut tree = v_flex().px_2().pb_3().text_size(px(ts::BODY));
-        // A workspace with no databases yet: say so and offer to add one.
-        if !self.store.all().iter().any(|c| c.engine != Engine::Ssh) {
-            return tree.child(
-                v_flex()
-                    .px_2()
-                    .py_2()
-                    .gap_3()
-                    .items_start()
-                    .child(small_text("No databases in this workspace yet."))
+                div()
+                    .w(px(14.))
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_center()
+                    .text_color(colors::text_muted())
                     .child(
-                        button("tree-new-conn")
-                            .debug_selector(|| "tree-new-conn".into())
-                            .small()
-                            .outline()
-                            .icon(icons::plus())
-                            .label("New connection")
-                            .tooltip(format!("New connection ({}+N)", mod_key()))
-                            .on_click(
-                                cx.listener(|this, _, w, cx| this.open_conn_form(None, w, cx)),
-                            ),
-                    ),
-            );
-        }
-        if !matches!(self.doc.conn, ConnState::Connected { .. }) {
-            let msg = match (&self.doc.conn, self.active_config()) {
-                (_, None) => "Pick a connection above to see its tables.",
-                (ConnState::Connecting, _) => "Connecting…",
-                (ConnState::Failed(_), _) => "Not connected. Pick it above to try again.",
-                _ => "Not connected.",
-            };
-            return tree.child(div().px_2().py_2().child(small_text(msg)));
-        }
-        let query = self.schema_filter.read(cx).value().to_string();
-        for (kind, label, gid) in [
-            (TableKind::Table, "Tables", "grp-tables"),
-            (TableKind::View, "Views", "grp-views"),
-        ] {
-            let all: Vec<&TableRef> = self.doc.tables.iter().filter(|t| t.kind == kind).collect();
-            if all.is_empty() {
-                continue;
-            }
-            let shown: Vec<&TableRef> = all
-                .iter()
-                .copied()
-                .filter(|t| matches_words(&self.qualified_name(t), &query))
-                .collect();
-            let open = self.doc.groups_open.contains(gid) != (kind == TableKind::Table);
-            let count = if query.trim().is_empty() {
-                all.len().to_string()
-            } else {
-                format!("{} of {}", shown.len(), all.len())
-            };
-            let g = gid.to_owned();
-            tree = tree.child(
-                Self::group_row(gid.into(), label, count, open, 4.).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        if !this.doc.groups_open.remove(g.as_str()) {
-                            this.doc.groups_open.insert(g.clone());
+                        if open {
+                            icons::chevron_down()
+                        } else {
+                            icons::chevron_right()
                         }
-                        cx.notify();
-                    },
-                )),
-            );
-            if open {
-                for t in shown {
-                    tree = tree.child(self.render_table_row(t, cx));
-                }
-            }
-        }
-        if self.doc.tables.is_empty() {
-            tree = tree.child(div().px_2().py_1().child(small_text("No tables yet.")));
-        } else if !query.trim().is_empty()
-            && !self
-                .doc
-                .tables
-                .iter()
-                .any(|t| matches_words(&self.qualified_name(t), &query))
-        {
-            tree = tree.child(div().px_2().py_1().child(small_text(format!(
-                "No table matches \u{201c}{}\u{201d}.",
-                query.trim()
-            ))));
-        }
-        tree
+                        .size(px(14.)),
+                    ),
+            )
+            .children(icon.map(|i| {
+                div()
+                    .flex_shrink_0()
+                    .text_color(colors::text_muted())
+                    .child(i.size(px(15.)))
+            }))
+            .child(div().flex_1().child(label))
+            .child(
+                div()
+                    .text_size(px(ts::SMALL))
+                    .text_color(colors::text_muted())
+                    .child(count),
+            )
     }
 
-    fn render_table_row(&self, t: &TableRef, cx: &mut Context<Self>) -> Div {
+    fn render_table_row(&self, t: &TableRef, level: usize, cx: &mut Context<Self>) -> Div {
         let key = table_key(t);
         let q = self.qualified_name(t);
         let open = self.doc.open_tables.contains(&key);
@@ -837,14 +685,16 @@ impl Workspace {
                 let q = q.clone();
                 move || format!("tbl-{q}")
             })
-            .h(px(30.))
-            .pl(px(16.))
-            .pr_2()
-            .gap_1()
-            .rounded(px(6.))
+            .h(px(28.))
+            .pl(px(8. + level as f32 * 16.))
+            .pr(px(6.))
+            .gap(px(6.))
             .cursor_pointer()
-            .when(selected, |d| d.bg(colors::accent_soft()))
-            .when(!selected, |d| d.hover(|d| d.bg(colors::bg_elevated())))
+            .text_color(colors::text_soft())
+            .when(selected, |d| d.bg(colors::bg_selected()).text_color(colors::text()))
+            .when(!selected, |d| {
+                d.hover(|d| d.bg(colors::bg_selected()).text_color(colors::text()))
+            })
             .child(
                 div()
                     .id(SharedString::from(format!("tbl-open-{q}")))
@@ -852,12 +702,11 @@ impl Workspace {
                         let q = q.clone();
                         move || format!("tbl-open-{q}")
                     })
-                    .size(px(20.))
+                    .size(px(14.))
                     .flex()
                     .flex_shrink_0()
                     .items_center()
                     .justify_center()
-                    .rounded(px(4.))
                     .text_color(colors::text_muted())
                     .hover(|d| d.bg(colors::bg_selected()).text_color(colors::text()))
                     .child(
@@ -866,7 +715,7 @@ impl Workspace {
                         } else {
                             icons::chevron_right()
                         }
-                        .size(px(13.)),
+                        .size(px(14.)),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
@@ -876,21 +725,17 @@ impl Workspace {
             .child(
                 div()
                     .flex_shrink_0()
-                    .text_color(if selected {
-                        colors::accent()
-                    } else {
-                        colors::text_muted()
-                    })
+                    .text_color(colors::text_muted())
                     .child(
                         if t.kind == TableKind::View {
                             icons::view()
                         } else {
                             icons::table()
                         }
-                        .size(px(14.)),
+                        .size(px(15.)),
                     ),
             )
-            .child(div().pl_1().min_w_0().truncate().child(q.clone()))
+            .child(div().min_w_0().truncate().child(q.clone()))
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 if ev.click_count() >= 2 {
                     this.toggle_table(pick.clone(), window, cx);
@@ -901,21 +746,29 @@ impl Workspace {
             .context_menu(self.table_menu(t.clone(), cx));
         let mut out = v_flex().child(row);
         if open {
-            out = out.child(self.render_table_children(t, &q, cx));
+            out = out.child(self.render_table_children(t, &q, level, cx));
         }
         out
     }
 
     /// Under an open table: its first columns, then Indexes and Foreign keys
     /// as closed groups.
-    fn render_table_children(&self, t: &TableRef, q: &str, cx: &mut Context<Self>) -> Div {
+    fn render_table_children(
+        &self,
+        t: &TableRef,
+        q: &str,
+        level: usize,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        // Under the table's name: its chevron and icon slots, one step in.
+        let x = 8. + (level + 1) as f32 * 16.;
         let key = table_key(t);
         let body = v_flex();
         let d = match self.doc.expanded.get(&key) {
             None | Some(Detail::Loading) => {
                 return body.child(
                     div()
-                        .pl(px(56.))
+                        .pl(px(x + 20.))
                         .pr_2()
                         .h(px(28.))
                         .flex()
@@ -931,7 +784,7 @@ impl Workspace {
             Some(Detail::Failed(e)) => {
                 return body.child(
                     h_flex()
-                        .pl(px(56.))
+                        .pl(px(x + 20.))
                         .py_1()
                         .gap_2()
                         .text_color(colors::warn())
@@ -952,15 +805,30 @@ impl Workspace {
             .collect();
         let (style, _) = self.quote_style();
         let mut body = body;
-        if d.columns.is_empty() {
+        // Columns, Indexes, Keys: three groups, Columns open by default.
+        let cols_id = format!("cols-{q}");
+        let cols_open = !self.doc.groups_open.contains(&cols_id);
+        {
+            let g = cols_id.clone();
+            body = body.child(
+                Self::group_row(cols_id.into(), "Columns", d.columns.len().to_string(), cols_open, x)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.doc.groups_open.remove(&g) {
+                            this.doc.groups_open.insert(g.clone());
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        if d.columns.is_empty() && cols_open {
             body = body.child(
                 div()
-                    .pl(px(56.))
+                    .pl(px(x + 36.))
                     .h(px(28.))
                     .child(small_text("No columns.")),
             );
         }
-        for c in d.columns.iter().take(TREE_COLUMNS) {
+        for c in d.columns.iter().take(if cols_open { TREE_COLUMNS } else { 0 }) {
             let name = olv_sql::quote_ident(&c.name, style);
             let (n1, n2) = (name.clone(), name.clone());
             let is_fk = fk_cols.contains(c.name.as_str());
@@ -973,11 +841,10 @@ impl Workspace {
                         move || s.clone()
                     })
                     .h(px(28.))
-                    .pl(px(40.))
+                    .pl(px(x + 16.))
                     .pr_2()
                     .gap_2()
-                    .rounded(px(6.))
-                    .hover(|d| d.bg(colors::bg_elevated()))
+                    .hover(|d| d.bg(colors::bg_selected()))
                     .child(
                         div()
                             .w(px(14.))
@@ -1046,7 +913,7 @@ impl Workspace {
             );
         }
         let more = d.columns.len().saturating_sub(TREE_COLUMNS);
-        if more > 0 {
+        if more > 0 && cols_open {
             let pick = t.clone();
             body = body.child(
                 h_flex()
@@ -1056,12 +923,12 @@ impl Workspace {
                         move || s.clone()
                     })
                     .h(px(28.))
-                    .pl(px(62.))
+                    .pl(px(x + 36.))
                     .rounded(px(6.))
                     .cursor_pointer()
                     .text_size(px(ts::SMALL))
                     .text_color(colors::accent())
-                    .hover(|d| d.bg(colors::bg_elevated()))
+                    .hover(|d| d.bg(colors::bg_selected()))
                     .child(format!(
                         "{more} more column{}",
                         if more == 1 { "" } else { "s" }
@@ -1073,7 +940,7 @@ impl Workspace {
         }
         for (gid, label, count) in [
             ("idx", "Indexes", d.indexes.len()),
-            ("fk", "Foreign keys", d.foreign_keys.len()),
+            ("fk", "Keys", d.foreign_keys.len()),
             ("chk", "Checks", d.checks.len()),
         ] {
             if count == 0 {
@@ -1083,7 +950,7 @@ impl Workspace {
             let open = self.doc.groups_open.contains(&id);
             let g = id.clone();
             body = body.child(
-                Self::group_row(id.clone().into(), label, count.to_string(), open, 38.).on_click(
+                Self::group_row(id.clone().into(), label, count.to_string(), open, x).on_click(
                     cx.listener(move |this, _, _, cx| {
                         if !this.doc.groups_open.remove(&g) {
                             this.doc.groups_open.insert(g.clone());
@@ -1133,7 +1000,7 @@ impl Workspace {
                     h_flex()
                         .id(SharedString::from(format!("{gid}-{q}-{name}")))
                         .h(px(28.))
-                        .pl(px(62.))
+                        .pl(px(x + 36.))
                         .pr_2()
                         .gap_2()
                         .child(div().flex_shrink_0().max_w(px(140.)).truncate().child(name))
@@ -1155,47 +1022,721 @@ impl Workspace {
         body
     }
 
-    /// The whole Databases page.
-    pub(super) fn render_db_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let tree = self.render_tree(cx);
-        let has_tables = !self.doc.tables.is_empty();
+    // ---- the database tree ------------------------------------------------
+
+    /// One tree row: indent, chevron slot, icon, name. Callers add what sits
+    /// on the right and what a click does.
+    fn tree_row(
+        id: SharedString,
+        sel: String,
+        level: usize,
+        open: Option<bool>,
+        icon: Option<gpui_kit::component::Icon>,
+        name: String,
+    ) -> Stateful<Div> {
+        let group: SharedString = format!("row-{id}").into();
+        h_flex()
+            .id(id)
+            .debug_selector(move || sel.clone())
+            .group(group)
+            .h(px(28.))
+            .pl(px(8. + level as f32 * 16.))
+            .pr(px(6.))
+            .gap(px(6.))
+            .flex_shrink_0()
+            .cursor_pointer()
+            .text_color(colors::text_soft())
+            .hover(|d| d.bg(colors::bg_selected()).text_color(colors::text()))
+            .child(
+                div()
+                    .w(px(14.))
+                    .flex_shrink_0()
+                    .flex()
+                    .justify_center()
+                    .text_color(colors::text_muted())
+                    .children(open.map(|o| {
+                        if o {
+                            icons::chevron_down()
+                        } else {
+                            icons::chevron_right()
+                        }
+                        .size(px(14.))
+                    })),
+            )
+            .children(icon.map(|i| {
+                div()
+                    .flex_shrink_0()
+                    .text_color(colors::text_muted())
+                    .child(i.size(px(15.)))
+            }))
+            .child(div().min_w_0().truncate().child(name))
+    }
+
+    /// A count on the right of a group row.
+    fn tree_count(n: usize) -> Div {
+        div()
+            .ml_auto()
+            .pl_1()
+            .flex_shrink_0()
+            .text_size(px(ts::SMALL))
+            .text_color(colors::text_muted())
+            .child(n.to_string())
+    }
+
+    /// Whether a tree row is open: its default, flipped by a click.
+    fn side_open(&self, key: &str, default: bool) -> bool {
+        self.side_toggled.contains(key) != default
+    }
+
+    fn flip_side(&mut self, key: String, cx: &mut Context<Self>) {
+        if !self.side_toggled.remove(&key) {
+            self.side_toggled.insert(key);
+        }
+        cx.notify();
+    }
+
+    /// The tables of a database: from a tab on it when one is connected,
+    /// else from the side's own one-off load.
+    fn with_tables<R>(
+        &self,
+        id: Uuid,
+        f: impl FnOnce(&[TableRef], &olv_sql::complete::Schema, bool) -> R,
+    ) -> Option<R> {
+        let on = |d: &super::Doc| {
+            d.active == Some(id) && matches!(d.conn, ConnState::Connected { .. })
+        };
+        if on(&self.doc) {
+            return Some(f(&self.doc.tables, &self.doc.schema.borrow(), true));
+        }
+        if let Some(d) = self.parked.iter().find(|d| on(d)) {
+            return Some(f(&d.tables, &d.schema.borrow(), false));
+        }
+        match self.side_browse.get(&id) {
+            Some(Browse::Ready { tables, schema }) => Some(f(tables, schema, false)),
+            _ => None,
+        }
+    }
+
+    /// Where a database stands, for its row: tabs first, then the side's load.
+    fn db_state(&self, id: Uuid) -> DbState {
+        let docs = std::iter::once(&self.doc).chain(self.parked.iter());
+        let mut state = DbState::Idle;
+        for d in docs.filter(|d| d.active == Some(id)) {
+            match &d.conn {
+                ConnState::Connected { .. } => return DbState::Connected,
+                ConnState::Connecting => state = DbState::Loading,
+                ConnState::Failed(e) if state == DbState::Idle => {
+                    state = DbState::Failed(e.clone())
+                }
+                _ => {}
+            }
+        }
+        if state == DbState::Idle {
+            match self.side_browse.get(&id) {
+                Some(Browse::Loading) => state = DbState::Loading,
+                Some(Browse::Failed(e)) => state = DbState::Failed(e.clone()),
+                _ => {}
+            }
+        }
+        state
+    }
+
+    /// Reads a database's tables for the side without a tab: connect, list,
+    /// hang up. Columns come with the list (the same query autocomplete uses).
+    pub(super) fn browse_db(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(config) = self.store.get(id).cloned() else {
+            return;
+        };
+        let route = match olv_core::ssh_route(self.store.all(), &config) {
+            Ok(r) => r,
+            Err(why) => {
+                self.side_browse.insert(id, Browse::Failed(why));
+                cx.notify();
+                return;
+            }
+        };
+        self.side_browse.insert(id, Browse::Loading);
+        let secrets = self.secrets.clone();
+        let pool = self.ssh_pool.clone();
+        let known_hosts = self.known_hosts.clone();
+        let pending = super::io::spawn(async move {
+            let (target, _tunnel) =
+                super::open_target(&config, &route, &*secrets, &pool, &known_hosts).await?;
+            let mut session = olv_drivers::connect(&target, &*secrets).await?;
+            let cancel = session.cancel_handle();
+            let (tables, columns) = super::load_schema(&mut *session, &cancel, super::SCHEMA_WAIT)
+                .await
+                .map_err(olv_drivers::DriverError::connect)?;
+            Ok::<_, olv_drivers::DriverError>((tables, columns))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            let result = pending
+                .wait(&executor)
+                .await
+                .map_err(olv_drivers::DriverError::connect)
+                .and_then(|r| r);
+            let _ = this.update(cx, |this, cx| {
+                let b = match result {
+                    Ok((tables, columns)) => Browse::Ready {
+                        schema: super::build_schema(&tables, columns),
+                        tables,
+                    },
+                    Err(e) => Browse::Failed(e.message),
+                };
+                this.side_browse.insert(id, b);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// A click on a database row: open or close it; opening one nothing has
+    /// loaded yet reads its tables.
+    fn toggle_db(&mut self, id: Uuid, default: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let key = format!("d:{id}");
+        let opening = !self.side_open(&key, default);
+        self.flip_side(key, cx);
+        if opening
+            && self.with_tables(id, |_, _, _| ()).is_none()
+            && self.db_state(id) == DbState::Idle
+        {
+            self.browse_db(id, window, cx);
+        }
+    }
+
+    /// The first rows of a table on any database, in a new query tab.
+    fn open_rows_on(&mut self, id: Uuid, t: &TableRef, window: &mut Window, cx: &mut Context<Self>) {
+        let engine = self.store.get(id).map(|c| c.engine);
+        let style = quote_for(engine);
+        let mut name = olv_sql::quote_ident(&t.name, style);
+        if let Some(sc) = &t.schema {
+            if sc != "public" && sc != "main" && sc != "dbo" {
+                name = format!("{}.{name}", olv_sql::quote_ident(sc, style));
+            }
+        }
+        let sql = match engine {
+            Some(Engine::SqlServer) => format!("select top (100) *\nfrom {name};"),
+            _ => format!("select * from {name}\nlimit 100;"),
+        };
+        self.open_query_tab(Some(id), &sql, window, cx);
+    }
+
+    fn render_db_tree(&self, cx: &mut Context<Self>) -> Div {
+        let mut tree = v_flex().pb_2().text_size(px(ts::BODY));
+        let dbs: Vec<&ConnectionConfig> = self
+            .store
+            .all()
+            .iter()
+            .filter(|c| c.engine != Engine::Ssh)
+            .collect();
+        // A workspace with no databases yet: say so and offer to add one.
+        if dbs.is_empty() {
+            return tree.child(
+                v_flex()
+                    .px_3()
+                    .py_2()
+                    .gap_3()
+                    .items_start()
+                    .child(small_text("No databases in this workspace yet."))
+                    .child(
+                        button("tree-new-conn")
+                            .debug_selector(|| "tree-new-conn".into())
+                            .small()
+                            .outline()
+                            .icon(icons::plus())
+                            .label("Add a database")
+                            .tooltip(format!("Add a database ({}+N)", mod_key()))
+                            .on_click(
+                                cx.listener(|this, _, w, cx| this.open_conn_form(None, w, cx)),
+                            ),
+                    ),
+            );
+        }
+        let query = self.schema_filter.read(cx).value().trim().to_string();
+        let filtering = !query.is_empty();
+        let mut shown = 0;
+        for c in dbs {
+            let id = c.id;
+            let key = format!("d:{id}");
+            let front = self.doc.active == Some(id);
+            let hits = self
+                .with_tables(id, |tables, _, _| {
+                    tables
+                        .iter()
+                        .filter(|t| matches_words(&t.name, &query))
+                        .count()
+                })
+                .unwrap_or(0);
+            let name_hit = matches_words(&c.name, &query);
+            if filtering && !name_hit && hits == 0 {
+                continue;
+            }
+            shown += 1;
+            let open = self.side_open(&key, front) || (filtering && hits > 0);
+            let state = self.db_state(id);
+            let name = c.name.clone();
+            let env = c.environment;
+            // Element ids by connection id: two databases may share a name.
+            let group: SharedString = format!("row-db-{id}").into();
+            let tip = format!(
+                "{} · {} · {}{}",
+                c.name,
+                env.label(),
+                engine_short(c.engine),
+                match &state {
+                    DbState::Connected => " · connected".to_string(),
+                    DbState::Failed(e) => format!("\nCan't connect: {e}"),
+                    _ => String::new(),
+                }
+            );
+            let status: AnyElement = match &state {
+                DbState::Connected => div()
+                    .size(px(8.))
+                    .rounded_full()
+                    .bg(colors::ok_text())
+                    .into_any_element(),
+                DbState::Loading => icons::spinner()
+                    .size(px(13.))
+                    .text_color(colors::text_muted())
+                    .into_any_element(),
+                DbState::Failed(_) => icons::warning()
+                    .size(px(13.))
+                    .text_color(colors::error_text())
+                    .into_any_element(),
+                DbState::Idle => div().into_any_element(),
+            };
+            let row = Self::tree_row(
+                format!("db-{id}").into(),
+                format!("db-{}", c.name),
+                0,
+                Some(open),
+                Some(icons::database()),
+                name.clone(),
+            )
+            .child(super::env_word(env))
+            // The status, swapped for "New query" under the pointer.
+            .child(
+                div()
+                    .ml_auto()
+                    .pl_1()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .group_hover(group.clone(), |s| s.invisible())
+                    .child(status),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .right(px(4.))
+                    .invisible()
+                    .group_hover(group.clone(), |s| s.visible())
+                    .child(
+                        button(SharedString::from(format!("db-new-query-{id}")))
+                            .debug_selector({
+                                let n = c.name.clone();
+                                move || format!("db-new-query-{n}")
+                            })
+                            .ghost()
+                            .xsmall()
+                            .icon(icons::plus())
+                            .tooltip(format!("New query on {} ({})", c.name, env.label()))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.open_query_tab(Some(id), "", window, cx);
+                            })),
+                    ),
+            )
+            .relative()
+            .tooltip(move |window, cx| crate::menu_state::Tip::new(tip.clone()).build(window, cx))
+            .on_click(cx.listener(move |this, _, window, cx| this.toggle_db(id, front, window, cx)))
+            .context_menu(connection_menu(cx.entity().downgrade(), id, false));
+            tree = tree.child(row);
+            if !open {
+                continue;
+            }
+            let body = self.with_tables(id, |tables, schema, is_front| {
+                self.render_db_body(id, tables, schema, is_front && front, &query, cx)
+            });
+            tree = tree.child(match (body, &state) {
+                (Some(b), _) => b,
+                (None, DbState::Failed(e)) => h_flex()
+                    .h(px(28.))
+                    .pl(px(46.))
+                    .pr(px(6.))
+                    .gap(px(6.))
+                    .text_color(colors::error_text())
+                    .child(icons::warning().size(px(14.)))
+                    .child(div().flex_1().min_w_0().truncate().child(format!("Can't connect: {e}")))
+                    .child(
+                        button(SharedString::from(format!("db-retry-{id}")))
+                            .ghost()
+                            .xsmall()
+                            .icon(icons::reconnect())
+                            .tooltip("Try again")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.side_browse.remove(&id);
+                                this.browse_db(id, window, cx)
+                            })),
+                    )
+                    .into_any_element(),
+                (None, DbState::Loading) => div()
+                    .h(px(28.))
+                    .pl(px(46.))
+                    .flex()
+                    .items_center()
+                    .child(small_text("Connecting…"))
+                    .into_any_element(),
+                (None, _) => h_flex()
+                    .id(SharedString::from(format!("db-load-{id}")))
+                    .h(px(28.))
+                    .pl(px(46.))
+                    .gap_2()
+                    .cursor_pointer()
+                    .text_color(colors::text_muted())
+                    .hover(|d| d.bg(colors::bg_selected()).text_color(colors::text()))
+                    .child(small_text("Not loaded. Click to read its tables."))
+                    .on_click(cx.listener(move |this, _, window, cx| this.browse_db(id, window, cx)))
+                    .into_any_element(),
+            });
+        }
+        if shown == 0 {
+            tree = tree.child(div().px_3().py_2().child(small_text(format!(
+                "No database or table matches \u{201c}{query}\u{201d}."
+            ))));
+        }
+        tree
+    }
+
+    /// Under an open database: schemas (when there is more than the one),
+    /// then Tables and Views, then tables. The front tab's database keeps
+    /// the full rows (details, generate SQL, indexes, keys).
+    fn render_db_body(
+        &self,
+        id: Uuid,
+        tables: &[TableRef],
+        schema: &olv_sql::complete::Schema,
+        full: bool,
+        query: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut out = v_flex();
+        let mut schemas: Vec<Option<String>> = Vec::new();
+        for t in tables {
+            if !schemas.contains(&t.schema) {
+                schemas.push(t.schema.clone());
+            }
+        }
+        if tables.is_empty() {
+            return out
+                .child(div().h(px(28.)).pl(px(46.)).flex().items_center().child(small_text("No tables yet.")))
+                .into_any_element();
+        }
+        let folders = schemas.len() > 1 || schemas.first().is_some_and(|s| s.is_some());
+        for sc in schemas {
+            let mut level = 1;
+            if folders {
+                let label = sc.clone().unwrap_or_else(|| "(default)".into());
+                let key = format!("s:{id}:{label}");
+                let open = self.side_open(&key, true) || !query.is_empty();
+                let k = key.clone();
+                out = out.child(
+                    Self::tree_row(key.clone().into(), key.clone(), 1, Some(open), Some(icons::schema()), label)
+                        .on_click(cx.listener(move |this, _, _, cx| this.flip_side(k.clone(), cx))),
+                );
+                if !open {
+                    continue;
+                }
+                level = 2;
+            }
+            for (kind, label, gk, default) in [
+                (TableKind::Table, "Tables", "t", true),
+                (TableKind::View, "Views", "v", false),
+            ] {
+                let all: Vec<&TableRef> = tables
+                    .iter()
+                    .filter(|t| t.kind == kind && t.schema == sc)
+                    .collect();
+                if all.is_empty() {
+                    continue;
+                }
+                let list: Vec<&TableRef> = all
+                    .iter()
+                    .copied()
+                    .filter(|t| matches_words(&t.name, query))
+                    .collect();
+                if list.is_empty() {
+                    continue;
+                }
+                let key = format!("{gk}:{id}:{}", sc.clone().unwrap_or_default());
+                let open = self.side_open(&key, default) || !query.is_empty();
+                let k = key.clone();
+                let icon = if kind == TableKind::View { icons::view() } else { icons::table() };
+                let sel = if level == 1 && full {
+                    if kind == TableKind::View { "grp-views" } else { "grp-tables" }.to_string()
+                } else {
+                    key.clone()
+                };
+                out = out.child(
+                    Self::tree_row(key.clone().into(), sel, level, Some(open), Some(icon), label.into())
+                        .child(Self::tree_count(if query.is_empty() { all.len() } else { list.len() }))
+                        .on_click(cx.listener(move |this, _, _, cx| this.flip_side(k.clone(), cx))),
+                );
+                if !open {
+                    continue;
+                }
+                for t in list {
+                    out = out.child(if full {
+                        self.render_table_row(t, level + 1, cx).into_any_element()
+                    } else {
+                        self.render_browse_table(id, t, level + 1, schema, cx)
+                    });
+                }
+            }
+        }
+        out.into_any_element()
+    }
+
+    /// A table on a database no front tab uses: its columns from the list.
+    fn render_browse_table(
+        &self,
+        id: Uuid,
+        t: &TableRef,
+        level: usize,
+        schema: &olv_sql::complete::Schema,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = format!("tb:{id}:{}.{}", t.schema.clone().unwrap_or_default(), t.name);
+        let open = self.side_open(&key, false);
+        let group: SharedString = format!("row-{key}").into();
+        let (k, pick) = (key.clone(), t.clone());
+        let icon = if t.kind == TableKind::View { icons::view() } else { icons::table() };
+        let row = Self::tree_row(key.clone().into(), key.clone(), level, Some(open), Some(icon), t.name.clone())
+            .relative()
+            .child(
+                div()
+                    .absolute()
+                    .right(px(4.))
+                    .invisible()
+                    .group_hover(group, |s| s.visible())
+                    .child(
+                        button(SharedString::from(format!("rows-{key}")))
+                            .ghost()
+                            .xsmall()
+                            .icon(icons::view())
+                            .tooltip(format!("Open {} as rows (first 100)", t.name))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.open_rows_on(id, &pick, window, cx)
+                            })),
+                    ),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| this.flip_side(k.clone(), cx)));
+        let mut out = v_flex().child(row);
+        let ck = format!("c:{key}");
+        let cols_open = open && self.side_open(&ck, true);
+        if open {
+            let n = schema
+                .tables
+                .iter()
+                .find(|x| x.name == t.name && x.schema == t.schema)
+                .map_or(0, |x| x.columns.len());
+            let k2 = ck.clone();
+            out = out.child(
+                Self::group_row(ck.into(), "Columns", n.to_string(), cols_open, 8. + (level + 1) as f32 * 16.)
+                    .on_click(cx.listener(move |this, _, _, cx| this.flip_side(k2.clone(), cx))),
+            );
+        }
+        if cols_open {
+            let cols = schema
+                .tables
+                .iter()
+                .find(|x| x.name == t.name && x.schema == t.schema)
+                .map(|x| x.columns.as_slice())
+                .unwrap_or(&[]);
+            if cols.is_empty() {
+                out = out.child(
+                    div()
+                        .h(px(28.))
+                        .pl(px(8. + (level + 2) as f32 * 16.))
+                        .flex()
+                        .items_center()
+                        .child(small_text("No columns.")),
+                );
+            }
+            for c in cols {
+                out = out.child(
+                    h_flex()
+                        .h(px(28.))
+                        .pl(px(8. + (level + 2) as f32 * 16.))
+                        .pr(px(8.))
+                        .gap(px(6.))
+                        .text_color(colors::text_soft())
+                        .child(icons::column().size(px(14.)).text_color(colors::text_muted()))
+                        .child(div().min_w_0().truncate().child(c.name.clone()))
+                        .child(
+                            div()
+                                .ml_auto()
+                                .pl_1()
+                                .flex_shrink_0()
+                                .max_w(px(110.))
+                                .truncate()
+                                .text_size(px(ts::SMALL))
+                                .font_family(crate::fonts::mono())
+                                .text_color(colors::text_muted())
+                                .child(super::short_type(&c.data_type)),
+                        ),
+                );
+            }
+        }
+        out.into_any_element()
+    }
+
+    /// The whole Databases side: title, find field, tree.
+    pub(super) fn render_db_page(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let m = mod_key();
+        let filter = self.schema_filter.read(cx);
+        let filter_focused = filter.focus_handle(cx).is_focused(window);
+        let filter_empty = filter.value().is_empty();
         v_flex()
             .relative()
             .size_full()
-            .child(self.render_switcher_card(cx))
-            .when(has_tables, |d| {
-                d.child(
-                    div()
-                        .id("schema-filter")
-                        .debug_selector(|| "schema-filter".into())
-                        .key_context("SchemaFilter")
-                        .on_action(cx.listener(|this, _: &PaletteClose, window, cx| {
-                            let f = this.schema_filter.clone();
-                            f.update(cx, |s, cx| s.set_value("", window, cx));
-                            cx.notify();
-                        }))
-                        .mx_2()
-                        .mt_2()
-                        .child(
-                            Input::new(&self.schema_filter).small().prefix(
-                                icons::search()
-                                    .size(px(14.))
-                                    .text_color(colors::text_muted()),
-                            ),
+            .child(
+                h_flex()
+                    .h(px(40.))
+                    .flex_shrink_0()
+                    .pl(px(12.))
+                    .pr(px(6.))
+                    .gap(px(4.))
+                    .child(div().text_size(px(ts::BODY)).font_weight(FontWeight::MEDIUM).child("Databases"))
+                    .child(div().flex_1())
+                    .child(
+                        button("side-add-db")
+                            .debug_selector(|| "side-add-db".into())
+                            .ghost()
+                            .small()
+                            .icon(icons::plus())
+                            .tooltip(format!("Add a database ({m}+N)"))
+                            .on_click(cx.listener(|this, _, w, cx| this.open_conn_form(None, w, cx))),
+                    )
+                    .child(
+                        button("side-hide")
+                            .debug_selector(|| "side-hide".into())
+                            .ghost()
+                            .small()
+                            .icon(icons::panel_left())
+                            .tooltip(format!("Hide side ({m}+B)"))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(super::ToggleSidePanel), cx)
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("schema-filter")
+                    .debug_selector(|| "schema-filter".into())
+                    .key_context("SchemaFilter")
+                    .on_action(cx.listener(|this, _: &PaletteClose, window, cx| {
+                        let f = this.schema_filter.clone();
+                        f.update(cx, |s, cx| s.set_value("", window, cx));
+                        cx.notify();
+                    }))
+                    // As in the mockup: a 30 px white field with a hairline,
+                    // a search icon and the "/" key that jumps here.
+                    .mx_2()
+                    .mb(px(6.))
+                    .h(px(30.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .px(px(8.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(if filter_focused {
+                        colors::focus()
+                    } else {
+                        colors::border()
+                    })
+                    .bg(colors::bg_base())
+                    .cursor_text()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let f = this.schema_filter.clone();
+                        f.update(cx, |s, cx| s.focus(window, cx));
+                    }))
+                    .child(
+                        icons::search()
+                            .size(px(15.))
+                            .flex_shrink_0()
+                            .text_color(colors::text_muted()),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.schema_filter)
+                                .appearance(false)
+                                .bordered(false)
+                                .focus_bordered(false)
+                                .small()
+                                .px_0(),
                         ),
-                )
-            })
+                    )
+                    .when(filter_empty, |d| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(5.))
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(colors::border())
+                                .bg(colors::bg_selected())
+                                .line_height(px(18.))
+                                .text_size(px(ts::SMALL))
+                                .text_color(colors::text_muted())
+                                .child("/"),
+                        )
+                    }),
+            )
             .child(
                 div()
                     .id("schema-scroll")
-                    .mt_1()
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .child(tree),
+                    .child(self.render_db_tree(cx)),
             )
-            .when_some(self.switcher.as_ref(), |d, s| {
-                d.child(self.render_switcher(s, cx))
-            })
+    }
+}
+
+/// A database the side lists but no tab uses.
+pub(crate) enum Browse {
+    Loading,
+    Ready {
+        tables: Vec<TableRef>,
+        schema: olv_sql::complete::Schema,
+    },
+    Failed(String),
+}
+
+/// How a database row shows its state.
+#[derive(Clone, PartialEq, Eq)]
+enum DbState {
+    Idle,
+    Loading,
+    Connected,
+    Failed(String),
+}
+
+/// How an engine quotes names.
+fn quote_for(engine: Option<Engine>) -> olv_sql::QuoteStyle {
+    match engine {
+        Some(Engine::Mysql) | Some(Engine::ClickHouse) => olv_sql::QuoteStyle::Backtick,
+        Some(Engine::SqlServer) => olv_sql::QuoteStyle::Bracket,
+        _ => olv_sql::QuoteStyle::Double,
     }
 }

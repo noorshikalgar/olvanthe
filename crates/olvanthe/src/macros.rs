@@ -19,7 +19,6 @@ use olv_macro::{ConnId, DryStep, Event, Outcome, Rows, RowsData, Status, StepKin
 use super::*;
 
 /// Height of the run log under the macro editor.
-const LOG_HEIGHT: f32 = 260.;
 
 // ---- the host -----------------------------------------------------------------------
 
@@ -894,10 +893,11 @@ impl MacroView {
             .flex_shrink_0()
             .border_b_1()
             .border_color(colors::border())
-            .child(div().text_color(colors::accent()).child(icons::macros()))
+            // The tab already names the macro: the file name stays quiet.
             .child(
                 div()
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_size(px(ts::SMALL))
+                    .text_color(colors::text_muted())
                     .child(format!("{}.rhai", self.name)),
             )
             .when(dirty, |d| d.child(small_text("unsaved")))
@@ -921,9 +921,8 @@ impl MacroView {
                 button("macro-dry")
                     .debug_selector(|| "macro-dry".into())
                     .small()
-                    .outline()
+                    .ghost()
                     .icon(icons::view())
-                    .label("Dry run")
                     .tooltip("List every step without running anything")
                     .off(running)
                     .on_click(cx.listener(|this, _, _, cx| this.dry_run(cx))),
@@ -934,7 +933,6 @@ impl MacroView {
                     .small()
                     .danger()
                     .icon(icons::stop())
-                    .label("Stop")
                     .tooltip(format!("Stop the macro ({m}+.)"))
                     .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
             } else {
@@ -943,23 +941,37 @@ impl MacroView {
                     .small()
                     .primary()
                     .icon(icons::play())
-                    .label("Run")
                     .tooltip(format!("Save and run ({m}+Enter)"))
                     .on_click(cx.listener(|this, _, window, cx| this.start(window, cx)))
             })
     }
 
-    fn render_log(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The run log, drawn by the workspace in the common bottom panel, with
+    /// the same header height and hide button as Results.
+    pub(crate) fn render_log(&self, cx: &mut Context<Self>) -> AnyElement {
         let header = |title: String, status: Option<AnyElement>| {
             h_flex()
-                .h(px(32.))
-                .px_3()
+                .h(px(34.))
+                .pl_3()
+                .pr_2()
                 .gap_2()
                 .flex_shrink_0()
                 .border_b_1()
                 .border_color(colors::border())
                 .child(div().font_weight(FontWeight::MEDIUM).child(title))
                 .children(status)
+                .child(div().flex_1())
+                .child(
+                    button("macro-log-hide")
+                        .debug_selector(|| "macro-log-hide".into())
+                        .ghost()
+                        .small()
+                        .icon(icons::chevron_down())
+                        .tooltip(format!("Hide panel ({}+J)", mod_key()))
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(crate::actions::ToggleOutputPanel), cx)
+                        }),
+                )
         };
         if let Some(dry) = &self.dry {
             let body = match dry {
@@ -1401,20 +1413,13 @@ impl Render for MacroView {
             .on_action(cx.listener(Self::confirm_action))
             .on_action(cx.listener(Self::cancel_action))
             .child(self.render_toolbar(cx))
+            // The run log lives in the common bottom panel (Workspace::render_output).
             .child(
                 div()
                     .debug_selector(|| "macro-editor".into())
                     .flex_1()
                     .min_h_0()
                     .child(Editor::new(&self.editor).h_full().bordered(false)),
-            )
-            .child(
-                div()
-                    .h(px(LOG_HEIGHT))
-                    .flex_shrink_0()
-                    .border_t_1()
-                    .border_color(colors::border())
-                    .child(self.render_log(cx)),
             )
     }
 }
@@ -1857,8 +1862,17 @@ impl Workspace {
                         .border_1()
                         .border_color(colors::border())
                         .shadow_lg()
-                        .child(div().text_color(colors::accent()).child(icons::macros()))
-                        .child(div().child(text)),
+                        .items_start()
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .pt(px(2.))
+                                .text_color(colors::accent())
+                                .child(icons::macros()),
+                        )
+                        // Wraps inside the 420 px card; a long error never
+                        // runs past the window's edge.
+                        .child(div().flex_1().min_w_0().child(text)),
                 )
                 .into_any_element(),
         )

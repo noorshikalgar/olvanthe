@@ -1,4 +1,4 @@
-//! Colour tokens for the three studio themes (Dark, Light, Black Metal (Bathory)).
+//! Colour tokens for the three themes (Dusk, Light, Black Metal (Bathory)).
 //!
 //! Every colour in the UI comes from here. Each token has one value per
 //! theme; the contrast tests below hold every theme to the design rules.
@@ -34,7 +34,7 @@ pub fn is_light() -> bool {
 /// Display name of a theme.
 pub fn name(t: ThemeChoice) -> &'static str {
     match t {
-        ThemeChoice::Dark | ThemeChoice::Graphite => "Dark",
+        ThemeChoice::Dark | ThemeChoice::Graphite => "Dusk",
         ThemeChoice::Light => "Light",
         ThemeChoice::Bathory => "Black Metal (Bathory)",
     }
@@ -82,37 +82,45 @@ macro_rules! tokens {
 }
 
 tokens! {
-    //            Dark       Light      Bathory
-    // Quiet frame, warm neutrals: one flat window colour that the title bar,
-    // sidebar and status bar share; only the work area is a panel on it
-    // (darker in the dark themes, lighter in Light). Light is never pure
-    // white. Bathory follows the "Black Metal (Bathory)" base16 scheme by
-    // metalelf0 (MIT); its comment grey #333333 is too dim to read, so #969696.
-    canvas      => 0x221F1E, 0xECE7E2, 0x101010;
-    bg_base     => 0x1C1A19, 0xFBF8F5, 0x000000;
-    bg_panel    => 0x211F1E, 0xF5F0EB, 0x101010;
-    bg_elevated => 0x282523, 0xFAF6F2, 0x161616;
-    bg_selected => 0x332E2B, 0xEDE4DC, 0x242424;
-    border      => 0x38332F, 0xE0D6CD, 0x2A2A2A;
-    text        => 0xEFE9E4, 0x1F1A17, 0xC1C1C1;
-    text_muted  => 0xAEA399, 0x67584C, 0x969696;
-    text_soft   => 0xC4BAB1, 0x4F4238, 0xA8A8A8;
-    accent      => 0xF0915A, 0xA2440F, 0xE78A53;
+    //            Dusk       Light      Bathory
+    // Quiet frame, cool neutrals (2026-12-22 layout): the frame (title bar,
+    // rail, sidebar, status bar) is one flat colour and the work area sits on
+    // it. Light is near-white work on a pale grey frame; Dusk is a soft,
+    // not-too-dark slate. Bathory follows the "Black Metal (Bathory)" base16
+    // scheme by metalelf0 (MIT); its comment grey #333333 is too dim, so #969696.
+    canvas      => 0x2B2D31, 0xF2F2F4, 0x101010;
+    bg_base     => 0x313338, 0xFDFDFD, 0x000000;
+    bg_panel    => 0x2E3035, 0xF7F7F8, 0x101010;
+    bg_elevated => 0x383A40, 0xFEFEFE, 0x161616;
+    bg_selected => 0x3B3D44, 0xE7E7EA, 0x242424;
+    border      => 0x45474E, 0xD9D9DC, 0x2A2A2A;
+    text        => 0xE6E7EA, 0x1C1C1E, 0xC1C1C1;
+    text_muted  => 0xB0B3BA, 0x5B5C62, 0x969696;
+    text_soft   => 0xC9CCD1, 0x45464B, 0xA8A8A8;
+    // Light and Dusk fill their one primary control (Run) with ink, like the
+    // mockup; Bathory keeps its burnt orange.
+    accent      => 0xE6E7EA, 0x1C1C1E, 0xE78A53;
     // The accent laid over bg_base at 10-14 %: tinted buttons, selected rows.
-    accent_soft => 0x3A2A20, 0xF9E4D6, 0x2A1A10;
-    ok_text     => 0xA3E2BB, 0x1D6440, 0x9FCB9F;
-    warn        => 0xF2C35A, 0x8A5300, 0xFBCB97;
-    warn_soft   => 0x3D3115, 0xF6EAD0, 0x2A2116;
-    error       => 0xF06A62, 0xC0302C, 0xE0645A;
-    error_text  => 0xFF9A92, 0xA2221F, 0xF0948C;
-    error_soft  => 0x33201F, 0xF6E3E2, 0x2A1414;
-    term_bg     => 0x181615, 0xF8F4F0, 0x000000;
+    accent_soft => 0x3A3C42, 0xE9E9EC, 0x2A1A10;
+    // Text selection and focus: blue where the accent is ink.
+    focus       => 0x8AB4FF, 0x2B59C3, 0xE78A53;
+    ok_text     => 0x8FD6A8, 0x1A6434, 0x9FCB9F;
+    warn        => 0xF0C46A, 0x8A5300, 0xFBCB97;
+    warn_soft   => 0x3D3420, 0xFDF3E2, 0x2A2116;
+    error       => 0xF07A72, 0xB4261A, 0xE0645A;
+    error_text  => 0xFF9C94, 0xA2221F, 0xF0948C;
+    error_soft  => 0x3E2A2A, 0xFBECEB, 0x2A1414;
+    // Env tags (soft tint): stronger than the *_soft fills, so a Prod tag
+    // still shows on the Prod-tinted address bar.
+    prod_tag    => 0x5A2E2C, 0xF6D5D1, 0x3A1A18;
+    stg_tag     => 0x4A3B1E, 0xFBEFD8, 0x3A2A14;
+    term_bg     => 0x2A2C30, 0xFAFAFA, 0x000000;
     // SQL syntax (all >= 5:1 on bg_base).
-    syn_keyword  => 0xF0915A, 0xA34612, 0x5F8787;
-    syn_function => 0xE8C77A, 0x6F5200, 0xE78A53;
-    syn_number   => 0x7CC4D8, 0x0B6E99, 0xAAAAAA;
-    syn_string   => 0x9CCF8A, 0x2F6B2F, 0xFBCB97;
-    syn_comment  => 0xA0958B, 0x6A5B4F, 0x969696;
+    syn_keyword  => 0x9DB4FF, 0x2F2F86, 0x5F8787;
+    syn_function => 0xE5C07B, 0x6F5200, 0xE78A53;
+    syn_number   => 0xD7A6F5, 0x7A1F6E, 0xAAAAAA;
+    syn_string   => 0xA8D88F, 0x7A4A00, 0xFBCB97;
+    syn_comment  => 0xA6AAB2, 0x5B5C62, 0x969696;
 }
 
 /// The environment's colour: tab strip, dot and badge.
@@ -177,7 +185,8 @@ pub fn apply_to_theme(theme: &mut Theme) {
     c.title_bar = gpui_kit::transparent_black();
     c.title_bar_border = gpui_kit::transparent_black();
     // Editor selection: one soft accent block across the lines.
-    c.selection = accent_now.opacity(if is_light() { 0.22 } else { 0.32 });
+    let focus_now: gpui_kit::Hsla = focus().into();
+    c.selection = focus_now.opacity(if is_light() { 0.20 } else { 0.30 });
     c.secondary = bg_elevated().into();
     c.secondary_hover = bg_selected().into();
     c.secondary_foreground = text().into();
@@ -247,7 +256,7 @@ mod tests {
             .1[theme]
     }
 
-    const NAMES: [&str; 3] = ["Dark", "Light", "Bathory"];
+    const NAMES: [&str; 3] = ["Dusk", "Light", "Bathory"];
 
     /// Design rules: even the dimmest text is at least 5:1 on every surface.
     #[test]
@@ -285,6 +294,12 @@ mod tests {
             if r < 5.0 {
                 failures.push(format!("{} warn on warn_soft: {r:.2}", name));
             }
+            for (fg, bg) in [("error_text", "prod_tag"), ("warn", "stg_tag"), ("text_soft", "bg_selected")] {
+                let r = contrast(token(fg, theme), token(bg, theme));
+                if r < 5.0 {
+                    failures.push(format!("{} {fg} on {bg}: {r:.2}", name));
+                }
+            }
             // The connection banner: its title, its plain line and its icon.
             for fg in ["text", "text_soft", "error_text"] {
                 let r = contrast(token(fg, theme), token("error_soft", theme));
@@ -313,7 +328,7 @@ mod tests {
         }
     }
 
-    /// The light theme is soft: no surface is pure white.
+    /// The light theme is crisp but never pure white.
     #[test]
     fn light_avoids_pure_white() {
         for bg in [
@@ -324,13 +339,13 @@ mod tests {
             "bg_selected",
         ] {
             assert_ne!(token(bg, 1), 0xFFFFFF, "{bg}");
-            assert!(luminance(token(bg, 1)) < 0.95, "{bg} is too bright");
+            assert!(luminance(token(bg, 1)) < 0.995, "{bg} is too bright");
         }
     }
 
     #[test]
     fn themes_cycle_in_order() {
-        assert_eq!(THEMES.map(name), ["Dark", "Light", "Black Metal (Bathory)"]);
+        assert_eq!(THEMES.map(name), ["Dusk", "Light", "Black Metal (Bathory)"]);
         assert_eq!(next(THEMES[2]), THEMES[0]);
     }
 }

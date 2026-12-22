@@ -6,11 +6,13 @@
 
 pub mod complete;
 mod danger;
+mod format;
 mod ident;
 mod preview;
 mod split;
 
 pub use danger::{classify, is_read_only, Danger, DangerKind};
+pub use format::{format_sql, FormatDialect};
 pub use ident::{quote_ident, QuoteStyle};
 pub use preview::{preview_select, PreviewError};
 pub use split::{in_code, split, statement_at, Statement};
