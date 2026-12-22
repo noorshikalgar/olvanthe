@@ -53,6 +53,7 @@ actions!(
         ConnDialogSubmit,
         ToggleDetails,
         ToggleFocus,
+        OpenSettings,
     ]
 );
 
@@ -108,6 +109,7 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new(m!("n"), NewConnection, ctx),
             KeyBinding::new(m!("1"), FocusEditor, ctx),
             KeyBinding::new(m!("k", "t"), ToggleTheme, ctx),
+            KeyBinding::new(m!(","), OpenSettings, ctx),
             KeyBinding::new(m!("shift-`"), NewTerminal, ctx),
             KeyBinding::new(m!("t"), NewSqlEditor, ctx),
             KeyBinding::new(m!("w"), CloseTab, ctx),
@@ -187,6 +189,7 @@ pub fn bind_keys(cx: &mut App) {
         "ConfirmDialog",
         "WorkspaceDialog",
         "WorkspaceDialog > Input",
+        "SettingsDialog",
     ] {
         cx.bind_keys([
             KeyBinding::new("enter", ConnDialogSubmit, Some(ctx)),

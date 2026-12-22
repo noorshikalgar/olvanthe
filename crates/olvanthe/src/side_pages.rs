@@ -1,4 +1,4 @@
-//! Sidebar pages opened from the rail: Terminal, Tunnels and Settings.
+//! Sidebar pages opened from the rail (Terminal, Tunnels) and the Settings dialog.
 //!
 //! A child of `workspace`, so it reads the workspace's own fields. Every page
 //! has the same frame: a title row with at most one action, then sections of
@@ -316,154 +316,304 @@ impl Workspace {
 
     // ---- Settings -----------------------------------------------------------
 
-    pub(super) fn render_settings_page(
+    // ---- Settings (a dialog) -------------------------------------------------
+
+    pub(super) fn open_settings(
+        &mut self,
+        _: &super::OpenSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings_dialog.is_some() {
+            return;
+        }
+        let before = window.focused(cx);
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        self.settings_dialog = Some(SettingsDialog {
+            section: SettingsSection::Appearance,
+            focus,
+            before,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(d) = self.settings_dialog.take() {
+            if let Some(h) = d.before {
+                h.focus(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn settings_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+        if let Some(d) = &mut self.settings_dialog {
+            d.section = section;
+        }
+        cx.notify();
+    }
+
+    /// Settings: sections on the left, the chosen one on the right, the
+    /// same frame as New connection. Everything applies at once.
+    pub(super) fn render_settings_dialog(
         &self,
+        d: &SettingsDialog,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let mut list = v_flex().px_2().pb_3();
-
-        list = list.child(section("Theme"));
-        for (t, about) in [
-            (ThemeChoice::Graphite, "Soft dark grey. The default."),
-            (ThemeChoice::Dark, "Near black, for dim rooms."),
-            (ThemeChoice::Light, "Light, never pure white."),
-        ] {
-            list = list.child(
-                choice(
-                    SharedString::from(format!("set-theme-{}", colors::name(t))),
-                    colors::name(t),
-                    about,
-                    colors::current() == t,
-                )
-                .debug_selector(move || format!("set-theme-{}", colors::name(t)))
-                .on_click(cx.listener(move |this, _, _, cx| this.set_theme(t, cx))),
-            );
-        }
-
-        list = list.child(section("Layout"));
-        for (l, name, about, sel) in [
-            (
-                olv_core::LayoutStyle::Sheet,
-                "Single sheet",
-                "Sidebar on the window; editor and results share one sheet.",
-                "set-layout-sheet",
-            ),
-            (
-                olv_core::LayoutStyle::Islands,
-                "Islands",
-                "Sidebar and work area are separate rounded panels.",
-                "set-layout-islands",
-            ),
-        ] {
-            list = list.child(
-                choice(sel, name, about, self.layout == l)
-                    .debug_selector(move || sel.into())
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_layout(l, cx))),
-            );
-        }
-
-        // Also on the results footer (the caret beside Fetch next); here so
-        // it can be set before the first big read.
-        list = list.child(section("Rows per fetch"));
-        for (n, name, about) in [
-            (100, "100 rows", "Quickest first page, for slow links."),
-            (500, "500 rows", "The default."),
-            (1_000, "1,000 rows", "Fewer fetches while scrolling."),
-            (
-                5_000,
-                "5,000 rows",
-                "Long scrolls; each fetch takes longer.",
-            ),
-        ] {
-            let sel: &'static str = Box::leak(format!("set-page-rows-{n}").into_boxed_str());
-            list = list.child(
-                choice(sel, name, about, self.page_rows == n)
-                    .debug_selector(move || sel.into())
-                    .on_click(cx.listener(move |this, _, w, cx| this.set_page_rows(n, w, cx))),
-            );
-        }
-
-        // Every command with its real shortcut, read from the key map.
-        list = list.child(section("Keyboard shortcuts"));
-        for (name, action) in commands() {
-            let Some(keys) = window
-                .highest_precedence_binding_for_action(action.as_ref())
-                .map(|b| {
-                    b.keystrokes()
-                        .iter()
-                        .map(|k| gpui_kit::component::kbd::Kbd::format(k.as_keystroke()))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                })
-            else {
-                continue;
-            };
-            list = list.child(
+        let mut nav = v_flex().w(px(200.)).flex_shrink_0().p_2().gap_1();
+        for s in SettingsSection::ALL {
+            let on = d.section == s;
+            let sel = s.selector();
+            nav = nav.child(
                 h_flex()
-                    .min_h(px(28.))
-                    .py_1()
-                    .px_2()
-                    .gap_3()
+                    .id(sel)
+                    .debug_selector(move || sel.into())
+                    .h(px(36.))
+                    .px_3()
+                    .gap_2()
+                    .rounded(px(8.))
+                    .cursor_pointer()
                     .text_size(px(ts::BODY))
-                    .child(div().flex_1().min_w_0().child(name))
+                    .when(on, |d| {
+                        d.bg(colors::accent_soft()).font_weight(FontWeight::MEDIUM)
+                    })
+                    .when(!on, |d| d.hover(|d| d.bg(colors::bg_selected())))
                     .child(
                         div()
-                            .flex_shrink_0()
-                            .font_family(crate::fonts::mono())
-                            .text_size(px(ts::SMALL))
-                            .text_color(colors::text_muted())
-                            .child(keys),
-                    ),
+                            .text_color(if on {
+                                colors::accent()
+                            } else {
+                                colors::text_muted()
+                            })
+                            .child(s.icon().size(px(16.))),
+                    )
+                    .child(s.name())
+                    .on_click(cx.listener(move |this, _, _, cx| this.settings_section(s, cx))),
             );
         }
 
-        // Where things are kept, for backups and moving machines.
-        let dir = self
-            .settings_path
-            .parent()
-            .map(|d| d.display().to_string())
-            .unwrap_or_default();
-        list = list
-            .child(section("Data"))
-            .child(
-                div()
-                    .px_2()
-                    .child(small_text("Connections, history and settings live in:")),
-            )
-            .child(
-                div()
-                    .px_2()
-                    .pt_1()
-                    .font_family(crate::fonts::mono())
-                    .text_size(px(ts::SMALL))
-                    .text_color(colors::text_soft())
-                    .child(dir.clone()),
-            )
-            .child(
-                h_flex().px_2().pt_2().child(
-                    button("open-data-dir")
-                        .debug_selector(|| "open-data-dir".into())
-                        .small()
-                        .outline()
-                        .icon(icons::folder())
-                        .label("Open folder")
-                        .on_click(move |_, _, cx| cx.open_url(&format!("file:///{dir}"))),
-                ),
-            );
+        let mut body = v_flex().px_4().pb_4();
+        match d.section {
+            SettingsSection::Appearance => {
+                body = body.child(section("Theme"));
+                for (t, about) in [
+                    (
+                        ThemeChoice::Dark,
+                        "Warm dark grey with a soft orange accent. The default.",
+                    ),
+                    (ThemeChoice::Light, "Warm off-white, never pure white."),
+                    (
+                        ThemeChoice::Bathory,
+                        "Pure black, grey text, burnt-orange accent.",
+                    ),
+                ] {
+                    body = body.child(
+                        choice(
+                            SharedString::from(format!("set-theme-{}", colors::name(t))),
+                            colors::name(t),
+                            about,
+                            colors::current() == t
+                                || (t == ThemeChoice::Dark
+                                    && colors::current() == ThemeChoice::Graphite),
+                        )
+                        .debug_selector(move || format!("set-theme-{}", colors::name(t)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_theme(t, cx))),
+                    );
+                }
+                body = body.child(div().px_2().pt_2().child(small_text(format!(
+                    "{m}+K {m}+T switches themes from anywhere.",
+                    m = mod_key()
+                ))));
+            }
+            SettingsSection::Results => {
+                // Also on the results footer (the caret beside Fetch next);
+                // here so it can be set before the first big read.
+                body = body.child(section("Rows per fetch"));
+                for (n, name, about) in [
+                    (100, "100 rows", "Quickest first page, for slow links."),
+                    (500, "500 rows", "The default."),
+                    (1_000, "1,000 rows", "Fewer fetches while scrolling."),
+                    (
+                        5_000,
+                        "5,000 rows",
+                        "Long scrolls; each fetch takes longer.",
+                    ),
+                ] {
+                    let sel: &'static str =
+                        Box::leak(format!("set-page-rows-{n}").into_boxed_str());
+                    body = body.child(
+                        choice(sel, name, about, self.page_rows == n)
+                            .debug_selector(move || sel.into())
+                            .on_click(
+                                cx.listener(move |this, _, w, cx| this.set_page_rows(n, w, cx)),
+                            ),
+                    );
+                }
+            }
+            SettingsSection::Keyboard => {
+                // Every command with its real shortcut, read from the key map.
+                body = body.child(section("Keyboard shortcuts"));
+                for (name, action) in commands() {
+                    let Some(keys) = window
+                        .highest_precedence_binding_for_action(action.as_ref())
+                        .map(|b| {
+                            b.keystrokes()
+                                .iter()
+                                .map(|k| gpui_kit::component::kbd::Kbd::format(k.as_keystroke()))
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
+                    else {
+                        continue;
+                    };
+                    body = body.child(
+                        h_flex()
+                            .min_h(px(32.))
+                            .px_2()
+                            .gap_3()
+                            .text_size(px(ts::BODY))
+                            .child(div().flex_1().min_w_0().child(name))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .font_family(crate::fonts::mono())
+                                    .text_size(px(ts::SMALL))
+                                    .text_color(colors::text_muted())
+                                    .child(keys),
+                            ),
+                    );
+                }
+            }
+            SettingsSection::Data => {
+                // Where things are kept, for backups and moving machines.
+                let dir = self
+                    .settings_path
+                    .parent()
+                    .map(|d| d.display().to_string())
+                    .unwrap_or_default();
+                body = body
+                    .child(section("Your data"))
+                    .child(
+                        div()
+                            .px_2()
+                            .child(small_text("Connections, history and settings live in:")),
+                    )
+                    .child(
+                        div()
+                            .px_2()
+                            .pt_1()
+                            .font_family(crate::fonts::mono())
+                            .text_size(px(ts::SMALL))
+                            .text_color(colors::text_soft())
+                            .child(dir.clone()),
+                    )
+                    .child(div().px_2().pt_1().child(small_text(
+                        "Passwords are not in this folder: they stay in the system keychain.",
+                    )))
+                    .child(
+                        h_flex().px_2().pt_3().child(
+                            button("open-data-dir")
+                                .debug_selector(|| "open-data-dir".into())
+                                .small()
+                                .outline()
+                                .icon(icons::folder())
+                                .label("Open folder")
+                                .on_click(move |_, _, cx| cx.open_url(&format!("file:///{dir}"))),
+                        ),
+                    );
+            }
+        }
 
-        v_flex()
-            .size_full()
-            .child(page_header("Settings", None))
-            .child(
-                div()
-                    .id("settings-page")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(list),
-            )
+        super::dialog_scrim("settings-scrim").child(
+            super::dialog_box("settings-dialog", 760.)
+                .h(px(560.))
+                .key_context("SettingsDialog")
+                .track_focus(&d.focus)
+                .on_action(
+                    cx.listener(|this, _: &ConnDialogClose, w, cx| this.close_settings(w, cx)),
+                )
+                .on_action(
+                    cx.listener(|this, _: &ConnDialogSubmit, w, cx| this.close_settings(w, cx)),
+                )
+                .child(super::dialog_header(
+                    "Settings",
+                    "settings-close",
+                    cx.listener(|this, _, w, cx| this.close_settings(w, cx)),
+                ))
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .items_start()
+                        .child(nav.h_full().border_r_1().border_color(colors::border()))
+                        .child(
+                            div()
+                                .id("settings-body")
+                                .debug_selector(|| "settings-body".into())
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .overflow_y_scroll()
+                                .child(body),
+                        ),
+                ),
+        )
     }
+}
+
+/// The parts of Settings, in the order of the list on the left.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SettingsSection {
+    Appearance,
+    Results,
+    Keyboard,
+    Data,
+}
+
+impl SettingsSection {
+    const ALL: [SettingsSection; 4] = [
+        SettingsSection::Appearance,
+        SettingsSection::Results,
+        SettingsSection::Keyboard,
+        SettingsSection::Data,
+    ];
+
+    fn name(self) -> &'static str {
+        match self {
+            SettingsSection::Appearance => "Appearance",
+            SettingsSection::Results => "Results",
+            SettingsSection::Keyboard => "Keyboard",
+            SettingsSection::Data => "Your data",
+        }
+    }
+
+    fn selector(self) -> &'static str {
+        match self {
+            SettingsSection::Appearance => "settings-nav-appearance",
+            SettingsSection::Results => "settings-nav-results",
+            SettingsSection::Keyboard => "settings-nav-keyboard",
+            SettingsSection::Data => "settings-nav-data",
+        }
+    }
+
+    fn icon(self) -> Icon {
+        match self {
+            SettingsSection::Appearance => icons::palette(),
+            SettingsSection::Results => icons::table(),
+            SettingsSection::Keyboard => icons::keyboard(),
+            SettingsSection::Data => icons::folder(),
+        }
+    }
+}
+
+/// The open Settings dialog.
+pub(crate) struct SettingsDialog {
+    pub(crate) section: SettingsSection,
+    focus: FocusHandle,
+    /// Where focus was before it opened; it goes back there.
+    before: Option<FocusHandle>,
 }
 
 // ---- Tunnels ------------------------------------------------------------------

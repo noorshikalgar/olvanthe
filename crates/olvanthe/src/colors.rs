@@ -1,4 +1,4 @@
-//! Colour tokens for the three themes (Midnight, Graphite, Daylight).
+//! Colour tokens for the three studio themes (Dark, Light, Black Metal (Bathory)).
 //!
 //! Every colour in the UI comes from here. Each token has one value per
 //! theme; the contrast tests below hold every theme to the design rules.
@@ -10,15 +10,16 @@ use gpui_kit::{rgb, rgba, App, Rgba};
 use olv_core::{Environment, ThemeChoice};
 
 /// The themes, in the order Ctrl+K Ctrl+T cycles through them.
-pub const THEMES: [ThemeChoice; 3] = [ThemeChoice::Dark, ThemeChoice::Graphite, ThemeChoice::Light];
+pub const THEMES: [ThemeChoice; 3] = [ThemeChoice::Dark, ThemeChoice::Light, ThemeChoice::Bathory];
 
 static CURRENT: AtomicU8 = AtomicU8::new(0);
 
 fn index(t: ThemeChoice) -> usize {
     match t {
-        ThemeChoice::Dark => 0,
-        ThemeChoice::Graphite => 1,
-        ThemeChoice::Light => 2,
+        // Older files: Graphite was the grey default; it is Dark now.
+        ThemeChoice::Dark | ThemeChoice::Graphite => 0,
+        ThemeChoice::Light => 1,
+        ThemeChoice::Bathory => 2,
     }
 }
 
@@ -33,9 +34,9 @@ pub fn is_light() -> bool {
 /// Display name of a theme.
 pub fn name(t: ThemeChoice) -> &'static str {
     match t {
-        ThemeChoice::Dark => "Midnight",
-        ThemeChoice::Graphite => "Graphite",
-        ThemeChoice::Light => "Daylight",
+        ThemeChoice::Dark | ThemeChoice::Graphite => "Dark",
+        ThemeChoice::Light => "Light",
+        ThemeChoice::Bathory => "Black Metal (Bathory)",
     }
 }
 
@@ -69,46 +70,49 @@ pub mod type_scale {
 }
 
 macro_rules! tokens {
-    ($($name:ident => $midnight:literal, $graphite:literal, $daylight:literal;)*) => {
+    ($($name:ident => $dark:literal, $light:literal, $bathory:literal;)*) => {
         $(pub fn $name() -> Rgba {
-            rgb([$midnight, $graphite, $daylight][index(current())])
+            rgb([$dark, $light, $bathory][index(current())])
         })*
 
-        /// Every token as (name, [midnight, graphite, daylight]), for the tests.
+        /// Every token as (name, [dark, light, bathory]), for the tests.
         #[cfg(test)]
-        pub(crate) const TOKENS: &[(&str, [u32; 3])] = &[$((stringify!($name), [$midnight, $graphite, $daylight])),*];
+        pub(crate) const TOKENS: &[(&str, [u32; 3])] = &[$((stringify!($name), [$dark, $light, $bathory])),*];
     };
 }
 
 tokens! {
-    //            Midnight   Graphite   Daylight (soft, never pure white)
-    // Graphite neutrals, no blue tint. The window is the canvas; work sits
-    // on sheets one step lighter (darker in Daylight is the canvas).
-    canvas      => 0x0B0B0D, 0x161618, 0xE9E9EC;
-    bg_base     => 0x141416, 0x1E1E21, 0xF9F9FA;
-    bg_panel    => 0x19191C, 0x232326, 0xF2F2F4;
-    bg_elevated => 0x202024, 0x2A2A2E, 0xF7F7F8;
-    bg_selected => 0x29292E, 0x333338, 0xE3E3E8;
-    border      => 0x26262A, 0x303034, 0xDCDCE1;
-    text        => 0xEDEDEF, 0xE6E6E9, 0x18181B;
-    text_muted  => 0x9D9DA6, 0xA9A9B2, 0x5C5C66;
-    text_soft   => 0xBDBDC5, 0xC2C2C9, 0x3F3F46;
-    accent      => 0x9D8CFF, 0x6E9CF5, 0x6450E6;
+    //            Dark       Light      Bathory
+    // Quiet frame, warm neutrals: one flat window colour that the title bar,
+    // sidebar and status bar share; only the work area is a panel on it
+    // (darker in the dark themes, lighter in Light). Light is never pure
+    // white. Bathory follows the "Black Metal (Bathory)" base16 scheme by
+    // metalelf0 (MIT); its comment grey #333333 is too dim to read, so #969696.
+    canvas      => 0x221F1E, 0xECE7E2, 0x101010;
+    bg_base     => 0x1C1A19, 0xFBF8F5, 0x000000;
+    bg_panel    => 0x211F1E, 0xF5F0EB, 0x101010;
+    bg_elevated => 0x282523, 0xFAF6F2, 0x161616;
+    bg_selected => 0x332E2B, 0xEDE4DC, 0x242424;
+    border      => 0x38332F, 0xE0D6CD, 0x2A2A2A;
+    text        => 0xEFE9E4, 0x1F1A17, 0xC1C1C1;
+    text_muted  => 0xAEA399, 0x67584C, 0x969696;
+    text_soft   => 0xC4BAB1, 0x4F4238, 0xA8A8A8;
+    accent      => 0xF0915A, 0xA2440F, 0xE78A53;
     // The accent laid over bg_base at 10-14 %: tinted buttons, selected rows.
-    accent_soft => 0x272537, 0x252B3A, 0xEAE8F8;
-    ok_text     => 0x7FE0AE, 0x7FD8A6, 0x0F5C38;
-    warn        => 0xF2A93B, 0xF0B45A, 0x7F4D00;
-    warn_soft   => 0x3D2E12, 0x3A2F1C, 0xF4E6CC;
-    error       => 0xF0524F, 0xF06A62, 0xC0302C;
-    error_text  => 0xFF8A87, 0xFF9A92, 0xA2221F;
-    error_soft  => 0x2A1517, 0x33201F, 0xF6E3E2;
-    term_bg     => 0x111113, 0x1A1A1D, 0xF4F4F6;
-    // SQL syntax: warm keywords, cool literals (all ≥ 5:1 on bg_base).
-    syn_keyword  => 0xE5A16F, 0xCF8E6D, 0x9A4A10;
-    syn_function => 0xE8C77A, 0xD5B778, 0x705200;
-    syn_number   => 0x6CC4E0, 0x2AACB8, 0x0B6E99;
-    syn_string   => 0x8BD49C, 0x6AAB73, 0x2F6B2F;
-    syn_comment  => 0x8D95A8, 0x8C9098, 0x5F6672;
+    accent_soft => 0x3A2A20, 0xF9E4D6, 0x2A1A10;
+    ok_text     => 0xA3E2BB, 0x1D6440, 0x9FCB9F;
+    warn        => 0xF2C35A, 0x8A5300, 0xFBCB97;
+    warn_soft   => 0x3D3115, 0xF6EAD0, 0x2A2116;
+    error       => 0xF06A62, 0xC0302C, 0xE0645A;
+    error_text  => 0xFF9A92, 0xA2221F, 0xF0948C;
+    error_soft  => 0x33201F, 0xF6E3E2, 0x2A1414;
+    term_bg     => 0x181615, 0xF8F4F0, 0x000000;
+    // SQL syntax (all >= 5:1 on bg_base).
+    syn_keyword  => 0xF0915A, 0xA34612, 0x5F8787;
+    syn_function => 0xE8C77A, 0x6F5200, 0xE78A53;
+    syn_number   => 0x7CC4D8, 0x0B6E99, 0xAAAAAA;
+    syn_string   => 0x9CCF8A, 0x2F6B2F, 0xFBCB97;
+    syn_comment  => 0xA0958B, 0x6A5B4F, 0x969696;
 }
 
 /// The environment's colour: tab strip, dot and badge.
@@ -138,11 +142,15 @@ pub fn apply_to_theme(theme: &mut Theme) {
     theme.mono_font_family = crate::fonts::mono();
     theme.mono_font_size = gpui_kit::px(type_scale::MONO);
     let accent_now: gpui_kit::Hsla = accent().into();
+    // Soft studio corners: 8 on controls, 12 on islands and dialogs.
+    theme.radius = gpui_kit::px(8.);
+    theme.radius_lg = gpui_kit::px(12.);
     let c = &mut theme.colors;
     c.primary = accent_now;
     c.primary_hover = accent_now.opacity(0.88);
     c.primary_active = accent_now.opacity(0.76);
-    c.primary_foreground = rgb(if is_light() { 0xFFFFFF } else { 0x0F1115 }).into();
+    // Text on a filled accent: the page colour, so no theme has pure white.
+    c.primary_foreground = bg_base().into();
     c.button_primary = c.primary;
     c.button_primary_hover = c.primary_hover;
     c.button_primary_active = c.primary_active;
@@ -165,8 +173,9 @@ pub fn apply_to_theme(theme: &mut Theme) {
     c.table_head_foreground = text_muted().into();
     c.table_hover = bg_selected().into();
     c.table_row_border = border().into();
-    c.title_bar = canvas().into();
-    c.title_bar_border = canvas().into();
+    // See-through: the title bar sits on the frame's glow.
+    c.title_bar = gpui_kit::transparent_black();
+    c.title_bar_border = gpui_kit::transparent_black();
     // Editor selection: one soft accent block across the lines.
     c.selection = accent_now.opacity(if is_light() { 0.22 } else { 0.32 });
     c.secondary = bg_elevated().into();
@@ -238,7 +247,7 @@ mod tests {
             .1[theme]
     }
 
-    const NAMES: [&str; 3] = ["Midnight", "Graphite", "Daylight"];
+    const NAMES: [&str; 3] = ["Dark", "Light", "Bathory"];
 
     /// Design rules: even the dimmest text is at least 5:1 on every surface.
     #[test]
@@ -276,6 +285,13 @@ mod tests {
             if r < 5.0 {
                 failures.push(format!("{} warn on warn_soft: {r:.2}", name));
             }
+            // The connection banner: its title, its plain line and its icon.
+            for fg in ["text", "text_soft", "error_text"] {
+                let r = contrast(token(fg, theme), token("error_soft", theme));
+                if r < 5.0 {
+                    failures.push(format!("{} {fg} on error_soft: {r:.2}", name));
+                }
+            }
         }
         assert!(failures.is_empty(), "below 5:1:\n{}", failures.join("\n"));
     }
@@ -288,15 +304,18 @@ mod tests {
                 let r = contrast(token(mark, theme), token("bg_base", theme));
                 assert!(r >= 3.0, "{} {mark}: {r:.2}", name);
             }
-            // Accent text on its own tint (the Run button) stays readable.
+            // Accent text on its own tint (selected items) stays readable.
             let r = contrast(token("accent", theme), token("accent_soft", theme));
             assert!(r >= 4.5, "{} accent on accent_soft: {r:.2}", name);
+            // Page colour on a filled accent (Run, primary buttons).
+            let r = contrast(token("bg_base", theme), token("accent", theme));
+            assert!(r >= 4.5, "{} bg_base on accent: {r:.2}", name);
         }
     }
 
     /// The light theme is soft: no surface is pure white.
     #[test]
-    fn daylight_avoids_pure_white() {
+    fn light_avoids_pure_white() {
         for bg in [
             "canvas",
             "bg_base",
@@ -304,14 +323,14 @@ mod tests {
             "bg_elevated",
             "bg_selected",
         ] {
-            assert_ne!(token(bg, 2), 0xFFFFFF, "{bg}");
-            assert!(luminance(token(bg, 2)) < 0.95, "{bg} is too bright");
+            assert_ne!(token(bg, 1), 0xFFFFFF, "{bg}");
+            assert!(luminance(token(bg, 1)) < 0.95, "{bg} is too bright");
         }
     }
 
     #[test]
     fn themes_cycle_in_order() {
-        assert_eq!(THEMES.map(name), ["Midnight", "Graphite", "Daylight"]);
+        assert_eq!(THEMES.map(name), ["Dark", "Light", "Black Metal (Bathory)"]);
         assert_eq!(next(THEMES[2]), THEMES[0]);
     }
 }

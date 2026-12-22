@@ -8,11 +8,15 @@ use crate::StoreError;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeChoice {
-    Dark,
-    Light,
-    /// Neutral grey: the default since the layout refresh.
+    /// Studio dark: warm dark grey. The default.
     #[default]
+    Dark,
+    /// Studio light: warm off-white.
+    Light,
+    /// Older files: shown as Dark since the studio look.
     Graphite,
+    /// Black Metal (Bathory): pure black, grey text, burnt-orange accent.
+    Bathory,
 }
 
 /// How the work area sits on the window.

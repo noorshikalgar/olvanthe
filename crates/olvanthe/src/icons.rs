@@ -73,6 +73,8 @@ icons! {
     spinner => "loader-circle",
     locate => "locate",
     sun => "sun",
+    palette => "palette",
+    keyboard => "keyboard",
     sql_file => "file-code",
     close => "x",
     copy => "copy",

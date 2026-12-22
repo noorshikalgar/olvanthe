@@ -236,14 +236,15 @@ impl Workspace {
             .gap_3()
             .rounded(px(8.))
             .cursor_pointer()
+            // A card on the window colour: one step up, two when open.
             .bg(if open {
-                colors::bg_elevated()
+                colors::bg_selected()
             } else {
-                colors::bg_panel()
+                colors::bg_elevated()
             })
             .border_1()
             .border_color(colors::border())
-            .hover(|d| d.bg(colors::bg_elevated()))
+            .hover(|d| d.bg(colors::bg_selected()))
             .when_some(cfg, |d, c| {
                 d.child(env_dot(c.environment, connected)).child(
                     v_flex()
@@ -288,8 +289,11 @@ impl Workspace {
                     .size(px(14.))
                     .text_color(colors::text_muted()),
             )
-            .tooltip(|window, cx| {
-                crate::menu_state::Tip::new("Switch connection").build(window, cx)
+            // Not while the list is open: it would sit on top of the list.
+            .when(!open, |d| {
+                d.tooltip(|window, cx| {
+                    crate::menu_state::Tip::new("Switch connection").build(window, cx)
+                })
             })
             .on_click(cx.listener(|this, _, window, cx| this.toggle_switcher(window, cx)))
             .context_menu({
@@ -325,9 +329,9 @@ impl Workspace {
                 h_flex()
                     .id(SharedString::from(format!("sw-{id}")))
                     .debug_selector(move || format!("conn-{name}"))
-                    .h(px(32.))
+                    .h(px(44.))
                     .px_2()
-                    .gap_2()
+                    .gap_3()
                     .rounded(px(6.))
                     .cursor_pointer()
                     .text_size(px(ts::BODY))
@@ -339,25 +343,34 @@ impl Workspace {
                     } else {
                         gpui_kit::transparent_black().into()
                     })
+                    // The same two lines as the card above: the name gets the
+                    // whole width, where it is and what it is go under it.
                     .child(env_dot(c.environment, self.is_open(id)))
-                    .child(div().min_w_0().truncate().child(c.name.clone()))
                     .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(ts::SMALL))
-                            .text_color(colors::text_muted())
-                            .child(c.environment.label()),
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().truncate().child(c.name.clone()))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(ts::SMALL))
+                                    .text_color(colors::text_muted())
+                                    .child(format!(
+                                        "{} · {}",
+                                        c.environment.label(),
+                                        engine_short(c.engine)
+                                    )),
+                            ),
                     )
-                    .child(div().flex_1())
-                    .when(current == Some(id), |d| {
-                        d.child(icons::commit().size(px(13.)).text_color(colors::accent()))
-                    })
+                    // The one in use: a check in its own column at the end.
                     .child(
                         div()
+                            .w(px(16.))
                             .flex_shrink_0()
-                            .text_size(px(ts::SMALL))
-                            .text_color(colors::text_muted())
-                            .child(engine_short(c.engine)),
+                            .when(current == Some(id), |d| {
+                                d.child(icons::commit().size(px(14.)).text_color(colors::accent()))
+                            }),
                     )
                     .on_click(
                         cx.listener(move |this, _, window, cx| this.switcher_pick(id, window, cx)),
@@ -365,7 +378,10 @@ impl Workspace {
                     .context_menu(connection_menu(cx.entity().downgrade(), id, false)),
             );
         }
-        v_flex()
+        // Drawn over everything, anchored under the card, so it can be wider
+        // than a slim sidebar: names are what people scan for.
+        let width = (self.side_width - 16.).max(340.);
+        let list_el = v_flex()
             .id("switcher")
             .debug_selector(|| "switcher".into())
             .key_context("Switcher")
@@ -381,11 +397,8 @@ impl Workspace {
                     this.close_switcher(window, cx)
                 }
             }))
-            .absolute()
-            .top(px(58.))
-            .left_2()
-            .right_2()
-            .max_h(px(480.))
+            .w(px(width))
+            .max_h(px(520.))
             .occlude()
             .bg(colors::bg_elevated())
             .border_1()
@@ -442,7 +455,10 @@ impl Workspace {
                         this.close_switcher(window, cx);
                         this.open_form(&NewConnection, window, cx);
                     })),
-            )
+            );
+        div().absolute().top(px(58.)).left_2().child(
+            deferred(anchored().snap_to_window_with_margin(px(8.)).child(list_el)).with_priority(1),
+        )
     }
 
     // ---- tree actions ---------------------------------------------------------

@@ -14,6 +14,7 @@ mod icons;
 mod io;
 mod memory;
 mod menu_state;
+mod plain_errors;
 mod runtime;
 mod ssh;
 mod startup;

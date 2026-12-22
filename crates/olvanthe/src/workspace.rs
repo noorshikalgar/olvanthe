@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::highlighter::{Diagnostic, DiagnosticSeverity};
 use gpui_kit::component::input::{
     Editor, EditorState, GutterDecoration, GutterDecorationCollection, Input, InputEvent,
@@ -101,7 +101,6 @@ pub(crate) enum SideView {
     Terminal,
     Tunnels,
     Macros,
-    Settings,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -394,6 +393,8 @@ pub struct Workspace {
     /// Tunnels started this session, by id (stopped ones are absent).
     tunnel_runs: HashMap<Uuid, pages::TunnelRun>,
     tunnel_form: Option<pages::TunnelForm>,
+    /// Settings, as a dialog over the window (like New connection).
+    settings_dialog: Option<pages::SettingsDialog>,
     /// "Delete …?" waiting for an answer.
     pub(crate) confirm: Option<ConfirmDialog>,
     /// The connection switcher's list, while open.
@@ -472,7 +473,9 @@ order by o.id;\n";
 pub const AUTOSAVE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Fixed chrome sizes the floating sidebar lines up with.
-const RAIL_W: f32 = 52.;
+/// The rail: 32 px buttons with 6 px on each side, the same 6 px gap the
+/// islands keep from each other and from the window edge.
+const RAIL_W: f32 = 44.;
 const TITLE_H: f32 = 40.;
 const STATUS_H: f32 = 28.;
 
@@ -682,6 +685,7 @@ pub(crate) fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
             Box::new(ToggleFocus),
         ),
         ("New connection", Box::new(NewConnection)),
+        ("Open settings", Box::new(OpenSettings)),
         ("Connect / reconnect", Box::new(Reconnect)),
         ("Disconnect", Box::new(Disconnect)),
         ("Copy connection URL", Box::new(CopyConnectionUrl)),
@@ -831,7 +835,11 @@ pub(crate) fn thousands(n: u64) -> String {
 }
 
 /// Default panel sizes, until the user drags them.
-const SIDE_WIDTH: f32 = 280.;
+const SIDE_WIDTH: f32 = 232.;
+/// The old default width: a saved 280 was never chosen, so it becomes the new one.
+const OLD_SIDE_WIDTH: f32 = 280.;
+/// The narrowest the sidebar goes.
+const SIDE_MIN: f32 = 180.;
 const OUTPUT_HEIGHT: f32 = 360.;
 
 /// One statement's result when a run returns several.
@@ -970,6 +978,7 @@ impl Workspace {
             tab_scrolled_to: Default::default(),
             tunnel_runs: HashMap::new(),
             tunnel_form: None,
+            settings_dialog: None,
             confirm: None,
             switcher: None,
             schema_filter: schema_filter.clone(),
@@ -1029,7 +1038,9 @@ impl Workspace {
             .unwrap_or_default();
         this.session_path = ws_dir.join("session.toml");
         let settings = olv_core::Settings::load(&this.settings_path).unwrap_or_default();
-        this.layout = settings.layout;
+        // Soft studio: the sidebar and the work area are always islands.
+        // (A saved "sheet" from before the studio look is ignored.)
+        this.layout = olv_core::LayoutStyle::Islands;
         this.page_rows = settings.page_rows();
         this.history = olv_core::History::load(ws_dir.join("history.jsonl"));
 
@@ -1042,7 +1053,11 @@ impl Workspace {
             .details_width
             .unwrap_or(details::DETAILS_WIDTH)
             .clamp(details::DETAILS_MIN, details::DETAILS_MAX);
-        this.side_width = saved.side_width.unwrap_or(SIDE_WIDTH).clamp(200., 520.);
+        this.side_width = saved
+            .side_width
+            .filter(|w| *w != OLD_SIDE_WIDTH)
+            .unwrap_or(SIDE_WIDTH)
+            .clamp(SIDE_MIN, 520.);
         this.output_height = saved
             .output_height
             .unwrap_or(OUTPUT_HEIGHT)
@@ -1527,8 +1542,9 @@ impl Workspace {
                             };
                         }
                         Err(e) => {
+                            // Logged in Messages; the banner over the editor
+                            // says it plainly, with Retry and Edit.
                             this.info(Level::Error, format!("Could not connect: {}", e.message));
-                            this.doc.output_tab = OutputTab::Messages;
                             this.doc.conn = ConnState::Failed(e.message);
                         }
                     }
@@ -2073,7 +2089,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if let Some(w) = side {
-            self.side_width = w.clamp(200., 520.);
+            self.side_width = w.clamp(SIDE_MIN, 520.);
         }
         if let Some(h) = output {
             self.output_height = h.clamp(120., 900.);
@@ -5824,7 +5840,8 @@ pub(crate) fn dialog_box(id: &'static str, width: f32) -> Stateful<Div> {
         .bg(colors::bg_elevated())
         .border_1()
         .border_color(colors::border())
-        .rounded(px(10.))
+        // Floating surfaces share the islands' 12 px corner.
+        .rounded(px(12.))
         .shadow_lg()
 }
 
@@ -6116,12 +6133,11 @@ impl Workspace {
                     // Themes and layouts, the current ones checked; the
                     // shortcut cycles themes without opening it.
                     let ws = cx.entity().downgrade();
-                    let layout = self.layout;
                     button("theme-menu")
                         .ghost()
                         .small()
                         .icon(if light { icons::sun() } else { icons::moon() })
-                        .tooltip(format!("Theme and layout ({m}+K {m}+T cycles themes)"))
+                        .tooltip(format!("Theme ({m}+K {m}+T cycles themes)"))
                         .dropdown_menu(move |mut menu, _, cx| {
                             menu = crate::menu_state::track_menu(menu, cx).min_w(px(MENU_MIN_W));
                             menu = menu.label("Theme");
@@ -6133,21 +6149,6 @@ impl Workspace {
                                         .on_click(move |_, _, cx| {
                                             let _ = ws.update(cx, |this, cx| this.set_theme(t, cx));
                                         }),
-                                );
-                            }
-                            menu = menu.separator().label("Layout");
-                            for (l, label) in [
-                                (olv_core::LayoutStyle::Sheet, "Single sheet"),
-                                (olv_core::LayoutStyle::Islands, "Islands"),
-                            ] {
-                                let ws = ws.clone();
-                                menu = menu.item(
-                                    PopupMenuItem::new(label).checked(layout == l).on_click(
-                                        move |_, _, cx| {
-                                            let _ =
-                                                ws.update(cx, |this, cx| this.set_layout(l, cx));
-                                        },
-                                    ),
                                 );
                             }
                             menu
@@ -6260,12 +6261,6 @@ impl Workspace {
         }
     }
 
-    pub(crate) fn set_layout(&mut self, layout: olv_core::LayoutStyle, cx: &mut Context<Self>) {
-        self.layout = layout;
-        self.save_settings("Layout");
-        cx.notify();
-    }
-
     fn toggle_theme(&mut self, _: &ToggleTheme, _: &mut Window, cx: &mut Context<Self>) {
         self.set_theme(colors::next(colors::current()), cx);
     }
@@ -6277,7 +6272,6 @@ impl Workspace {
             SideView::Terminal => self.render_terminal_page(cx).into_any_element(),
             SideView::Tunnels => self.render_tunnels_page(window, cx).into_any_element(),
             SideView::Macros => self.render_macros_page(cx),
-            SideView::Settings => self.render_settings_page(window, cx).into_any_element(),
         }
     }
 
@@ -6392,7 +6386,7 @@ impl Workspace {
             h_flex()
                 .id(id)
                 .debug_selector(move || id.into())
-                .size(px(36.))
+                .size(px(32.))
                 .justify_center()
                 .rounded(px(8.))
                 .text_color(if active {
@@ -6412,11 +6406,11 @@ impl Workspace {
         };
         let m = mod_key();
         v_flex()
-            .w(px(52.))
+            .w(px(RAIL_W))
             .h_full()
             .flex_shrink_0()
             .items_center()
-            .gap_1()
+            .gap(px(2.))
             .pt_1()
             .pb_2()
             .child(
@@ -6492,14 +6486,14 @@ impl Workspace {
                     "act-settings",
                     icons::settings(),
                     "Settings",
-                    "Theme, layout, rows per fetch, shortcuts and where your data lives".into(),
-                    self.show_side && self.side_view == SideView::Settings,
+                    format!(
+                        "Settings ({}+,): theme, rows per fetch, shortcuts and where your data lives",
+                        mod_key()
+                    ),
+                    self.settings_dialog.is_some(),
                     true,
                 )
-                .on_click(cx.listener(|this, _, w, cx| {
-                    this.show_page(SideView::Settings, cx);
-                    this.focus_peek(w, cx);
-                })),
+                .on_click(cx.listener(|this, _, w, cx| this.open_settings(&OpenSettings, w, cx))),
             )
     }
 
@@ -7314,6 +7308,84 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The connection failed: one banner over the editor, where the person
+    /// is looking, that says what it means and offers the fix. The raw text
+    /// is in Messages and on hover. (Pattern: a banner tied to the part it
+    /// is about, not a toast and not the status bar.)
+    fn render_conn_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let ConnState::Failed(raw) = &self.doc.conn else {
+            return None;
+        };
+        let cfg = self.active_config()?;
+        let plain = crate::plain_errors::connect_problem(raw);
+        let raw_tip = raw.clone();
+        Some(
+            h_flex()
+                .id("conn-banner")
+                .debug_selector(|| "conn-banner".into())
+                .mx_2()
+                .mb_2()
+                .px_3()
+                .py_2()
+                .gap_3()
+                .rounded(px(8.))
+                .bg(colors::error_soft())
+                .border_1()
+                .border_color(colors::error().opacity(0.35))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_color(colors::error_text())
+                        .child(icons::error().size(px(16.))),
+                )
+                .child(
+                    v_flex()
+                        .id("conn-banner-text")
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(ts::BODY))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!("Can't connect to {}", cfg.name)),
+                        )
+                        .child(
+                            // Wraps in a narrow window rather than cutting
+                            // off the part that says what to do.
+                            div()
+                                .text_size(px(ts::BODY))
+                                .text_color(colors::text_soft())
+                                .child(plain.map_or_else(|| raw.clone(), str::to_owned)),
+                        )
+                        .tooltip(move |window, cx| {
+                            crate::menu_state::Tip::new(raw_tip.clone()).build(window, cx)
+                        }),
+                )
+                .child(
+                    button("conn-banner-retry")
+                        .debug_selector(|| "conn-banner-retry".into())
+                        .small()
+                        .primary()
+                        .icon(icons::reconnect())
+                        .label("Retry")
+                        .tooltip(format!("Connect again ({}+R)", mod_key()))
+                        .on_click(cx.listener(|this, _, w, cx| this.reconnect(&Reconnect, w, cx))),
+                )
+                .child(
+                    button("conn-banner-edit")
+                        .debug_selector(|| "conn-banner-edit".into())
+                        .small()
+                        .outline()
+                        .label("Edit connection")
+                        .tooltip("Change the host, port, user or security")
+                        .on_click(cx.listener(|this, _, w, cx| {
+                            this.edit_active_connection(&EditConnection, w, cx)
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let cfg = self.active_config();
         let prod = cfg.is_some_and(|c| c.environment == Environment::Prod);
@@ -7325,12 +7397,6 @@ impl Workspace {
             .filter(|e| !e.has_transactions())
             .map(|e| e.label());
         let m = mod_key();
-        let accent: gpui_kit::Hsla = colors::accent().into();
-        let tinted = ButtonCustomVariant::new(cx)
-            .color(accent)
-            .foreground(accent)
-            .hover(accent.opacity(0.28))
-            .active(accent.opacity(0.36));
         h_flex()
             .min_h(px(40.))
             .flex_shrink_0()
@@ -7426,8 +7492,9 @@ impl Workspace {
                 .child(
                     button("run")
                         .debug_selector(|| "run".into())
-                        .custom(tinted)
-                        .outline()
+                        // The one filled control on the toolbar: an accent pill.
+                        .primary()
+                        .rounded(px(999.))
                         .small()
                         .icon(icons::play())
                         .label(match self.doc.target {
@@ -8622,8 +8689,8 @@ impl Workspace {
             )
     }
 
-    /// Thin line under the editor: where the caret is and what Run will do.
-    fn render_editor_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Where the caret is and what Run will do, for the status bar.
+    fn editor_position(&self, cx: &App) -> (String, String) {
         let (line, col, selected) = self.doc.caret;
         let text = self.doc.editor.read(cx).value().to_string();
         let total = olv_sql::split(&text).len();
@@ -8641,37 +8708,7 @@ impl Workspace {
             }
             None => "Nothing to run here".into(),
         };
-        let dialect = self
-            .active_config()
-            .map(|c| c.engine.label())
-            .unwrap_or("SQL");
-        h_flex()
-            .h(px(26.))
-            .flex_shrink_0()
-            .px_3()
-            .gap_4()
-            .text_size(px(ts::SMALL))
-            .text_color(colors::text_muted())
-            .child(format!("Ln {line}, Col {col}"))
-            .child(target)
-            .child(div().flex_1())
-            .child(dialect)
-            // Hidden results must have a way back that does not need the
-            // shortcut.
-            .when(!self.show_output, |d| {
-                d.child(
-                    button("show-output")
-                        .debug_selector(|| "show-output".into())
-                        .ghost()
-                        .xsmall()
-                        .icon(icons::chevron_up())
-                        .label("Show results")
-                        .tooltip(format!("Show results, messages and log ({}+J)", mod_key()))
-                        .on_click(cx.listener(|this, _, w, cx| {
-                            this.toggle_output(&ToggleOutputPanel, w, cx)
-                        })),
-                )
-            })
+        (format!("Ln {line}, Col {col}"), target)
     }
 
     fn render_output(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -8873,10 +8910,11 @@ impl Workspace {
                                 .gap_2()
                                 .text_color(colors::error_text())
                                 .child(icons::error())
+                                .debug_selector(|| "run-failed".into())
                                 .child(match &e.code {
-                                    // The word says what happened; the code is for searching.
-                                    Some(code) => format!("Error · {code}"),
-                                    None => "Error".into(),
+                                    // The words say what happened; the code is for searching.
+                                    Some(code) => format!("Query failed · {code}"),
+                                    None => "Query failed".into(),
                                 })
                         })
                         .child(div().text_size(px(ts::BODY)).child(e.message.clone()))
@@ -9086,10 +9124,14 @@ impl Workspace {
                         icons::stopped().text_color(colors::warn()),
                         e.message.clone(),
                     )]
+                } else if rows_shown == 0 {
+                    // The error is already right above, in the results area:
+                    // the footer does not say it a second time.
+                    Vec::new()
                 } else {
                     vec![(
                         icons::error().text_color(colors::error()),
-                        "Failed: see Messages".into(),
+                        "Failed part way: see Messages".into(),
                     )]
                 };
                 // Rows that came before the stop stay; say how many.
@@ -9263,12 +9305,11 @@ impl Workspace {
                     ),
                     None => (short, full),
                 };
+                // The name is already on the left: a file named like its
+                // connection (demo.sqlite) is not said twice.
+                let short = (short != c.name).then_some(short);
                 Some((short, full, version.clone()))
             }
-            _ => None,
-        };
-        let failed = match &self.doc.conn {
-            ConnState::Failed(reason) => Some(reason.clone()),
             _ => None,
         };
         h_flex()
@@ -9457,37 +9498,59 @@ impl Workspace {
                         .child(note),
                 )
             })
-            .when_some(failed, |d, reason| {
+            // The SQL editor's caret and what Run will do: here, not on a
+            // line of its own under the editor.
+            .when(self.front_is_query(), |d| {
+                let (at, target) = self.editor_position(cx);
                 d.child(
-                    h_flex()
-                        .id("status-failed")
-                        .min_w_0()
-                        .gap_1()
-                        .text_color(colors::error_text())
-                        .child(icons::error().size(px(13.)).flex_shrink_0())
-                        .child(div().truncate().child(reason.clone()))
-                        .tooltip(move |window, cx| {
-                            crate::menu_state::Tip::new(reason.clone()).build(window, cx)
-                        }),
+                    div()
+                        .id("status-caret")
+                        .debug_selector(|| "status-caret".into())
+                        .flex_shrink_0()
+                        .child(at),
                 )
+                .child(div().flex_shrink_0().child(target))
+                // Hidden results must have a way back that does not need
+                // the shortcut.
+                .when(!self.show_output, |d| {
+                    d.child(
+                        button("show-output")
+                            .debug_selector(|| "show-output".into())
+                            .ghost()
+                            .xsmall()
+                            .icon(icons::chevron_up())
+                            .label("Show results")
+                            .tooltip(format!("Show results, messages and log ({}+J)", mod_key()))
+                            .on_click(cx.listener(|this, _, w, cx| {
+                                this.toggle_output(&ToggleOutputPanel, w, cx)
+                            })),
+                    )
+                })
             })
             .when_some(target, |d, (short, full, version)| {
-                d.child(
-                    div()
-                        .id("status-target")
-                        .min_w_0()
-                        .truncate()
-                        .text_color(colors::text_soft())
-                        .child(short)
-                        .tooltip(move |window, cx| {
-                            crate::menu_state::Tip::new(full.clone()).build(window, cx)
-                        }),
-                )
+                let full_tip = full.clone();
+                d.when_some(short, |d, short| {
+                    d.child(
+                        div()
+                            .id("status-target")
+                            .min_w_0()
+                            .truncate()
+                            .text_color(colors::text_soft())
+                            .child(short)
+                            .tooltip(move |window, cx| {
+                                crate::menu_state::Tip::new(full.clone()).build(window, cx)
+                            }),
+                    )
+                })
                 .child(
                     div()
+                        .id("status-version")
                         .flex_shrink_0()
                         .text_color(colors::text_muted())
-                        .child(version),
+                        .child(version)
+                        .tooltip(move |window, cx| {
+                            crate::menu_state::Tip::new(full_tip.clone()).build(window, cx)
+                        }),
                 )
             })
             .when_some(self.memory, |d, bytes| {
@@ -9569,28 +9632,22 @@ fn quiet_divider() -> gpui_base::ResizeHandleRenderer {
     })
 }
 
+/// Corner of the work sheet: the same 8 px as dialogs and flyouts.
+const ISLAND_RADIUS: f32 = 8.;
+
 impl Workspace {
-    /// The sidebar: on the window itself (sheet layout) or its own panel (islands).
+    /// The sidebar sits on the window itself: no box, no line. The work
+    /// sheet's edge is the only divider.
     fn frame_side(&self, content: AnyElement) -> impl IntoElement {
-        let islands = self.layout == olv_core::LayoutStyle::Islands;
-        div().size_full().when(islands, |d| d.pb(px(6.))).child(
-            div()
-                .debug_selector(|| "side-frame".into())
-                .size_full()
-                .overflow_hidden()
-                .when(islands, |d| {
-                    d.rounded(px(10.))
-                        .bg(colors::bg_base())
-                        .border_1()
-                        .border_color(colors::border())
-                })
-                .child(content),
-        )
+        div()
+            .debug_selector(|| "side-frame".into())
+            .size_full()
+            .overflow_hidden()
+            .child(content)
     }
 
     /// The work sheet: tabs, editor and results on one rounded surface.
     fn frame_sheet(&self, content: impl IntoElement) -> impl IntoElement {
-        let islands = self.layout == olv_core::LayoutStyle::Islands;
         // min_w_0 at every level: a wide child (many tabs) scrolls inside
         // instead of pushing the sheet past the window.
         div()
@@ -9599,14 +9656,15 @@ impl Workspace {
             .flex()
             .pr(px(6.))
             .pb(px(6.))
-            .when(islands, |d| d.pl(px(6.)))
+            // No left gap: the sidebar (or the rail's own 6 px margin) is
+            // right there; the sheet's edge does the dividing.
             .child(
                 div()
                     .debug_selector(|| "work-sheet".into())
                     .size_full()
                     .min_w_0()
                     .overflow_hidden()
-                    .rounded(px(10.))
+                    .rounded(px(ISLAND_RADIUS))
                     .bg(colors::bg_base())
                     .border_1()
                     .border_color(colors::border())
@@ -9669,7 +9727,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::show_macros_action))
             .on_action(cx.listener(Self::export_json))
             .on_action(cx.listener(Self::export_sql_action))
+            .on_action(cx.listener(Self::open_settings))
             .relative()
+            // One flat window colour; the work area is the only panel on it.
             .bg(colors::canvas())
             .text_color(colors::text())
             .font_family(crate::fonts::UI)
@@ -9703,7 +9763,7 @@ impl Render for Workspace {
                                         // Focus mode: the sidebar only peeks, floating.
                                         .visible(self.show_side && !self.focus_mode)
                                         .size(px(self.side_width))
-                                        .size_range(px(200.)..px(520.))
+                                        .size_range(px(SIDE_MIN)..px(520.))
                                         .fixed()
                                         .child(
                                             self.frame_side(self.render_side_content(window, cx)),
@@ -9719,6 +9779,7 @@ impl Render for Workspace {
                                                     .child(self.render_tab_bar(cx))
                                                     .when(query_active, |d| {
                                                         d.child(self.render_toolbar(cx))
+                                                            .children(self.render_conn_banner(cx))
                                                     })
                                                     .child(
                                                         // Drag the divider; Ctrl+J hides the output panel.
@@ -9785,11 +9846,6 @@ impl Render for Workspace {
                                                                                 .bordered(false).on_paste(self.paste_guard(cx)),
                                                                             ),
                                                                     )
-                                                                    .child(
-                                                                        self.render_editor_footer(
-                                                                            cx,
-                                                                        ),
-                                                                    )
                                                                     .into_any_element(),
                                                             }),
                                                         )
@@ -9822,6 +9878,9 @@ impl Render for Workspace {
             })
             .when_some(self.tunnel_form.as_ref(), |d, f| {
                 d.child(self.render_tunnel_dialog(f, cx))
+            })
+            .when_some(self.settings_dialog.as_ref(), |d, s| {
+                d.child(self.render_settings_dialog(s, window, cx))
             })
             .when_some(self.confirm.as_ref(), |d, c| {
                 d.child(self.render_confirm(c, cx))

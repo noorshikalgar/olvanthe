@@ -229,46 +229,34 @@ fn theme_toggle_switches_and_saves(cx: &mut TestAppContext) {
     assert_eq!(crate::colors::current(), start);
 }
 
-/// Journey: the user picks Islands, the sidebar becomes its own panel and
-/// the choice is saved; Single sheet puts it back on the window. (The theme
-/// is a process-wide value other tests cycle, so this test leaves it alone.)
+/// The quiet frame: the sidebar sits on the window, the work area is the
+/// one panel, and the sidebar starts slim (232 px). The connection list is
+/// wider than that, so names are not cut.
 #[gpui::test]
-fn layout_choice_changes_the_frame_and_is_saved(cx: &mut TestAppContext) {
+fn the_frame_is_islands_with_a_slim_sidebar(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
-    // A new install starts on the single sheet: sidebar and sheet on screen.
     assert!(on_screen(&mut f, "side-frame"));
     assert!(on_screen(&mut f, "work-sheet"));
     assert_eq!(
         f.ws.read_with(&f.cx, |w, _| w.layout),
-        olv_core::LayoutStyle::Sheet
+        olv_core::LayoutStyle::Islands
     );
-    let sheet_side = f.cx.debug_bounds("side-frame").unwrap();
-
-    f.ws.update_in(&mut f.cx, |w, _, cx| {
-        w.set_layout(olv_core::LayoutStyle::Islands, cx)
-    });
-    f.cx.run_until_parked();
-    let path = f.ws.read_with(&f.cx, |w, _| w.settings_path.clone());
-    let saved = olv_core::Settings::load(&path).unwrap();
-    assert_eq!(saved.layout, olv_core::LayoutStyle::Islands);
-    // Islands lifts the sidebar off the window: it ends above the bottom gap.
-    let island_side = f.cx.debug_bounds("side-frame").unwrap();
-    assert!(island_side.size.height < sheet_side.size.height);
+    let side = f.cx.debug_bounds("side-frame").unwrap();
+    assert!(
+        side.size.width <= gpui_kit::px(232.),
+        "slim sidebar: {:?}",
+        side.size.width
+    );
     // A second tab draws an inactive pill next to the active one.
     f.cx.simulate_keystrokes("ctrl-t");
     assert!(on_screen(&mut f, "tab-0") && on_screen(&mut f, "tab-1"));
 
-    f.ws.update_in(&mut f.cx, |w, _, cx| {
-        w.set_layout(olv_core::LayoutStyle::Sheet, cx)
-    });
-    f.cx.run_until_parked();
-    assert_eq!(
-        f.cx.debug_bounds("side-frame").unwrap().size,
-        sheet_side.size
-    );
-    assert_eq!(
-        olv_core::Settings::load(&path).unwrap().layout,
-        olv_core::LayoutStyle::Sheet
+    click(&mut f, "conn-switcher");
+    let list = f.cx.debug_bounds("switcher").expect("list open");
+    assert!(
+        list.size.width >= gpui_kit::px(340.),
+        "{:?}",
+        list.size.width
     );
 }
 
@@ -366,7 +354,6 @@ fn rail_pages_open_and_toggle(cx: &mut TestAppContext) {
     for (rail, inside) in [
         ("act-terminal", "term-local"),
         ("act-tunnels", "tunnel-add"),
-        ("act-settings", "set-layout-islands"),
     ] {
         click(&mut f, rail);
         assert!(on_screen(&mut f, inside), "{rail} shows {inside}");
@@ -376,22 +363,54 @@ fn rail_pages_open_and_toggle(cx: &mut TestAppContext) {
     }
 }
 
-/// Settings: picking a layout applies and saves it.
+/// Settings is a dialog, like New connection: the gear, the palette and
+/// Ctrl+, open it; a theme applies at once and is saved; Esc closes it and
+/// the sidebar never changes.
 #[gpui::test]
-fn settings_page_changes_the_layout(cx: &mut TestAppContext) {
+fn settings_open_as_a_dialog(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
+    let side_before = f.ws.read_with(&f.cx, |w, _| (w.show_side, w.side_view));
     click(&mut f, "act-settings");
-    click(&mut f, "set-layout-islands");
+    assert!(on_screen(&mut f, "settings-dialog"));
+    assert_eq!(
+        f.ws.read_with(&f.cx, |w, _| (w.show_side, w.side_view)),
+        side_before,
+        "the sidebar stays as it was"
+    );
+
+    // Appearance first: the three studio themes. (The theme is one value for
+    // the whole process and other tests cycle it, so this clicks the current
+    // one: it must still be saved. Switching is tested with Ctrl+K Ctrl+T.)
+    for t in [
+        "set-theme-Dark",
+        "set-theme-Light",
+        "set-theme-Black Metal (Bathory)",
+    ] {
+        assert!(on_screen(&mut f, t), "{t}");
+    }
+    let now = crate::colors::current();
+    let sel: &'static str =
+        Box::leak(format!("set-theme-{}", crate::colors::name(now)).into_boxed_str());
+    click(&mut f, sel);
     let path = f.ws.read_with(&f.cx, |w, _| w.settings_path.clone());
-    assert_eq!(
-        olv_core::Settings::load(&path).unwrap().layout,
-        olv_core::LayoutStyle::Islands
-    );
-    click(&mut f, "set-layout-sheet");
-    assert_eq!(
-        f.ws.read_with(&f.cx, |w, _| w.layout),
-        olv_core::LayoutStyle::Sheet
-    );
+    assert_eq!(olv_core::Settings::load(&path).unwrap().theme, now);
+
+    // The sections on the left switch the body.
+    click(&mut f, "settings-nav-data");
+    assert!(on_screen(&mut f, "open-data-dir"));
+    assert!(!on_screen(&mut f, "set-theme-Dark"));
+
+    // Esc closes it.
+    f.cx.simulate_keystrokes("escape");
+    f.cx.run_until_parked();
+    assert!(!on_screen(&mut f, "settings-dialog"));
+
+    // Ctrl+, opens it again.
+    f.cx.simulate_keystrokes("ctrl-,");
+    f.cx.run_until_parked();
+    assert!(on_screen(&mut f, "settings-dialog"));
+    click(&mut f, "settings-close");
+    assert!(!on_screen(&mut f, "settings-dialog"));
 }
 
 /// Terminal page: a local shell starts from it and is listed as open;
@@ -5384,6 +5403,7 @@ fn the_rows_picker_sets_the_page_size(cx: &mut TestAppContext) {
 
     // Settings sets it before any read.
     click(&mut f, "act-settings");
+    click(&mut f, "settings-nav-results");
     click(&mut f, "set-page-rows-1000");
     f.ws.read_with(&f.cx, |w, _| assert_eq!(w.page_rows, 1000));
     assert_eq!(olv_core::Settings::load(&path).unwrap().page_rows(), 1000);
@@ -6842,5 +6862,45 @@ fn a_partial_result_can_sort_on_the_server(cx: &mut TestAppContext) {
     assert_eq!(
         f.ws.read_with(&f.cx, |w, _| w.doc.result_sql.clone().unwrap()),
         query.trim_end_matches(';')
+    );
+}
+
+/// Failure journey: the server refuses. One banner over the editor says it
+/// plainly with Retry and Edit; the raw text is logged in Messages, not
+/// repeated in the status bar, and the results tab is not switched away.
+#[gpui::test]
+fn a_refused_connection_shows_one_banner_with_the_fix(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    // Nothing listens on port 1.
+    let mut pg = ConnectionConfig::new("down-pg", olv_core::Engine::Postgres);
+    pg.host = Some("127.0.0.1".into());
+    pg.port = Some(1);
+    pg.user = Some("app".into());
+    let id = pg.id;
+    f.ws.update(&mut f.cx, |w, _| {
+        w.store.upsert(pg).unwrap();
+    });
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.open_connection(id, window, cx)));
+    wait(&mut f, "connect failed", |w| {
+        matches!(w.doc.conn, ConnState::Failed(_))
+    });
+    assert!(on_screen(&mut f, "conn-banner"));
+    assert!(on_screen(&mut f, "conn-banner-retry"));
+    assert!(on_screen(&mut f, "conn-banner-edit"));
+    f.ws.read_with(&f.cx, |w, _| {
+        assert!(w.doc.output_tab == super::OutputTab::Results);
+        assert!(w
+            .doc
+            .messages
+            .iter()
+            .any(|m| m.text.contains("Could not connect")));
+    });
+
+    // Edit connection opens the dialog on this connection.
+    click(&mut f, "conn-banner-edit");
+    assert_eq!(
+        f.ws.read_with(&f.cx, |w, _| w.form.as_ref().and_then(|f| f.editing)),
+        Some(id)
     );
 }

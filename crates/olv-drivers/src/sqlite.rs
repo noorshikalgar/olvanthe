@@ -597,7 +597,8 @@ fn map_err(e: rusqlite::Error) -> DriverError {
         }
         rusqlite::Error::SqliteFailure(f, _) => {
             let mut err = DriverError::query(e.to_string());
-            err.code = Some(format!("{:?}", f.code));
+            // Same as above: "Unknown" (plain SQLITE_ERROR) says nothing.
+            err.code = (f.code != rusqlite::ErrorCode::Unknown).then(|| format!("{:?}", f.code));
             err
         }
         _ => DriverError::query(e.to_string()),
