@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::highlighter::{Diagnostic, DiagnosticSeverity};
 use gpui_kit::component::input::{
@@ -416,14 +417,6 @@ pub struct Workspace {
     /// Narrows the schema tree to matching tables.
     schema_filter: Entity<InputState>,
     _schema_filter_changes: Subscription,
-    /// The table details pane (Ctrl+I) and its width.
-    pub(crate) show_details: bool,
-    details_width: f32,
-    /// Narrows the pane's column list on wide tables.
-    details_filter: Entity<InputState>,
-    _details_filter_changes: Subscription,
-    /// Pane sections the user folded.
-    details_closed: std::collections::HashSet<&'static str>,
     /// The ER diagram over the window (DB-6), when open.
     pub(crate) diagram: Option<Entity<diagram_view::DiagramView>>,
     /// Where the user put tables on each database's diagram, kept while
@@ -432,6 +425,9 @@ pub struct Workspace {
     /// The diagram's "Move tables" switch, the same for every map (off: a
     /// drag always moves the map).
     pub(crate) diagram_can_move: std::rc::Rc<std::cell::Cell<bool>>,
+    /// Details asked for on a database no tab was connected to: the SQL tab
+    /// opened for it, and what to show once it connects.
+    details_after_connect: Option<(EntityId, details_tab::Target)>,
     /// Focus mode: the sidebar folds to the rail and only peeks, floating,
     /// when asked (rail icon or Ctrl+B). `show_side` then means "peeking".
     pub(crate) focus_mode: bool,
@@ -720,7 +716,7 @@ pub(crate) fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ),
         ("Show or hide connections panel", Box::new(ToggleSidePanel)),
         ("Show or hide output panel", Box::new(ToggleOutputPanel)),
-        ("Show or hide table details", Box::new(ToggleDetails)),
+        ("Open details of the selected table", Box::new(ToggleDetails)),
         (
             "Focus mode: fold the sidebar to the rail",
             Box::new(ToggleFocus),
@@ -741,6 +737,9 @@ pub(crate) fn commands() -> Vec<(&'static str, Box<dyn Action>)> {
         ("Reopen closed tab", Box::new(ReopenClosedTab)),
         ("Next tab", Box::new(NextTab)),
         ("Next theme", Box::new(ToggleTheme)),
+        ("Theme: Dusk", Box::new(ThemeDusk)),
+        ("Theme: Light", Box::new(ThemeLight)),
+        ("Theme: Black Metal (Bathory)", Box::new(ThemeBathory)),
     ]
 }
 
@@ -1001,12 +1000,6 @@ impl Workspace {
                 cx.notify();
             }
         });
-        let details_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter columns"));
-        let details_filter_changes = cx.subscribe(&details_filter, |_, _, ev: &InputEvent, cx| {
-            if matches!(ev, InputEvent::Change) {
-                cx.notify();
-            }
-        });
         let focus = cx.focus_handle();
 
         let mut this = Self {
@@ -1037,14 +1030,10 @@ impl Workspace {
             switcher: None,
             schema_filter: schema_filter.clone(),
             _schema_filter_changes: schema_filter_changes,
-            show_details: false,
-            details_width: details::DETAILS_WIDTH,
-            details_filter: details_filter.clone(),
-            _details_filter_changes: details_filter_changes,
-            details_closed: Default::default(),
             diagram: None,
             diagram_moves: Default::default(),
             diagram_can_move: Default::default(),
+            details_after_connect: None,
             focus_mode: false,
             side_before_focus: true,
             peek_focus: cx.focus_handle(),
@@ -1107,11 +1096,6 @@ impl Workspace {
         let saved = olv_core::SessionState::load(&this.session_path);
         this.show_side = saved.show_side;
         this.show_output = saved.show_output;
-        this.show_details = saved.show_details;
-        this.details_width = saved
-            .details_width
-            .unwrap_or(details::DETAILS_WIDTH)
-            .clamp(details::DETAILS_MIN, details::DETAILS_MAX);
         this.side_width = saved
             .side_width
             .filter(|w| !OLD_SIDE_WIDTHS.contains(w))
@@ -1409,8 +1393,6 @@ impl Workspace {
             show_output: self.show_output,
             side_width: Some(self.side_width),
             output_height: Some(self.output_height),
-            show_details: self.show_details,
-            details_width: Some(self.details_width),
         };
         if let Err(e) = state.save(&self.session_path) {
             self.info(Level::Warning, format!("Could not save the session: {e}"));
@@ -1620,6 +1602,13 @@ impl Workspace {
                 // Macros set to run when this connection connects.
                 if connected == Some(true) {
                     this.macros_on_connect(&conn_name, window, cx);
+                }
+                // Details waiting for this tab to connect (or to fail).
+                if this.details_after_connect.as_ref().is_some_and(|(d, _)| *d == doc_id) {
+                    let (_, target) = this.details_after_connect.take().unwrap();
+                    if connected == Some(true) && this.doc.id() == doc_id {
+                        this.open_details(target, window, cx);
+                    }
                 }
             });
         })
@@ -2622,7 +2611,7 @@ impl Workspace {
                         let mut menu = crate::menu_state::track_menu(menu, cx)
                             .min_w(px(MENU_MIN_W))
                             .max_h(px(360.))
-                            .scrollable(true);
+                            .scrollable(columns.len() + 1 > MENU_SCROLL_FROM);
                         let choices = std::iter::once((None, "Any column".to_owned())).chain(
                             columns
                                 .iter()
@@ -3064,14 +3053,12 @@ impl Workspace {
                             })),
                     ),
             )
-            .child(
-                div()
+            .child({
+                let body = div()
                     .id("vv-scroll")
                     .flex_1()
                     .min_h_0()
                     .p_3()
-                    .overflow_y_scroll()
-                    .when(!p.wrap, |d| d.overflow_x_scroll())
                     .font_family(crate::fonts::mono())
                     .text_size(px(ts::MONO))
                     .when(null, |d| d.italic().text_color(colors::text_muted()))
@@ -3080,8 +3067,14 @@ impl Workspace {
                             .when(!p.wrap, |d| d.whitespace_nowrap())
                             .when(p.wrap, |d| d.whitespace_normal())
                             .child(text),
-                    ),
-            )
+                    );
+                // Visible bars: down always, across when lines do not wrap.
+                if p.wrap {
+                    body.overflow_y_scrollbar()
+                } else {
+                    body.overflow_scrollbar()
+                }
+            })
             .when(cut, |d| {
                 d.child(
                     div()
@@ -3280,6 +3273,9 @@ impl Workspace {
             .occlude()
             .flex()
             .justify_center()
+            // Top-aligned: the palette is as tall as its list (up to its
+            // max), not stretched to the max.
+            .items_start()
             .pt(px(72.))
             .bg(gpui::hsla(0., 0., 0., 0.35))
             .on_click(
@@ -3309,7 +3305,7 @@ impl Workspace {
                             .id("palette-list")
                             .flex_1()
                             .min_h_0()
-                            .overflow_y_scroll()
+                            .overflow_y_scrollbar()
                             .border_t_1()
                             .border_color(colors::border())
                             .child(list),
@@ -3612,6 +3608,7 @@ impl Workspace {
                 div().px_2().pt_1().pb_2().child(
                     Input::new(&self.history_search)
                         .small()
+                        .cleanable(true)
                         .prefix(icons::search().size(px(13.))),
                 ),
             )
@@ -3620,7 +3617,7 @@ impl Workspace {
                     .id("history-scroll")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .overflow_y_scrollbar()
                     .child(list),
             )
     }
@@ -5564,7 +5561,7 @@ impl Workspace {
                         .m_4()
                         .p_3()
                         .max_h(px(300.))
-                        .overflow_y_scroll()
+                        .overflow_y_scrollbar()
                         .rounded(px(6.))
                         .border_1()
                         .border_color(colors::border())
@@ -5898,11 +5895,11 @@ fn tab_menu(
             menu = menu
                 .item(
                     PopupMenuItem::new(if pinned { "Unpin tab" } else { "Pin tab" })
-                        .icon(if pinned {
+                        .icon(icons::in_menu(if pinned {
                             icons::pin_off()
                         } else {
                             icons::pin()
-                        })
+                        }))
                         .on_click(on(|this, tab, _, cx| {
                             if let Some(id) = tab {
                                 this.toggle_pin(id, cx);
@@ -5952,7 +5949,7 @@ fn tab_menu(
                 Some(t) => format!("Reopen \"{t}\""),
                 None => "Reopen closed tab".into(),
             })
-            .icon(icons::reopen())
+            .icon(icons::in_menu(icons::reopen()))
             .action(Box::new(ReopenClosedTab))
             .disabled(last_closed.is_none())
             .on_click(on(|this, _, window, cx| {
@@ -6222,7 +6219,6 @@ pub(crate) fn button(id: impl Into<ElementId>) -> Button {
 enum PanelEdge {
     Left,
     Bottom,
-    Right,
 }
 
 /// A 16×13 window outline with one edge's panel: filled while shown, just
@@ -6251,11 +6247,6 @@ fn layout_glyph(edge: PanelEdge, on: bool, enabled: bool) -> Div {
             .child(part.w(px(4.)).h_full())
             .child(line.w(px(1.5)).h_full())
             .child(body),
-        PanelEdge::Right => frame
-            .flex_row()
-            .child(body)
-            .child(line.w(px(1.5)).h_full())
-            .child(part.w(px(4.)).h_full()),
         PanelEdge::Bottom => frame
             .flex_col()
             .child(body)
@@ -6266,6 +6257,10 @@ fn layout_glyph(edge: PanelEdge, on: bool, enabled: bool) -> Div {
 
 /// Menus are at least this wide, so short ones do not look cramped and
 /// the shortcut column has room (VISUAL.md: menus ~240).
+/// Menus with more entries than this get a scroll area (and stay under
+/// their max height); shorter ones just grow.
+pub(crate) const MENU_SCROLL_FROM: usize = 12;
+
 pub(crate) const MENU_MIN_W: f32 = 220.;
 
 /// `disabled` that also puts the arrow back: a button that does nothing
@@ -6467,17 +6462,15 @@ impl Workspace {
         )
     }
 
-    /// VS Code-style layout buttons: sidebar, results panel, details pane.
+    /// VS Code-style layout buttons: sidebar and results panel.
     /// The part is filled in while it is shown and only outlined when
-    /// hidden. They do the same as Ctrl+B / Ctrl+J / Ctrl+I and the panels'
+    /// hidden. They do the same as Ctrl+B / Ctrl+J and the panels'
     /// own buttons, and they also work over a terminal, where the shell
     /// owns those keys.
     fn render_layout_toggles(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let m = mod_key();
         let side_on = self.show_side && !self.focus_mode;
         let out_on = self.output_shown();
-        let details_ok = self.front_is_query();
-        let details_on = self.show_details && details_ok;
         let side_tip = if self.focus_mode {
             format!("Peek the sidebar ({m}+B) \u{b7} focus mode is on")
         } else if side_on {
@@ -6491,14 +6484,7 @@ impl Workspace {
             // Ctrl+J belongs to the shell there.
             (false, true) => "Show the SQL tab's results, messages and log".to_string(),
         };
-        let details_tip = if !details_ok {
-            "Table details: open a SQL tab first".to_string()
-        } else if details_on {
-            format!("Hide table details ({m}+I)")
-        } else {
-            format!("Show table details ({m}+I)")
-        };
-        // One tight group: no gap between the three, a wider gap after.
+        // One tight group: no gap between the two, a wider gap after.
         h_flex()
             .id("layout-group")
             .debug_selector(|| "layout-group".into())
@@ -6533,20 +6519,6 @@ impl Workspace {
                     .on_click(
                         cx.listener(|this, _, w, cx| this.toggle_output(&ToggleOutputPanel, w, cx)),
                     ),
-            )
-            .child(
-                button("layout-right")
-                    .debug_selector(|| "layout-right".into())
-                    .ghost()
-                    .small()
-                    .h(px(24.))
-                    .w(px(26.))
-                    .px_0()
-                    .rounded(px(5.))
-                    .child(layout_glyph(PanelEdge::Right, details_on, details_ok))
-                    .tooltip(details_tip)
-                    .off(!details_ok)
-                    .on_click(cx.listener(|this, _, w, cx| this.toggle_details(w, cx))),
             )
     }
 
@@ -7143,7 +7115,7 @@ impl Workspace {
                 Engine::ClickHouse,
                 icons::warehouse(),
                 "ClickHouse",
-                "Analytics, over HTTP",
+                "Analytics server",
             ))
             .child(engine_item(
                 "eng-sqlite",
@@ -7417,7 +7389,7 @@ impl Workspace {
                                 .id("conn-dialog-body")
                                 .flex_1()
                                 .min_w_0()
-                                .overflow_y_scroll()
+                                .overflow_y_scrollbar()
                                 .p_4()
                                 .child(body),
                         ),
@@ -7512,7 +7484,9 @@ impl Workspace {
                     let mut menu = crate::menu_state::track_menu(menu, cx)
                         .min_w(px(MENU_MIN_W))
                         .max_h(px(420.))
-                        .scrollable(true)
+                        // A scroll area only for a long list: on a short one
+                        // it scrolled to the tick and slid.
+                        .scrollable(ns.all.len() > MENU_SCROLL_FROM)
                         .label(if what == "schema" {
                             "Default schema"
                         } else {
@@ -7922,11 +7896,13 @@ impl Workspace {
                                 Box::new(PreviewAffectedRows),
                             )
                             .separator()
-                            .menu("Reconnect", Box::new(Reconnect))
-                            .menu("Disconnect", Box::new(Disconnect))
-                            .menu("Open in terminal", Box::new(OpenInTerminal))
-                            .menu("Copy connection URL", Box::new(CopyConnectionUrl))
-                            .menu("Edit connection…", Box::new(EditConnection))
+                            // Icons on every row, as on the tree's
+                            // connection menu, so the words line up.
+                            .menu_with_icon("Reconnect", icons::in_menu(icons::reconnect()), Box::new(Reconnect))
+                            .menu_with_icon("Disconnect", icons::in_menu(icons::unplug()), Box::new(Disconnect))
+                            .menu_with_icon("Open in terminal", icons::in_menu(icons::terminal()), Box::new(OpenInTerminal))
+                            .menu_with_icon("Copy connection URL", icons::in_menu(icons::copy()), Box::new(CopyConnectionUrl))
+                            .menu_with_icon("Edit connection…", icons::in_menu(icons::edit()), Box::new(EditConnection))
                     }),
             )
             .when_some(self.switcher.as_ref(), |d, sw| d.child(self.render_switcher(sw, cx)))
@@ -8049,8 +8025,11 @@ impl Workspace {
                         })
                     })
                     // One hover per element (GPUI panics on a second).
+                    // Tabs behind: a touch lighter (Regular, not the UI's 450),
+                    // so the one in front reads first.
                     .when(!active, |d| {
                         d.border_b_1()
+                            .font_weight(FontWeight::NORMAL)
                             .text_color(colors::text_soft())
                             .hover(|d| d.bg(colors::bg_selected()).text_color(colors::text()))
                     })
@@ -8131,6 +8110,9 @@ impl Workspace {
         let ws = cx.entity().downgrade();
         let mut groups: Vec<(String, Vec<TabEntry>)> = Vec::new();
         for (ix, t) in self.tabs.iter().enumerate() {
+            if !in_pane(ix) {
+                continue;
+            }
             let (group, label) = match t {
                 MainTab::Query(id) => {
                     let d = self.doc_ref(*id);
@@ -8151,12 +8133,37 @@ impl Workspace {
                 None => groups.push((group, vec![entry])),
             }
         }
-        let count = self.tabs.len();
+        // This pane's tabs only, and this pane's strip.
+        let count = (0..self.tabs.len()).filter(|&i| in_pane(i)).count();
         // Fade whichever edge has more tabs behind it.
-        let offset = self.tab_scroll.offset().x;
-        let max = self.tab_scroll.max_offset().x;
-        let more_left = offset < px(-1.);
-        let more_right = max > px(1.) && offset > -max + px(1.);
+        let edges = |scroll: &ScrollHandle| {
+            let offset = scroll.offset().x;
+            let max = scroll.max_offset().x;
+            (max > px(1.), offset < px(-1.), max > px(1.) && offset > -max + px(1.))
+        };
+        let seen = edges(scroll);
+        let (_, more_left, more_right) = seen;
+        let max = scroll.max_offset().x;
+        // The strip learns its width only when it is laid out: after a split
+        // or a resize, draw again once it is known, or the list and the fades
+        // stay as they were for the old width.
+        let check = {
+            let scroll = scroll.clone();
+            let ws = cx.entity().downgrade();
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    if edges(&scroll) != seen {
+                        let ws = ws.clone();
+                        window.on_next_frame(move |_, cx| {
+                            let _ = ws.update(cx, |_, cx| cx.notify());
+                        });
+                    }
+                },
+            )
+            .absolute()
+            .size_0()
+        };
         let mut tools = h_flex()
             .h_full()
             .flex_shrink_0()
@@ -8270,6 +8277,7 @@ impl Workspace {
                     .min_w_0()
                     .h_full()
                     .child(bar)
+                    .child(check)
                     .when(more_left, |d| d.child(fade(true)))
                     .when(more_right, |d| d.child(fade(false))),
             )
@@ -9516,8 +9524,16 @@ impl Workspace {
                 .id("messages")
                 .p_2()
                 .gap_1()
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
                 .text_size(px(ts::SMALL))
+                .when(self.doc.messages.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .debug_selector(|| "messages-empty".into())
+                            .text_color(colors::text_muted())
+                            .child("No messages yet. Notices and warnings from the server show here."),
+                    )
+                })
                 .children(self.doc.messages.iter().rev().map(|m| {
                     let color = match m.level {
                         Level::Info => colors::text_soft(),
@@ -9531,8 +9547,15 @@ impl Workspace {
                 .id("log")
                 .p_2()
                 .gap_1()
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
                 .text_size(px(ts::SMALL))
+                .when(self.doc.log.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_color(colors::text_muted())
+                            .child("Nothing run in this tab yet. Each statement you run is listed here."),
+                    )
+                })
                 .children(self.doc.log.iter().rev().map(|l| {
                     h_flex()
                         .gap_3()
@@ -9791,7 +9814,15 @@ impl Workspace {
     }
 
     fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let cfg = self.active_config();
+        // The connection's facts (user, address, version, TLS) belong to a
+        // SQL tab, or a Details tab of that same connection. A terminal, a
+        // macro, or another database's Details would show the wrong ones.
+        let facts_apply = match self.tabs.get(self.active_tab) {
+            Some(MainTab::Query(_)) => true,
+            Some(MainTab::Details(v)) => Some(v.read(cx).place.connection) == self.doc.active,
+            _ => false,
+        };
+        let cfg = self.active_config().filter(|_| facts_apply);
         // Right side: where the tab is connected, short; the full target on
         // hover. A file path shows as its file name.
         let target = match (&self.doc.conn, cfg) {
@@ -9842,7 +9873,7 @@ impl Workspace {
             // Auto-commit is the norm and the toolbar shows it; manual commit
             // changes what Run means, so it stays in sight here too.
             .when(
-                self.doc.commit_mode == CommitMode::Manual && !self.doc.tx_open,
+                facts_apply && self.doc.commit_mode == CommitMode::Manual && !self.doc.tx_open,
                 |d| {
                     d.child(
                         h_flex()
@@ -10494,11 +10525,14 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::toggle_commit_mode))
             .on_action(cx.listener(Self::toggle_side))
             .on_action(cx.listener(Self::toggle_output))
-            .on_action(cx.listener(|this, _: &ToggleDetails, w, cx| this.toggle_details(w, cx)))
+            .on_action(cx.listener(|this, _: &ToggleDetails, w, cx| this.details_of_selected(w, cx)))
             .on_action(cx.listener(|this, _: &ToggleFocus, w, cx| this.toggle_focus(w, cx)))
             .on_action(cx.listener(Self::open_form))
             .on_action(cx.listener(Self::focus_editor))
             .on_action(cx.listener(Self::toggle_theme))
+            .on_action(cx.listener(|this, _: &ThemeDusk, _, cx| this.set_theme(olv_core::ThemeChoice::Dark, cx)))
+            .on_action(cx.listener(|this, _: &ThemeLight, _, cx| this.set_theme(olv_core::ThemeChoice::Light, cx)))
+            .on_action(cx.listener(|this, _: &ThemeBathory, _, cx| this.set_theme(olv_core::ThemeChoice::Bathory, cx)))
             .on_action(cx.listener(Self::new_terminal))
             .on_action(cx.listener(Self::new_sql_editor))
             .on_action(cx.listener(Self::close_active_tab))
@@ -10572,12 +10606,7 @@ impl Render for Workspace {
                                 )
                                 .child(
                                     resizable_panel().child(
-                                        self.frame_sheet(
-                                            self.with_details(
-                                                panes,
-                                                cx,
-                                            ),
-                                        ),
+                                        self.frame_sheet(div().size_full().min_w_0().child(panes)),
                                     ),
                                 ),
                         ),
@@ -10632,9 +10661,6 @@ mod pages;
 
 #[path = "sidebar.rs"]
 mod sidebar;
-
-#[path = "details.rs"]
-mod details;
 
 #[path = "workspaces_ui.rs"]
 mod workspaces_ui;

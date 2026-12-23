@@ -105,10 +105,11 @@ impl Workspace {
                 let mut menu = crate::menu_state::track_menu(menu, cx)
                     .min_w(px(MENU_MIN_W + 60.))
                     .max_w(px(420.))
-                    .scrollable(true)
                     .label("Switch workspace");
                 // Read fresh when opened, so counts are current.
                 let list = Workspaces::load(&root);
+                // A scroll area only for a long list (a short one slid).
+                menu = menu.scrollable(list.all().len() > super::MENU_SCROLL_FROM);
                 let now = list.current().id;
                 for (row, w) in list.all().iter().enumerate() {
                     let count = list.connection_count(&w.id);

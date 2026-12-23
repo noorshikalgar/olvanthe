@@ -4,6 +4,7 @@
 //! has the same frame: a title row with at most one action, then sections of
 //! 32 px rows (icon, name, quiet detail on the right).
 
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::button::ButtonVariants;
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{ContextMenuExt, DropdownMenu, PopupMenuItem};
@@ -239,7 +240,7 @@ impl Workspace {
                 div()
                     .px_2()
                     .pb_1()
-                    .child(small_text("No SSH hosts yet. Add one with +.")),
+                    .child(small_text("No SSH hosts yet. Add one with the + beside SSH hosts.")),
             );
         }
         for (id, name, detail) in hosts {
@@ -309,7 +310,7 @@ impl Workspace {
                     .id("terminal-page")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .overflow_y_scrollbar()
                     .child(list),
             )
     }
@@ -399,8 +400,9 @@ impl Workspace {
             SettingsSection::Appearance => {
                 body = body.child(section("Theme"));
                 for (t, about) in [
-                    (ThemeChoice::Light, "Clean near-white with calm greys. The default."),
-                    (ThemeChoice::Dark, "Soft slate: dark, but not too dark."),
+                    // Same order as the theme menu and the palette.
+                    (ThemeChoice::Dark, "Soft slate: dark, but not too dark. The default."),
+                    (ThemeChoice::Light, "Clean near-white with calm greys."),
                     (
                         ThemeChoice::Bathory,
                         "Pure black, grey text, burnt-orange accent.",
@@ -552,7 +554,7 @@ impl Workspace {
                                 .flex_1()
                                 .min_w_0()
                                 .h_full()
-                                .overflow_y_scroll()
+                                .overflow_y_scrollbar()
                                 .child(body),
                         ),
                 ),
@@ -1032,7 +1034,7 @@ impl Workspace {
                         .id("tunnel-body")
                         .flex_1()
                         .min_h_0()
-                        .overflow_y_scroll()
+                        .overflow_y_scrollbar()
                         .child(body),
                 )
                 .child(footer),
@@ -1049,7 +1051,7 @@ impl Workspace {
         list = list.child(section("Port forwards"));
         if self.store.tunnels().is_empty() {
             list = list.child(div().px_2().pb_1().child(small_text(
-                "None yet. A tunnel opens a port on this computer that reaches a host behind an SSH server. Add one with +.",
+                "None yet. A tunnel opens a port on this computer that reaches a host behind an SSH server. Add one with the + above.",
             )));
         }
         for t in self.store.tunnels() {
@@ -1282,7 +1284,7 @@ impl Workspace {
                     .id("tunnels-page")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .overflow_y_scrollbar()
                     .child(list),
             )
     }

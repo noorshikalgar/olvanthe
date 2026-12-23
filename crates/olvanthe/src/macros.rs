@@ -1053,7 +1053,7 @@ impl MacroView {
                         .id("macro-log")
                         .flex_1()
                         .min_h_0()
-                        .overflow_y_scroll()
+                        .overflow_y_scrollbar()
                         .child(body),
                 )
                 .into_any_element();
@@ -1997,13 +1997,13 @@ impl Workspace {
                     .id("macros-list")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .overflow_y_scrollbar()
                     .px_2()
                     .child(list)
                     .when(empty, |d| {
                         d.child(v_flex().px_2().py_2().gap_2().child(small_text(format!(
                             "A macro is a short script that runs SQL and terminal commands \
-                             step by step. Make one with + ; run any with {m}+Shift+R."
+                             step by step. Make one with the + button above, run any with {m}+Shift+R."
                         ))))
                     }),
             )

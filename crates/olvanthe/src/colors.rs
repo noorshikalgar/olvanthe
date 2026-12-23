@@ -155,6 +155,10 @@ pub fn apply_to_theme(theme: &mut Theme) {
     // Soft studio corners: 8 on controls, 12 on islands and dialogs.
     theme.radius = gpui_kit::px(8.);
     theme.radius_lg = gpui_kit::px(12.);
+    // Scrollbars show wherever something scrolls (the grid, the tree, the
+    // diagram's panels): hidden ones hid that more rows and columns were
+    // there. Nothing to scroll still draws no bar.
+    theme.scrollbar_mode = gpui_kit::component::scroll::ScrollbarMode::Always;
     let c = &mut theme.colors;
     c.primary = accent_now;
     c.primary_hover = accent_now.opacity(0.88);

@@ -6,7 +6,7 @@
 //! tooltips of elements that carry a menu use [`Tip`], which draws nothing
 //! while a menu is open.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use gpui_kit::{
     component::{menu::PopupMenu, tooltip::Tooltip},
@@ -18,6 +18,40 @@ thread_local! {
     /// The open menu's number, 0 when none is open.
     static OPEN: Cell<u64> = const { Cell::new(0) };
     static NEXT: Cell<u64> = const { Cell::new(0) };
+    /// The row a right-click menu was opened on, so that row stays marked
+    /// while its menu is open.
+    static FOR: RefCell<Option<SharedString>> = const { RefCell::new(None) };
+}
+
+/// [`track_menu`] for a menu that belongs to one row: [`menu_for`] says
+/// which, until the menu closes.
+pub fn track_menu_for(
+    menu: PopupMenu,
+    key: impl Into<SharedString>,
+    cx: &mut Context<PopupMenu>,
+) -> PopupMenu {
+    let key = key.into();
+    FOR.with(|f| *f.borrow_mut() = Some(key.clone()));
+    let menu = track_menu(menu, cx);
+    let clear = move || {
+        FOR.with(|f| {
+            let mut f = f.borrow_mut();
+            if f.as_ref() == Some(&key) {
+                *f = None
+            }
+        })
+    };
+    let again = clear.clone();
+    let me = cx.entity();
+    cx.subscribe(&me, move |_, _, _: &DismissEvent, _| clear())
+        .detach();
+    cx.on_release(move |_, _| again()).detach();
+    menu
+}
+
+/// This row's right-click menu is open.
+pub fn menu_for(key: &str) -> bool {
+    menu_open() && FOR.with(|f| f.borrow().as_deref() == Some(key))
 }
 
 /// Marks a menu open until it is dismissed or dropped. Call it first thing

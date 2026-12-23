@@ -8,6 +8,7 @@
 
 use std::collections::HashSet;
 
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::button::ButtonVariants as _;
@@ -125,10 +126,11 @@ impl Workspace {
             .filter(|c| {
                 matches_words(
                     &format!(
-                        "{} {} {}",
+                        "{} {} {} {}",
                         c.name,
                         c.environment.label(),
-                        engine_short(c.engine)
+                        engine_short(c.engine),
+                        conn_database(c).unwrap_or_default()
                     ),
                     &query,
                 )
@@ -268,11 +270,10 @@ impl Workspace {
                                     .truncate()
                                     .text_size(px(ts::SMALL))
                                     .text_color(colors::text_muted())
-                                    .child(format!(
-                                        "{} · {}",
-                                        c.environment.label(),
-                                        engine_short(c.engine)
-                                    )),
+                                    .child(match conn_database(c) {
+                                        Some(d) => format!("{} · {} · {d}", c.environment.label(), engine_short(c.engine)),
+                                        None => format!("{} · {}", c.environment.label(), engine_short(c.engine)),
+                                    }),
                             ),
                     )
                     // The one in use: a check in its own column at the end.
@@ -322,7 +323,7 @@ impl Workspace {
                     .border_b_1()
                     .border_color(colors::border())
                     .child(
-                        Input::new(&s.filter).small().prefix(
+                        Input::new(&s.filter).small().cleanable(true).prefix(
                             icons::search()
                                 .size(px(14.))
                                 .text_color(colors::text_muted()),
@@ -342,7 +343,7 @@ impl Workspace {
                     .id("switcher-list")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .overflow_y_scrollbar()
                     .child(list),
             )
             .child(
@@ -414,11 +415,6 @@ impl Workspace {
         }
         self.doc.selected_table = Some(key);
         self.picked(window, cx);
-        // The pane shows what was picked (spec: click selects and shows).
-        if !self.show_details {
-            self.show_details = true;
-            self.save_session(cx);
-        }
         cx.notify();
     }
 
@@ -605,8 +601,9 @@ impl Workspace {
     ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
         let ws = cx.entity().downgrade();
         let is_view = t.kind == TableKind::View;
+        let row = format!("tf:{}", self.qualified_name(&t));
         move |menu, window, cx| {
-            let menu = crate::menu_state::track_menu(menu, cx).min_w(px(super::MENU_MIN_W));
+            let menu = crate::menu_state::track_menu_for(menu, row.clone(), cx).min_w(px(super::MENU_MIN_W));
             type Act = fn(&mut Workspace, &TableRef, &mut Window, &mut Context<Workspace>);
             let item = |label: &'static str, icon: gpui_kit::component::Icon, f: Act| {
                 let (ws, t) = (ws.clone(), t.clone());
@@ -634,12 +631,9 @@ impl Workspace {
                 gen(Generate::Update),
                 gen(Generate::Delete),
             );
-            menu.item(item("Open details", icons::table(), |this, t, w, cx| {
-                this.open_details(super::details_tab::Target::Table(t.clone()), w, cx)
-            }))
-            .item(
-                item("Details pane", icons::value(), |this, t, w, cx| {
-                    this.select_table(t.clone(), w, cx)
+            menu.item(
+                item("Open details", icons::table(), |this, t, w, cx| {
+                    this.open_details(super::details_tab::Target::Table(t.clone()), w, cx)
                 })
                 .action(Box::new(super::ToggleDetails)),
             )
@@ -745,10 +739,15 @@ impl Workspace {
         let key = table_key(t);
         let q = self.qualified_name(t);
         let open = self.doc.open_tables.contains(&key);
-        let selected = self.doc.selected_table.as_ref() == Some(&key);
-        let (toggle, pick) = (t.clone(), t.clone());
+        // Picked, or its right-click menu is open: the menu's row is marked.
+        let selected = self.doc.selected_table.as_ref() == Some(&key)
+            || crate::menu_state::menu_for(&format!("tf:{q}"));
+        let (toggle, pick, show) = (t.clone(), t.clone(), t.clone());
+        let group: SharedString = format!("tbl-row-{q}").into();
         let row = h_flex()
             .id(SharedString::from(format!("tbl-{q}")))
+            .group(group.clone())
+            .relative()
             .debug_selector({
                 let q = q.clone();
                 move || format!("tbl-{q}")
@@ -803,7 +802,20 @@ impl Workspace {
                         .size(px(15.)),
                     ),
             )
-            .child(div().min_w_0().truncate().child(q.clone()))
+            // Inside a schema folder the folder already names the schema.
+            .child(div().min_w_0().truncate().child(if level >= 3 { t.name.clone() } else { q.clone() }))
+            .child(
+                div()
+                    .absolute()
+                    .right(px(4.))
+                    .invisible()
+                    .group_hover(group, |s| s.visible())
+                    .bg(colors::bg_selected())
+                    .child(details_button(format!("tbl-details-{q}"), &t.name, cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.open_details(super::details_tab::Target::Table(show.clone()), window, cx)
+                    }))),
+            )
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 if ev.click_count() >= 2 {
                     this.toggle_table(pick.clone(), window, cx);
@@ -1137,7 +1149,15 @@ impl Workspace {
                     .text_color(colors::text_muted())
                     .child(i.size(px(15.)))
             }))
-            .child(div().min_w_0().truncate().child(name))
+            // A connection's name stays whole up to 150 px; what follows it
+            // (its database) is cut first.
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .when(level == 0, |d| d.flex_shrink_0().max_w(px(150.)))
+                    .child(name),
+            )
     }
 
     /// A count on the right of a group row.
@@ -1348,11 +1368,24 @@ impl Workspace {
             let env = c.environment;
             // Element ids by connection id: two databases may share a name.
             let group: SharedString = format!("row-db-{id}").into();
+            // The row shows the connection's name; say which database it
+            // opens (on PostgreSQL the folders under it are its schemas).
+            let db_word = c
+                .database
+                .as_ref()
+                .filter(|d| !d.is_empty() && c.engine != Engine::Sqlite)
+                .map(|d| format!(" · database {d}"))
+                .unwrap_or_default();
+            let details_tip = match c.database.as_ref().filter(|d| !d.is_empty() && c.engine != Engine::Sqlite) {
+                Some(d) => format!("Details of database {d}: its tables, views and size"),
+                None => format!("Details of {}: its tables, views and size", c.name),
+            };
             let tip = format!(
-                "{} · {} · {}{}",
+                "{} · {} · {}{}{}",
                 c.name,
                 env.label(),
                 engine_short(c.engine),
+                db_word,
                 match &state {
                     DbState::Connected => " · connected".to_string(),
                     DbState::Failed(e) => format!("\nCan't connect: {e}"),
@@ -1383,6 +1416,31 @@ impl Workspace {
                 Some(icons::database()),
                 name.clone(),
             )
+            // Where the folders under it are schemas (PostgreSQL, SQL
+            // Server), the one database the connection opens, muted after
+            // its name; cut first when the row is short.
+            .when_some(
+                c.database
+                    .clone()
+                    .filter(|d| {
+                        !d.is_empty()
+                            && *d != c.name
+                            && matches!(c.engine, Engine::Postgres | Engine::SqlServer)
+                    }),
+                |row, d| {
+                    row.child(
+                        div()
+                            .debug_selector({
+                                let n = c.name.clone();
+                                move || format!("db-name-{n}")
+                            })
+                            .min_w(px(24.))
+                            .truncate()
+                            .text_color(colors::text_muted())
+                            .child(format!("· {d}")),
+                    )
+                },
+            )
             .child(super::env_word(env))
             // The status, swapped for "New query" under the pointer.
             .child(
@@ -1401,6 +1459,23 @@ impl Workspace {
                     .right(px(4.))
                     .invisible()
                     .group_hover(group.clone(), |s| s.visible())
+                    .flex()
+                    .bg(colors::bg_selected())
+                    .child(
+                        button(SharedString::from(format!("db-details-{id}")))
+                            .debug_selector({
+                                let n = c.name.clone();
+                                move || format!("db-details-{n}")
+                            })
+                            .ghost()
+                            .xsmall()
+                            .icon(icons::open_tab())
+                            .tooltip(details_tip)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.open_database_details(id, window, cx);
+                            })),
+                    )
                     .child(
                         button(SharedString::from(format!("db-new-query-{id}")))
                             .debug_selector({
@@ -1474,6 +1549,29 @@ impl Workspace {
             tree = tree.child(div().px_3().py_2().child(small_text(format!(
                 "No database or table matches \u{201c}{query}\u{201d}."
             ))));
+        }
+        // The find only sees tables already read: say which databases it
+        // could not look in, so a miss is not taken for "not there".
+        if filtering {
+            let unread: Vec<&str> = self
+                .store
+                .all()
+                .iter()
+                .filter(|c| c.engine != Engine::Ssh && self.with_tables(c.id, |_, _, _| ()).is_none())
+                .map(|c| c.name.as_str())
+                .collect();
+            if !unread.is_empty() {
+                tree = tree.child(
+                    div()
+                        .debug_selector(|| "tree-not-searched".into())
+                        .px_3()
+                        .py_2()
+                        .child(small_text(format!(
+                            "Not searched, tables not read yet: {}. Open one to search it.",
+                            unread.join(", ")
+                        ))),
+                );
+            }
         }
         tree
     }
@@ -1579,9 +1677,10 @@ impl Workspace {
         let key = format!("tb:{id}:{}.{}", t.schema.clone().unwrap_or_default(), t.name);
         let open = self.side_open(&key, false);
         let group: SharedString = format!("row-{key}").into();
-        let (k, pick) = (key.clone(), t.clone());
+        let (k, pick, show) = (key.clone(), t.clone(), t.clone());
         let icon = if t.kind == TableKind::View { icons::view() } else { icons::table() };
         let row = Self::tree_row(key.clone().into(), key.clone(), level, Some(open), Some(icon), t.name.clone())
+            .when(crate::menu_state::menu_for(&key), |d| d.bg(colors::bg_selected()))
             .relative()
             .child(
                 div()
@@ -1589,6 +1688,12 @@ impl Workspace {
                     .right(px(4.))
                     .invisible()
                     .group_hover(group, |s| s.visible())
+                    .flex()
+                    .bg(colors::bg_selected())
+                    .child(details_button(format!("tbl-details-{key}"), &t.name, cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.open_details_on(id, super::details_tab::Target::Table(show.clone()), window, cx)
+                    })))
                     .child(
                         button(SharedString::from(format!("rows-{key}")))
                             .ghost()
@@ -1601,7 +1706,8 @@ impl Workspace {
                             })),
                     ),
             )
-            .on_click(cx.listener(move |this, _, _, cx| this.flip_side(k.clone(), cx)));
+            .on_click(cx.listener(move |this, _, _, cx| this.flip_side(k.clone(), cx)))
+            .context_menu(browse_menu(cx.entity().downgrade(), id, t.clone()));
         let mut out = v_flex().child(row);
         let ck = format!("c:{key}");
         let cols_open = open && self.side_open(&ck, true);
@@ -1747,6 +1853,7 @@ impl Workspace {
                     .child(
                         div().flex_1().min_w_0().child(
                             Input::new(&self.schema_filter)
+                                .cleanable(true)
                                 .appearance(false)
                                 .bordered(false)
                                 .focus_bordered(false)
@@ -1775,13 +1882,67 @@ impl Workspace {
                     .id("schema-scroll")
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .child(self.render_db_tree(cx)),
+                    .overflow_y_scrollbar()
+                    // Room for the scrollbar: counts and status dots stay
+                    // clear of it.
+                    .child(div().pr(px(6.)).child(self.render_db_tree(cx))),
             )
     }
 }
 
-/// A database the side lists but no tab uses.
+/// The database a connection opens, when it names one (not SQLite's file).
+fn conn_database(c: &ConnectionConfig) -> Option<&str> {
+    c.database.as_deref().filter(|d| !d.is_empty() && c.engine != Engine::Sqlite)
+}
+
+/// The hover button on a database or table row that opens its Details tab.
+fn details_button(
+    id: String,
+    name: &str,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let sel = id.clone();
+    button(SharedString::from(id))
+        .debug_selector(move || sel.clone())
+        .ghost()
+        .xsmall()
+        .icon(icons::open_tab())
+        .tooltip(format!("Details of {name}: columns, keys, DDL, data"))
+        .on_click(on_click)
+}
+
+/// Right-click on a table of a database no front tab uses.
+fn browse_menu(
+    ws: WeakEntity<Workspace>,
+    id: Uuid,
+    t: TableRef,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    let row = format!("tb:{id}:{}.{}", t.schema.clone().unwrap_or_default(), t.name);
+    move |menu, _, cx| {
+        let menu = crate::menu_state::track_menu_for(menu, row.clone(), cx).min_w(px(super::MENU_MIN_W));
+        let (a, b, c) = (ws.clone(), ws.clone(), ws.clone());
+        let (t1, t2, name) = (t.clone(), t.clone(), t.name.clone());
+        menu.item(
+            PopupMenuItem::new("Open details").icon(icons::in_menu(icons::table())).on_click(move |_, window, cx| {
+                let _ = a.update(cx, |this, cx| {
+                    this.open_details_on(id, super::details_tab::Target::Table(t1.clone()), window, cx)
+                });
+            }),
+        )
+        .item(
+            PopupMenuItem::new("Preview 100 rows").icon(icons::in_menu(icons::view())).on_click(move |_, window, cx| {
+                let _ = b.update(cx, |this, cx| this.open_rows_on(id, &t2, window, cx));
+            }),
+        )
+        .separator()
+        .item(
+            PopupMenuItem::new("Copy name").icon(icons::in_menu(icons::copy())).on_click(move |_, _, cx| {
+                let _ = c.update(cx, |this, cx| this.copy_text(name.clone(), cx));
+            }),
+        )
+    }
+}
+
 pub(crate) enum Browse {
     Loading,
     Ready {

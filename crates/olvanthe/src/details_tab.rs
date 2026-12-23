@@ -7,6 +7,7 @@
 //! connection, no second login); its reads wait while that tab runs a
 //! statement.
 
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::{h_flex, v_flex, Icon, Sizable};
 use gpui_kit::prelude::*;
@@ -35,6 +36,7 @@ pub(crate) enum Target {
 pub(crate) enum Sub {
     Columns,
     Indexes,
+    Checks,
     Relations,
     Ddl,
     Data,
@@ -459,6 +461,10 @@ impl DetailsView {
                 if t.kind == TableKind::Table || t.kind == TableKind::View {
                     v.push((Sub::Data, "Data", None));
                 }
+                // CHECK constraints: a tab only on tables that have some.
+                if let Some(n) = d.map(|d| d.checks.len()).filter(|n| *n > 0) {
+                    v.insert(2, (Sub::Checks, "Checks", Some(n)));
+                }
                 if t.kind == TableKind::View {
                     v.retain(|(s, ..)| *s != Sub::Indexes);
                 }
@@ -637,6 +643,7 @@ impl DetailsView {
             return match self.sub {
                 Sub::Columns => self.columns(&t, detail, cx),
                 Sub::Indexes => indexes(detail),
+                Sub::Checks => checks(detail),
                 Sub::Relations => self.relations(&t, detail, cx),
                 Sub::Ddl => self.ddl_view(cx),
                 Sub::Data => self.data_view(&t, cx),
@@ -877,7 +884,7 @@ impl DetailsView {
                 .text_color(colors::text_muted())
                 .child("A table name opens its details here; Back returns."),
         );
-        div().id("rel-scroll").size_full().overflow_y_scroll().child(list).into_any_element()
+        div().id("rel-scroll").size_full().overflow_y_scrollbar().child(list).into_any_element()
     }
 
     fn ddl_view(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -925,7 +932,7 @@ impl DetailsView {
                     .debug_selector(|| "details-ddl".into())
                     .flex_1()
                     .min_h_0()
-                    .overflow_scroll()
+                    .overflow_scrollbar()
                     .py_3()
                     .font_family(crate::fonts::mono())
                     .text_size(px(ts::MONO))
@@ -973,7 +980,17 @@ impl DetailsView {
                     .text_color(colors::text_soft())
                     .child(c.name.clone())
             }));
-        let body = v_flex().children(rows.iter().map(|r| {
+        let body = v_flex()
+            .when(rows.is_empty(), |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "data-empty".into())
+                        .px_3()
+                        .py_3()
+                        .child(small_text("This table has no rows yet.")),
+                )
+            })
+            .children(rows.iter().map(|r| {
             h_flex()
                 .h(px(30.))
                 .border_b_1()
@@ -1016,7 +1033,7 @@ impl DetailsView {
                     .debug_selector(|| "details-data".into())
                     .flex_1()
                     .min_h_0()
-                    .overflow_scroll()
+                    .overflow_scrollbar()
                     .child(v_flex().min_w(px(w * cols.len() as f32)).child(head).child(body)),
             )
             .into_any_element()
@@ -1045,10 +1062,13 @@ impl DetailsView {
             _ => (0, 0),
         };
         let has_stats = matches!(&self.stats, Load::Ready(l) if !l.is_empty());
+        // Row counts come from the planner's statistics: none until the
+        // tables are analysed. Then say nothing, not "0 rows".
+        let rows_known = matches!(&self.stats, Load::Ready(l) if l.iter().any(|(_, s)| s.rows.is_some()));
         v_flex()
             .id("overview")
             .size_full()
-            .overflow_y_scroll()
+            .overflow_y_scrollbar()
             .child(
                 h_flex()
                     .gap_2p5()
@@ -1056,7 +1076,7 @@ impl DetailsView {
                     .py_3()
                     .child(card(
                         n.to_string(),
-                        if has_stats { format!("Tables · {} rows", count(rows)) } else { "Tables".into() },
+                        if rows_known { format!("Tables · {} rows", count(rows)) } else { "Tables".into() },
                     ))
                     .child(card((self.tables.len() - n).to_string(), "Views".into()))
                     .when(has_stats && size > 0, |d| d.child(card(bytes(size), "Data and indexes on disk".into()))),
@@ -1132,6 +1152,11 @@ impl DetailsView {
             .child(sorter("Rows", 1, 0.15, true, cx))
             .child(sorter("Size", 2, 0.15, true, cx))
             .child(cell(0.3));
+        // Several schemas can hold a table of the same name: then each name
+        // carries its schema, so three "tickets" rows are told apart.
+        let schemas: std::collections::HashSet<&str> =
+            self.tables.iter().filter_map(|t| t.schema.as_deref()).collect();
+        let many_schemas = schemas.len() > 1;
         let mut rows = v_flex().debug_selector(|| "details-tables".into());
         for (i, (t, s)) in list.into_iter().enumerate() {
             let name = t.name.clone();
@@ -1150,7 +1175,10 @@ impl DetailsView {
                                 .cursor_pointer()
                                 .hover(|s| s.underline())
                                 .on_click(cx.listener(move |this, _, _, cx| this.go(target.clone(), cx)))
-                                .child(t.name.clone()),
+                                .child(match t.schema.as_deref().filter(|_| many_schemas) {
+                                    Some(sc) => format!("{sc}.{}", t.name),
+                                    None => t.name.clone(),
+                                }),
                         ),
                     )
                     .child(cell(0.15).justify_end().child(s.as_ref().and_then(|s| s.rows).map(count).unwrap_or_else(|| "—".into())))
@@ -1181,13 +1209,18 @@ impl DetailsView {
             Load::Failed(e) => Some(format!("Sizes not shown: {e}")),
             _ => None,
         };
-        v_flex()
+        let list = v_flex()
             .id("tables-list")
-            .when(limit.is_none(), |d| d.size_full().overflow_y_scroll())
             .child(head)
             .child(rows)
-            .when_some(note, |d, n| d.child(div().px_4().py_2().child(small_text(n))))
-            .into_any_element()
+            .when_some(note, |d, n| d.child(div().px_4().py_2().child(small_text(n))));
+        // The whole list scrolls with a visible bar; the overview's top ten
+        // scroll with the page.
+        if limit.is_none() {
+            list.size_full().overflow_y_scrollbar().into_any_element()
+        } else {
+            list.into_any_element()
+        }
     }
 
     fn object_list(&self, kind: TableKind, cx: &mut Context<Self>) -> AnyElement {
@@ -1219,7 +1252,7 @@ impl DetailsView {
         v_flex()
             .id("views-scroll")
             .size_full()
-            .overflow_y_scroll()
+            .overflow_y_scrollbar()
             .child(header_row(&[("View", 0.5), ("Schema", 0.5)]))
             .child(rows)
             .into_any_element()
@@ -1283,7 +1316,7 @@ fn table_frame(head: Div, rows: Div) -> AnyElement {
     v_flex()
         .id("table-frame")
         .size_full()
-        .overflow_y_scroll()
+        .overflow_y_scrollbar()
         .child(head)
         .child(rows)
         .into_any_element()
@@ -1320,6 +1353,23 @@ fn indexes(d: &TableDetail) -> AnyElement {
         );
     }
     table_frame(header_row(&[("Name", 0.35), ("Columns", 0.45), ("Kind", 0.2)]), rows)
+}
+
+/// CHECK constraints: name, then the condition as the server prints it.
+fn checks(d: &TableDetail) -> AnyElement {
+    let mut rows = v_flex().debug_selector(|| "details-checks".into());
+    for k in &d.checks {
+        rows = rows.child(
+            data_row()
+                .debug_selector({
+                    let s = format!("dchk-{}", k.name);
+                    move || s.clone()
+                })
+                .child(cell(0.35).font_family(crate::fonts::mono()).child(k.name.clone()))
+                .child(cell(0.65).font_family(crate::fonts::mono()).text_color(colors::text_soft()).child(k.expr.clone())),
+        );
+    }
+    table_frame(header_row(&[("Name", 0.35), ("Condition", 0.65)]), rows)
 }
 
 fn empty_state(icon: Icon, text: String, more: Option<&'static str>) -> Div {
@@ -1457,10 +1507,31 @@ impl Workspace {
         self.activate_tab(at, window, cx);
     }
 
-    /// "Database details" on a connection: read through a SQL tab that is
-    /// connected to it.
+    /// Ctrl+I: the Details tab of the table picked in the tree.
+    pub(crate) fn details_of_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picked = self.doc.selected_table.as_ref().and_then(|key| {
+            self.doc.tables.iter().find(|t| &crate::workspace::table_key(t) == key).cloned()
+        });
+        match picked {
+            Some(t) => self.open_details(Target::Table(t), window, cx),
+            None => {
+                let m = crate::workspace::mod_key();
+                self.note(format!("Pick a table in the tree first, then {m}+I opens its details."), window, cx)
+            }
+        }
+    }
+
+    /// "Database details" on a connection.
     pub(crate) fn open_database_details(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
-        if self.doc.active != Some(id) || !matches!(self.doc.conn, ConnState::Connected { .. }) {
+        self.open_details_on(id, Target::Database, window, cx);
+    }
+
+    /// Details of `target` on connection `id`, whichever tab is in front:
+    /// read through a SQL tab connected to it. With none, a new SQL tab
+    /// connects and the details open once it has.
+    pub(crate) fn open_details_on(&mut self, id: Uuid, target: Target, window: &mut Window, cx: &mut Context<Self>) {
+        let on_front = self.doc.active == Some(id) && matches!(self.doc.conn, ConnState::Connected { .. });
+        if !on_front {
             let other = self.tabs.iter().position(|t| {
                 matches!(t, MainTab::Query(d) if self.doc_ref(*d).is_some_and(|d|
                     d.active == Some(id) && matches!(d.conn, ConnState::Connected { .. })))
@@ -1468,11 +1539,12 @@ impl Workspace {
             match other {
                 Some(ix) => self.activate_tab(ix, window, cx),
                 None => {
-                    self.note("Connect to it first: details are read from the server.", window, cx);
+                    self.open_query_tab(Some(id), "", window, cx);
+                    self.details_after_connect = Some((self.doc.id(), target));
                     return;
                 }
             }
         }
-        self.open_details(Target::Database, window, cx);
+        self.open_details(target, window, cx);
     }
 }

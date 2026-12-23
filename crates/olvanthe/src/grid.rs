@@ -327,6 +327,21 @@ impl TableDelegate for ResultDelegate {
         let c = &self.result.columns[col_ix];
         let sorted = self.sort.or(self.server_sort).filter(|s| s.col == col_ix);
         let on_sort = self.on_sort.clone();
+        // Hover: the type (shown nowhere else in the grid) and what a click
+        // does next.
+        let tip: SharedString = {
+            let next = match sorted {
+                None => "Click to sort A to Z",
+                Some(s) if !s.descending => "Click to sort Z to A",
+                Some(_) => "Click to show as sent",
+            };
+            let ty = if c.type_name.is_empty() { String::new() } else { format!(" · {}", c.type_name) };
+            match on_sort {
+                Some(_) => format!("{}{ty}\n{next}", c.name),
+                None => format!("{}{ty}", c.name),
+            }
+            .into()
+        };
         let name = div()
             .min_w_0()
             .overflow_hidden()
@@ -344,6 +359,7 @@ impl TableDelegate for ResultDelegate {
             .text_color(colors::text_soft())
             .when(c.numeric, |d| d.justify_end().pr_1())
             .when(on_sort.is_some(), |d| d.cursor_pointer())
+            .tooltip(move |w, cx| crate::menu_state::Tip::new(tip.clone()).build(w, cx))
             .child(name)
             .when_some(sorted, |d, s| {
                 let icon = match s.descending {

@@ -1030,7 +1030,7 @@ fn a_hanging_connect_does_not_trap_the_tab(cx: &mut TestAppContext) {
     assert_eq!(rows(&f), 3);
 }
 
-/// A table's comment and CHECK constraints show in the details panel, and
+/// A table's comment and CHECK constraints show in its Details tab, and
 /// Checks is a group under the table in the tree.
 #[gpui::test]
 fn checks_and_comments_show_in_the_explorer(cx: &mut TestAppContext) {
@@ -1061,8 +1061,13 @@ fn checks_and_comments_show_in_the_explorer(cx: &mut TestAppContext) {
             .iter()
             .any(|((_, n), d)| *n == q && matches!(d, super::Detail::Ready(_)))
     });
-    assert!(on_screen(&mut f, "details-comment"));
+    // Its Details tab has a Checks tab with the condition.
+    f.cx.simulate_keystrokes("ctrl-i");
+    wait_drawn(&mut f, "details-columns");
+    click(&mut f, "details-sub-Checks");
     assert!(on_screen(&mut f, "dchk-amount_positive"));
+    // Back to the SQL tab (it runs the clean-up below).
+    f.cx.simulate_keystrokes("ctrl-w");
     let q = t.clone();
     let group = f.ws.read_with(&f.cx, move |w, _| {
         w.doc.expanded.iter().any(|((_, n), d)| {
@@ -2576,7 +2581,10 @@ fn names(hits: Vec<usize>) -> Vec<&'static str> {
 #[test]
 fn palette_matches_every_word_in_any_order() {
     assert_eq!(super::palette_matches("").len(), super::commands().len());
-    assert_eq!(names(super::palette_matches("theme")), ["Next theme"]);
+    assert_eq!(
+        names(super::palette_matches("theme")),
+        ["Theme: Dusk", "Theme: Light", "Theme: Black Metal (Bathory)", "Next theme"]
+    );
     assert_eq!(
         names(super::palette_matches("TAB close")),
         ["Close tab", "Reopen closed tab"]
@@ -3514,6 +3522,14 @@ fn query_tab_count(f: &Fixture) -> usize {
 
 fn front_connection(f: &Fixture) -> Option<String> {
     f.ws.read_with(&f.cx, |w, _| w.active_config().map(|c| c.name.clone()))
+}
+
+/// Puts the pointer over `s`, so its hover buttons show.
+fn hover(f: &mut Fixture, s: &'static str) {
+    f.cx.run_until_parked();
+    let at = f.cx.debug_bounds(s).unwrap_or_else(|| panic!("{s} is not on screen")).center();
+    f.cx.simulate_mouse_move(at, None, gpui::Modifiers::none());
+    f.cx.run_until_parked();
 }
 
 fn right_click(f: &mut Fixture, s: &'static str) {
@@ -4485,65 +4501,25 @@ fn generated_statements_name_every_column() {
     );
 }
 
-// ---- details pane -------------------------------------------------------------
+// ---- Ctrl+I ---------------------------------------------------------------------
 
-/// A click on a table shows it in the details pane; Ctrl+I hides and shows
-/// the pane, and that is remembered.
+/// A click on a table picks it; Ctrl+I opens its Details tab (the old side
+/// pane is gone). With nothing picked, Ctrl+I says what to do.
 #[gpui::test]
-fn the_details_pane_follows_the_tree(cx: &mut TestAppContext) {
+fn ctrl_i_opens_the_picked_tables_details(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
     wait(&mut f, "tables", |w| !w.doc.tables.is_empty());
-    assert!(!on_screen(&mut f, "details"));
+    let tabs = f.ws.read_with(&f.cx, |w, _| w.tabs.len());
+    f.cx.simulate_keystrokes("ctrl-i");
+    f.ws.read_with(&f.cx, |w, _| assert_eq!(w.tabs.len(), tabs, "nothing picked: no tab"));
     click(&mut f, "tbl-items");
-    wait(&mut f, "columns", |w| detail_columns(w).is_some());
-    assert!(on_screen(&mut f, "details"));
-    assert!(on_screen(&mut f, "dcol-id"));
-    assert!(on_screen(&mut f, "dcol-name"));
-    // The sheet still fits beside it.
-    let view = f.cx.update(|w, _| w.viewport_size());
-    assert!(f.cx.debug_bounds("details").unwrap().right() <= view.width);
-
+    assert!(!on_screen(&mut f, "details"), "no side pane");
     f.cx.simulate_keystrokes("ctrl-i");
-    assert!(!on_screen(&mut f, "details"));
-    let path = f.ws.read_with(&f.cx, |w, _| w.session_path.clone());
-    assert!(!olv_core::SessionState::load(&path).show_details);
-    f.cx.simulate_keystrokes("ctrl-i");
-    assert!(on_screen(&mut f, "dcol-name"));
-    assert!(olv_core::SessionState::load(&path).show_details);
-}
-
-/// Relations link to the table they point at; Preview runs a select and
-/// leaves the user's SQL alone.
-#[gpui::test]
-fn details_relations_and_preview(cx: &mut TestAppContext) {
-    let mut f = setup(cx, Environment::Local);
-    let conn = rusqlite::Connection::open(&f.db).unwrap();
-    conn.execute_batch(
-        "create table orders (id integer primary key, item_id integer references items(id));",
-    )
-    .unwrap();
-    drop(conn);
-    let ws = f.ws.clone();
-    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.refresh_tables(window, cx)));
-    wait(&mut f, "two tables", |w| w.doc.tables.len() == 2);
-    click(&mut f, "tbl-orders");
-    wait(&mut f, "orders loaded", |w| {
-        matches!(
-            w.doc.expanded.get(&(None, "orders".to_string())),
-            Some(super::Detail::Ready(_))
-        )
+    wait_drawn(&mut f, "details-columns");
+    f.ws.read_with(&f.cx, |w, cx| {
+        assert_eq!(w.tabs.len(), tabs + 1);
+        assert_eq!(front_details(w).unwrap().read(cx).title(), "items");
     });
-    click(&mut f, "rel-items");
-    f.ws.read_with(&f.cx, |w, _| {
-        assert_eq!(w.doc.selected_table, Some((None, "items".to_string())))
-    });
-
-    let sql = editor_text(&f);
-    wait(&mut f, "items loaded", |w| detail_columns(w).is_some());
-    click(&mut f, "details-preview");
-    wait(&mut f, "preview done", finished);
-    assert_eq!(rows(&f), 3);
-    assert_eq!(editor_text(&f), sql);
 }
 
 /// S4: names and values from the server are data. A table whose name reads
@@ -4681,8 +4657,8 @@ fn focus_mode_peeks_and_pins(cx: &mut TestAppContext) {
     f.ws.read_with(&f.cx, |w, _| assert!(!w.focus_mode));
 }
 
-/// The title bar's layout buttons do what Ctrl+B / Ctrl+J / Ctrl+I do and
-/// show which parts are open.
+/// The title bar's layout buttons do what Ctrl+B / Ctrl+J do and show
+/// which parts are open. There is no right-side pane any more.
 #[gpui::test]
 fn title_bar_layout_buttons_toggle_the_panels(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
@@ -4700,11 +4676,7 @@ fn title_bar_layout_buttons_toggle_the_panels(cx: &mut TestAppContext) {
     assert!(!on_screen(&mut f, "show-output"));
     f.ws.read_with(&f.cx, |w, _| assert!(w.show_output));
 
-    click(&mut f, "layout-right");
-    assert!(on_screen(&mut f, "details"), "details open");
-    f.ws.read_with(&f.cx, |w, _| assert!(w.doc.selected_table.is_some()));
-    click(&mut f, "layout-right");
-    assert!(!on_screen(&mut f, "details"));
+    assert!(!on_screen(&mut f, "layout-right"));
 
     // The same buttons in focus mode: the left one peeks.
     f.cx.simulate_keystrokes("ctrl-k ctrl-z");
@@ -4713,18 +4685,16 @@ fn title_bar_layout_buttons_toggle_the_panels(cx: &mut TestAppContext) {
 }
 
 /// In a terminal the shell owns Ctrl+B / Ctrl+J, so the title bar buttons
-/// are how the panels move there. Details only exist for SQL tabs.
+/// are how the panels move there.
 #[gpui::test]
 fn layout_buttons_work_over_a_terminal(cx: &mut TestAppContext) {
     let mut f = setup(cx, Environment::Local);
     let _t = open_cmd(&mut f);
     click(&mut f, "layout-left");
     click(&mut f, "layout-bottom");
-    click(&mut f, "layout-right");
     f.ws.read_with(&f.cx, |w, _| {
         assert!(!w.show_side, "sidebar hidden from a terminal tab");
         assert!(w.output_shown(), "results shown under a terminal tab");
-        assert!(!w.show_details, "details button is off outside SQL tabs");
     });
 }
 
@@ -7012,6 +6982,29 @@ fn split(f: &mut Fixture) {
     f.cx.simulate_keystrokes("ctrl-1 ctrl-\\");
 }
 
+/// Many tabs, then split: right away each pane shows its own "N tabs" list
+/// when its tabs do not fit, without a click first.
+#[gpui::test]
+fn split_panes_each_list_their_own_tabs(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    for _ in 0..30 {
+        f.cx.simulate_keystrokes("ctrl-t");
+    }
+    f.cx.run_until_parked();
+    assert!(on_screen(&mut f, "all-tabs"));
+    split(&mut f);
+    f.cx.run_until_parked();
+    f.ws.read_with(&f.cx, |w, _| assert!(w.split.is_some()));
+    let left = f.cx.debug_bounds("pane-left").unwrap();
+    let lists = |f: &mut Fixture| {
+        f.cx.run_until_parked();
+        f.cx.debug_bounds("all-tabs").map(|b| b.origin.x)
+    };
+    let x = lists(&mut f).expect("the full pane shows its list after the split");
+    assert!(x < left.right(), "the list is the left pane's: the right pane has one tab");
+    f.ws.read_with(&f.cx, |w, _| assert_eq!(w.split.as_ref().unwrap().right.len(), 1));
+}
+
 /// Split right: a second pane with a new query on the same database. A
 /// click in a pane gives it the keyboard; new tabs join the pane in use;
 /// closing the last tab of a pane ends the split.
@@ -7420,6 +7413,90 @@ fn details_tab_shows_a_table_and_its_relations(cx: &mut TestAppContext) {
     // Ctrl+W closes it like any tab.
     f.cx.simulate_keystrokes("ctrl-w");
     f.ws.read_with(&f.cx, |w, _| assert_eq!(w.tabs.len(), tabs + 1));
+}
+
+/// With the database's Details tab in front, a table's "Open details" from
+/// the tree opens that table.
+#[gpui::test]
+fn open_table_details_from_the_tree_over_database_details(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    rusqlite::Connection::open(&f.db)
+        .unwrap()
+        .execute_batch("create table customers (id integer primary key); create table orders (id integer primary key);")
+        .unwrap();
+    f.ws.update_in(&mut f.cx, |w, window, cx| w.refresh_tables(window, cx));
+    wait(&mut f, "the new tables", |w| w.doc.tables.iter().any(|t| t.name == "orders"));
+    let id = f.ws.read_with(&f.cx, |w, _| w.doc.active.unwrap());
+    f.ws.update_in(&mut f.cx, |w, window, cx| w.open_database_details(id, window, cx));
+    wait_drawn(&mut f, "details-tables");
+    right_click(&mut f, "tbl-orders");
+    f.cx.simulate_keystrokes("down enter");
+    f.cx.run_until_parked();
+    eprintln!("tabs: {:?}", f.ws.read_with(&f.cx, |w, cx| front_details(w).map(|v| v.read(cx).title())));
+    wait_drawn(&mut f, "details-columns");
+    f.ws.read_with(&f.cx, |w, cx| assert_eq!(front_details(w).unwrap().read(cx).title(), "orders"));
+}
+
+/// Two databases. Details of the other one from its tree row: a SQL tab
+/// connects to it, then its Details tab opens. With that tab in front but
+/// the first database's SQL tab last used, the other database's tables
+/// still have a menu and a details button that open the right table.
+#[gpui::test]
+fn details_of_another_database_from_the_tree(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("other.sqlite");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("create table customers (id integer primary key); create table orders (id integer primary key);")
+        .unwrap();
+    let mut cfg = ConnectionConfig::sqlite("other-db", path.to_string_lossy());
+    cfg.read_only = Some(false);
+    let other = cfg.id;
+    let (first_tab, first) = f.ws.update(&mut f.cx, |w, cx| {
+        w.store.upsert(cfg).unwrap();
+        cx.notify();
+        (w.active_tab, w.doc.active)
+    });
+
+    // The database row's details button: connects a new SQL tab first.
+    hover(&mut f, "db-other-db");
+    click(&mut f, "db-details-other-db");
+    wait(&mut f, "other connected", |w| {
+        w.doc.active == Some(other) && matches!(w.doc.conn, ConnState::Connected { .. })
+    });
+    wait_drawn(&mut f, "details-tables");
+    let orders = f.ws.read_with(&f.cx, |w, _| w.doc.tables.iter().find(|t| t.name == "orders").cloned().unwrap());
+
+    // Back to the first database's tab, then the Details tab again: the
+    // tree now lists other-db's tables as a side browse.
+    f.ws.update_in(&mut f.cx, |w, window, cx| w.activate_tab(first_tab, window, cx));
+    f.ws.read_with(&f.cx, |w, _| assert_eq!(w.doc.active, first));
+    let details = f.ws.read_with(&f.cx, |w, _| w.tabs.iter().position(|t| matches!(t, super::MainTab::Details(_))).unwrap());
+    f.ws.update_in(&mut f.cx, |w, window, cx| {
+        w.activate_tab(details, window, cx);
+        w.side_toggled.insert(format!("d:{other}"));
+    });
+    let key = format!("tb:{other}:{}.orders", orders.schema.clone().unwrap_or_default());
+    let row: &'static str = Box::leak(key.clone().into_boxed_str());
+    right_click(&mut f, row);
+    f.cx.simulate_keystrokes("down enter");
+    wait_drawn(&mut f, "details-columns");
+    f.ws.read_with(&f.cx, |w, cx| {
+        assert_eq!(front_details(w).unwrap().read(cx).title(), "orders");
+        assert_eq!(w.doc.active, Some(other), "read through other-db's tab");
+    });
+
+    // The hover button on a table opens it too (customers this time).
+    f.ws.update_in(&mut f.cx, |w, window, cx| w.activate_tab(first_tab, window, cx));
+    f.ws.update_in(&mut f.cx, |w, window, cx| w.activate_tab(details, window, cx));
+    let key = format!("tbl-details-tb:{other}:{}.customers", orders.schema.clone().unwrap_or_default());
+    let btn: &'static str = Box::leak(key.into_boxed_str());
+    let row: &'static str = Box::leak(format!("tb:{other}:{}.customers", orders.schema.clone().unwrap_or_default()).into_boxed_str());
+    hover(&mut f, row);
+    click(&mut f, btn);
+    wait_drawn(&mut f, "details-columns");
+    f.ws.read_with(&f.cx, |w, cx| assert_eq!(front_details(w).unwrap().read(cx).title(), "customers"));
 }
 
 fn front_diagram(f: &Fixture) -> Entity<super::diagram_view::DiagramView> {

@@ -1786,15 +1786,23 @@ impl DiagramView {
                     .child(icons::network().size(px(18.)).text_color(colors::text()))
                     .child(div().text_size(px(15.)).line_height(px(20.)).font_weight(FontWeight::SEMIBOLD).child("ER diagram"))
                     .child(div().w(px(1.)).h(px(16.)).mx(px(2.)).bg(colors::border()))
-                    .child(
+                    .child({
+                        // A long name is cut with "…" so the tools stay on
+                        // screen; the whole name is in the tooltip.
+                        let name = self.place.database.clone().unwrap_or_else(|| self.place.conn_name.clone());
+                        let tip = format!("{} › {}", self.place.conn_name, name);
                         h_flex()
+                            .id("dm-db")
+                            .debug_selector(|| "dm-db".into())
+                            .min_w_0()
                             .gap(px(6.))
                             .text_size(px(ts::BODY))
                             .line_height(px(20.))
                             .text_color(colors::text())
-                            .child(icons::database().size(px(15.)).text_color(colors::text_muted()))
-                            .child(self.place.database.clone().unwrap_or_else(|| self.place.conn_name.clone())),
-                    )
+                            .child(icons::database().size(px(15.)).flex_shrink_0().text_color(colors::text_muted()))
+                            .child(div().max_w(px(DB_NAME_MAX)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(name))
+                            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                    })
                     .when(self.place.env != Environment::Local, |d| d.child(env_word(self.place.env))),
             );
         if ready {
@@ -1897,7 +1905,9 @@ impl DiagramView {
                             .bg(focus_soft())
                             .text_color(colors::focus())
                             .whitespace_nowrap()
-                            .child(h_flex().gap_1().child("Focus on").child(div().font_weight(FontWeight::SEMIBOLD).child(name.clone())))
+                            // Words thin, the table name strong: it is what the bar is about.
+                            .font_weight(FontWeight::NORMAL)
+                            .child(h_flex().gap_1().child("Focus on").child(div().font_weight(FontWeight::BOLD).child(name.clone())))
                             .child(div().opacity(0.8).child("· steps"))
                             .child(
                                 button("dm-less")
@@ -2618,6 +2628,9 @@ impl DiagramView {
 fn scroll_box(id: &'static str, body: impl IntoElement) -> impl IntoElement {
     div().flex_1().min_h_0().overflow_hidden().child(v_flex().id(id).size_full().child(body).overflow_y_scrollbar())
 }
+
+/// The widest the database name gets in the header before it is cut.
+const DB_NAME_MAX: f32 = 200.;
 
 fn toggle(on: bool) -> Div {
     div()

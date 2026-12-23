@@ -33,6 +33,22 @@ fn position(text: &str, offset: usize) -> Position {
     Position::new(line, col)
 }
 
+/// The muted words beside a suggestion: "table · public", "int4 · orders",
+/// "function"; none for keywords.
+fn shown_detail(k: Kind, detail: &str) -> Option<String> {
+    let what = match k {
+        Kind::Table => Some("table"),
+        Kind::View => Some("view"),
+        _ => None,
+    };
+    match (what, detail.is_empty()) {
+        (Some(w), true) => Some(w.to_string()),
+        (Some(w), false) => Some(format!("{w} · {detail}")),
+        (None, true) => None,
+        (None, false) => Some(detail.to_string()),
+    }
+}
+
 fn kind(k: Kind) -> CompletionItemKind {
     match k {
         Kind::Keyword => CompletionItemKind::KEYWORD,
@@ -56,6 +72,9 @@ pub fn items(text: &str, offset: usize, schema: &Schema) -> Vec<CompletionItem> 
         .map(|s| CompletionItem {
             label: s.label.clone(),
             kind: Some(kind(s.kind)),
+            // The menu draws `detail` (muted, on the right): what the word
+            // is, so "orders" (a table) and "order by" do not look alike.
+            detail: shown_detail(s.kind, &s.detail),
             label_details: (!s.detail.is_empty()).then(|| CompletionItemLabelDetails {
                 detail: None,
                 description: Some(s.detail.clone()),
