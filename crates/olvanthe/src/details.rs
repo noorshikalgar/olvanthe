@@ -164,6 +164,18 @@ impl Workspace {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(name.clone()),
                     )
+                    .child({
+                        let t = t.clone();
+                        button("details-open-tab")
+                            .debug_selector(|| "details-open-tab".into())
+                            .ghost()
+                            .small()
+                            .icon(icons::open_tab())
+                            .tooltip("Open as a tab: columns, indexes, relations, DDL and data")
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.open_details(super::details_tab::Target::Table(t.clone()), w, cx)
+                            }))
+                    })
                     .child(close),
             )
             .child(small_text(place));

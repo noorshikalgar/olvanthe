@@ -534,6 +534,8 @@ impl Workspace {
                 false
             }
             MainTab::Query(_) | MainTab::Macro(_) => true,
+            // It borrows a session of this workspace: it does not travel.
+            MainTab::Details(_) => false,
         });
         self.active_tab = self.active_tab.min(self.tabs.len().saturating_sub(1));
         let tunnels = std::mem::take(&mut self.tunnel_runs)

@@ -646,6 +646,8 @@ enum MainTab {
     Terminal(Entity<TerminalView>),
     /// A macro file: editor, dry run and run log.
     Macro(Entity<MacroView>),
+    /// One table or database, shown properly (L9).
+    Details(Entity<details_tab::DetailsView>),
 }
 
 /// How a terminal tab was opened, so a closed one can be opened again.
@@ -1442,7 +1444,7 @@ impl Workspace {
     fn query_docs(&self) -> impl Iterator<Item = &Doc> {
         self.tabs.iter().filter_map(|t| match t {
             MainTab::Query(id) => self.doc_ref(*id),
-            MainTab::Terminal(_) | MainTab::Macro(_) => None,
+            MainTab::Terminal(_) | MainTab::Macro(_) | MainTab::Details(_) => None,
         })
     }
 
@@ -5768,6 +5770,11 @@ fn connection_menu(
                 Box::new(FocusEditor),
                 Workspace::open_sql_for,
             ))
+            .item(plain(
+                "Database details",
+                icons::database(),
+                Workspace::open_database_details,
+            ))
             .item(item(
                 "Open in terminal",
                 icons::terminal(),
@@ -7976,6 +7983,11 @@ impl Workspace {
                     }
                     (title, None, true)
                 }
+                MainTab::Details(v) => {
+                    let v = v.read(cx);
+                    subtitle = Some(format!("Details · {} · {}", v.place.conn_name, v.place.env.label()));
+                    (v.title(), Some(v.place.env), true)
+                }
                 MainTab::Macro(m) => {
                     let m = m.read(cx);
                     running = m.running();
@@ -7991,6 +8003,7 @@ impl Workspace {
                 MainTab::Query(_) => icons::sql_file(),
                 MainTab::Terminal(_) => icons::terminal(),
                 MainTab::Macro(_) => icons::macros(),
+                MainTab::Details(v) => v.read(cx).icon(),
             };
             let pinned = self.is_pinned(ix);
             let tab_id = self.tab_id(ix);
@@ -8119,6 +8132,7 @@ impl Workspace {
                 }
                 MainTab::Terminal(t) => ("Terminals".into(), t.read(cx).title.clone()),
                 MainTab::Macro(m) => ("Macros".into(), m.read(cx).name.clone()),
+                MainTab::Details(v) => ("Details".into(), v.read(cx).title()),
             };
             let entry = (ix, label, ix == self.active_tab);
             match groups.iter_mut().find(|(g, _)| *g == group) {
@@ -8359,6 +8373,10 @@ impl Workspace {
                 let editor = m.read(cx).editor.clone();
                 editor.update(cx, |e, cx| e.focus(window, cx));
             }
+            MainTab::Details(v) => {
+                let handle = v.read(cx).focus_handle(cx);
+                handle.focus(window, cx);
+            }
         }
         cx.notify();
     }
@@ -8366,6 +8384,7 @@ impl Workspace {
     fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let closed = match self.tabs.get(ix) {
             None => return,
+            Some(MainTab::Details(_)) => None,
             Some(MainTab::Macro(m)) => {
                 let m = m.clone();
                 if m.read(cx).running() {
@@ -8578,6 +8597,7 @@ impl Workspace {
             MainTab::Terminal(t) => Some(t.entity_id()),
             MainTab::Query(id) => Some(*id),
             MainTab::Macro(m) => Some(m.entity_id()),
+            MainTab::Details(v) => Some(v.entity_id()),
         }
     }
 
@@ -8746,6 +8766,10 @@ impl Workspace {
         // A macro tab's run log uses the same panel as Results.
         if matches!(self.tabs.get(self.active_tab), Some(MainTab::Macro(_))) {
             return self.show_output;
+        }
+        // A Details tab is the whole pane.
+        if matches!(self.tabs.get(self.active_tab), Some(MainTab::Details(_))) {
+            return false;
         }
         if self.front_is_terminal() {
             self.term_output
@@ -10313,6 +10337,14 @@ impl Workspace {
     /// One pane: its tab strip, address bar, editor (or terminal / macro)
     /// and results, for the tab in front (`self.active_tab`, `self.doc`).
     fn render_pane_body(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(MainTab::Details(v)) = self.tabs.get(self.active_tab) {
+            return v_flex()
+                .size_full()
+                .min_w_0()
+                .child(self.render_tab_bar(cx))
+                .child(div().flex_1().min_h_0().child(v.clone()))
+                .into_any_element();
+        }
         let active_terminal: Option<AnyView> = match self.tabs.get(self.active_tab) {
             Some(MainTab::Terminal(t)) => Some(t.clone().into()),
             Some(MainTab::Macro(m)) => Some(m.clone().into()),
@@ -10600,6 +10632,9 @@ mod macros;
 
 #[path = "grid_edit_ui.rs"]
 mod grid_edit_ui;
+
+#[path = "details_tab.rs"]
+mod details_tab;
 use macros::MacroView;
 
 #[cfg(test)]

@@ -440,6 +440,44 @@ impl Session for SqliteSession {
             .collect())
     }
 
+    async fn referencing(&mut self, table: &TableRef) -> Result<Vec<Incoming>, DriverError> {
+        let mut sink = CollectSink::default();
+        self.run(
+            &format!(
+                "select m.name, f.id, f.\"from\", f.\"to\" \
+                 from sqlite_master m join pragma_foreign_key_list(m.name) f \
+                 where m.type = 'table' and f.\"table\" = {} collate nocase \
+                 order by m.name, f.id, f.seq",
+                literal(&table.name)
+            ),
+            &mut sink,
+        )
+        .await?;
+        let mut out: Vec<Incoming> = Vec::new();
+        let mut last: Option<(String, Value)> = None;
+        for r in sink.rows {
+            let key = (r[0].to_string(), r[1].clone());
+            if last.as_ref() != Some(&key) {
+                out.push(Incoming {
+                    table: TableRef { schema: None, name: key.0.clone(), kind: TableKind::Table },
+                    key: ForeignKey {
+                        name: format!("{}_fk{}", key.0, out.len() + 1),
+                        columns: Vec::new(),
+                        ref_schema: None,
+                        ref_table: table.name.clone(),
+                        ref_columns: Vec::new(),
+                    },
+                });
+                last = Some(key);
+            }
+            let k = &mut out.last_mut().expect("pushed above").key;
+            k.columns.push(r[2].to_string());
+            // A key without the column names points at the primary key.
+            k.ref_columns.push(if r[3].is_null() { String::new() } else { r[3].to_string() });
+        }
+        Ok(out)
+    }
+
     async fn table_ddl(&mut self, table: &TableRef) -> Result<String, DriverError> {
         // SQLite keeps each CREATE as it was typed: the table or view
         // first, then its indexes and triggers.

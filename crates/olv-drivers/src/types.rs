@@ -226,6 +226,24 @@ pub struct IndexInfo {
     pub primary: bool,
 }
 
+/// Size and rows of one table, as the server's statistics say: rows are an
+/// estimate where the engine keeps one (no table is counted to get it).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TableStats {
+    pub rows: Option<u64>,
+    /// Table data on disk, in bytes.
+    pub data_bytes: Option<u64>,
+    /// All its indexes on disk, in bytes.
+    pub index_bytes: Option<u64>,
+}
+
+/// A foreign key on another table that points at the one asked about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Incoming {
+    pub table: TableRef,
+    pub key: ForeignKey,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForeignKey {
     pub name: String,
@@ -353,6 +371,22 @@ pub trait Session: Send {
     async fn table_ddl(&mut self, table: &TableRef) -> Result<String, DriverError> {
         let _ = table;
         Err(DriverError::query("This database cannot show a table's DDL."))
+    }
+
+    /// Rows and sizes from the server's statistics, for every table it
+    /// lists (`only` narrows it to one). Empty where the engine keeps none.
+    async fn table_stats(
+        &mut self,
+        only: Option<&TableRef>,
+    ) -> Result<Vec<(TableRef, TableStats)>, DriverError> {
+        let _ = only;
+        Ok(Vec::new())
+    }
+
+    /// Foreign keys on other tables that point at `table`.
+    async fn referencing(&mut self, table: &TableRef) -> Result<Vec<Incoming>, DriverError> {
+        let _ = table;
+        Ok(Vec::new())
     }
 
     /// Every column of every table and view, in table then column order.

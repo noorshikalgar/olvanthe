@@ -82,6 +82,16 @@ pub async fn check(s: &mut dyn Session, schema: Option<&str>, text: &str) -> (Na
     for r in &refs {
         first.push(s.table_ddl(r).await.unwrap_or_else(|e| panic!("{}: {}", r.name, e.message)));
     }
+    // What points at the parent, and the child's statistics.
+    let inc = s.referencing(&refs[0]).await.unwrap();
+    assert_eq!(inc.len(), 1, "{inc:?}");
+    assert_eq!(inc[0].table.name, *c);
+    assert_eq!(inc[0].key.columns, ["a", "b"]);
+    assert_eq!(inc[0].key.ref_columns, ["a", "b"]);
+    let stats = s.table_stats(Some(&refs[1])).await.unwrap();
+    assert!(stats.len() <= 1 && stats.iter().all(|(t, _)| t.name == *c), "{stats:?}");
+    let all = s.table_stats(None).await.unwrap();
+    assert!(stats.is_empty() || all.iter().any(|(t, _)| t.name == *c));
     if std::env::var("OLV_SHOW_DDL").is_ok() {
         eprintln!("{}", first.join("\n\n"));
     }

@@ -634,8 +634,11 @@ impl Workspace {
                 gen(Generate::Update),
                 gen(Generate::Delete),
             );
-            menu.item(
-                item("Show details", icons::value(), |this, t, w, cx| {
+            menu.item(item("Open details", icons::table(), |this, t, w, cx| {
+                this.open_details(super::details_tab::Target::Table(t.clone()), w, cx)
+            }))
+            .item(
+                item("Details pane", icons::value(), |this, t, w, cx| {
                     this.select_table(t.clone(), w, cx)
                 })
                 .action(Box::new(super::ToggleDetails)),

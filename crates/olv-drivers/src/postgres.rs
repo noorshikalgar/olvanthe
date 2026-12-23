@@ -660,6 +660,91 @@ impl Session for PgSession {
             .collect())
     }
 
+    async fn table_stats(
+        &mut self,
+        only: Option<&TableRef>,
+    ) -> Result<Vec<(TableRef, TableStats)>, DriverError> {
+        // reltuples is the planner's estimate (-1 or 0 before the first
+        // ANALYZE on new servers); sizes come from the files on disk.
+        let schema = only.map(|t| t.schema.clone().unwrap_or_else(|| "public".into()));
+        let name = only.map(|t| t.name.clone());
+        let rows = self
+            .client
+            .query(
+                &format!(
+                    "select n.nspname::text, c.relname::text, c.reltuples::float8, \
+                       pg_table_size(c.oid)::int8, pg_indexes_size(c.oid)::int8, \
+                       c.relpages > 0 or c.reltuples > 0 \
+                     from pg_class c join pg_namespace n on n.oid = c.relnamespace \
+                     where c.relkind in ('r', 'p', 'm') {RELS} \
+                       and ($1::text is null or (n.nspname = $1 and c.relname = $2)) \
+                     order by 1, 2"
+                ),
+                &[&schema, &name],
+            )
+            .await
+            .map_err(|e| map_err(&e))?;
+        Ok(rows
+            .iter()
+            .map(|r| {
+                let tuples: f64 = r.get(2);
+                let analyzed: bool = r.get(5);
+                (
+                    TableRef {
+                        schema: Some(r.get(0)),
+                        name: r.get(1),
+                        kind: TableKind::Table,
+                    },
+                    TableStats {
+                        rows: (tuples >= 0. && (analyzed || tuples > 0.)).then_some(tuples as u64),
+                        data_bytes: Some(r.get::<_, i64>(3) as u64),
+                        index_bytes: Some(r.get::<_, i64>(4) as u64),
+                    },
+                )
+            })
+            .collect())
+    }
+
+    async fn referencing(&mut self, table: &TableRef) -> Result<Vec<Incoming>, DriverError> {
+        let schema = table.schema.clone().unwrap_or_else(|| "public".into());
+        let rows = self
+            .client
+            .query(
+                "select cn.nspname::text, cl.relname::text, con.conname::text, \
+                   array(select a.attname::text from unnest(con.conkey) with ordinality u(n, o) \
+                         join pg_attribute a on a.attrelid = con.conrelid and a.attnum = u.n order by u.o), \
+                   array(select a.attname::text from unnest(con.confkey) with ordinality u(n, o) \
+                         join pg_attribute a on a.attrelid = con.confrelid and a.attnum = u.n order by u.o) \
+                 from pg_constraint con \
+                 join pg_class cl on cl.oid = con.conrelid \
+                 join pg_namespace cn on cn.oid = cl.relnamespace \
+                 join pg_class t on t.oid = con.confrelid \
+                 join pg_namespace tn on tn.oid = t.relnamespace \
+                 where con.contype = 'f' and tn.nspname = $1 and t.relname = $2 \
+                 order by 1, 2, 3",
+                &[&schema, &table.name],
+            )
+            .await
+            .map_err(|e| map_err(&e))?;
+        Ok(rows
+            .iter()
+            .map(|r| Incoming {
+                table: TableRef {
+                    schema: Some(r.get(0)),
+                    name: r.get(1),
+                    kind: TableKind::Table,
+                },
+                key: ForeignKey {
+                    name: r.get(2),
+                    columns: r.get(3),
+                    ref_schema: Some(schema.clone()),
+                    ref_table: table.name.clone(),
+                    ref_columns: r.get(4),
+                },
+            })
+            .collect())
+    }
+
     async fn list_columns(&mut self) -> Result<Vec<ColumnRef>, DriverError> {
         let rows = match self.client.query(&columns_sql(true), &[]).await {
             Ok(rows) => rows,

@@ -7311,3 +7311,113 @@ fn ddl_opens_in_a_new_tab_and_copies(cx: &mut TestAppContext) {
         w.doc.messages.iter().any(|m| m.text.starts_with("Could not read the DDL of nope"))
     });
 }
+
+// ---- L9 Details tab ---------------------------------------------------------
+
+/// Waits for `sel` to be drawn (Details reads in the background).
+fn wait_drawn(f: &mut Fixture, sel: &'static str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        f.cx.executor().advance_clock(crate::io::TICK);
+        if on_screen(f, sel) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("{sel} never showed");
+}
+
+fn front_details(w: &Workspace) -> Option<Entity<super::details_tab::DetailsView>> {
+    match w.tabs.get(w.active_tab) {
+        Some(super::MainTab::Details(v)) => Some(v.clone()),
+        _ => None,
+    }
+}
+
+/// Asha forgets how orders joins customers: Open details on orders,
+/// Relations, Copy join; follows the link to customers and back; DDL and
+/// Data read on demand; the database view lists the tables; one tab per
+/// object; Ctrl+W closes it.
+#[gpui::test]
+fn details_tab_shows_a_table_and_its_relations(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    rusqlite::Connection::open(&f.db)
+        .unwrap()
+        .execute_batch(
+            "create table customers (id integer primary key, name text not null);
+             create table orders (id integer primary key,
+               customer_id integer references customers(id), amount real);
+             insert into customers values (1, 'Asha');
+             insert into orders values (10, 1, 9.5);",
+        )
+        .unwrap();
+    f.ws.update_in(&mut f.cx, |w, window, cx| w.refresh_tables(window, cx));
+    wait(&mut f, "the new tables", |w| w.doc.tables.iter().any(|t| t.name == "orders"));
+    let orders = f.ws.read_with(&f.cx, |w, _| {
+        w.doc.tables.iter().find(|t| t.name == "orders").cloned().unwrap()
+    });
+    let tabs = f.ws.read_with(&f.cx, |w, _| w.tabs.len());
+    let t = orders.clone();
+    f.ws.update_in(&mut f.cx, |w, window, cx| {
+        w.open_details(super::details_tab::Target::Table(t), window, cx)
+    });
+    wait_drawn(&mut f, "details-columns");
+    f.ws.read_with(&f.cx, |w, cx| {
+        assert_eq!(w.tabs.len(), tabs + 1);
+        let v = front_details(w).expect("the Details tab is in front");
+        assert_eq!(v.read(cx).title(), "orders");
+    });
+    // No editor, no results panel: the tab is the whole pane.
+    assert!(!on_screen(&mut f, "editor"));
+
+    // Relations: what orders points at, and the join for it.
+    click(&mut f, "details-sub-Relations");
+    wait_drawn(&mut f, "details-relations");
+    click(&mut f, "copy-join-1");
+    assert_eq!(clipboard(&mut f).unwrap_or_default(), "join customers on customers.id = orders.customer_id");
+
+    // Follow the key to customers: what points at it is orders.
+    let v = f.ws.read_with(&f.cx, |w, _| front_details(w).unwrap());
+    let customers = olv_drivers::TableRef { schema: orders.schema.clone(), name: "customers".into(), kind: olv_drivers::TableKind::Table };
+    v.update(&mut f.cx, |v, cx| v.go(super::details_tab::Target::Table(customers), cx));
+    wait_drawn(&mut f, "details-columns");
+    assert_eq!(v.read_with(&f.cx, |v, _| v.title()), "customers");
+    click(&mut f, "details-sub-Relations");
+    wait_drawn(&mut f, "details-relations");
+    click(&mut f, "copy-join-1");
+    assert_eq!(clipboard(&mut f).unwrap_or_default(), "join orders on orders.customer_id = customers.id");
+    click(&mut f, "details-back");
+    wait_drawn(&mut f, "details-columns");
+    assert_eq!(v.read_with(&f.cx, |v, _| v.title()), "orders");
+
+    // DDL and Data are read when first shown.
+    click(&mut f, "details-sub-DDL");
+    wait_drawn(&mut f, "details-ddl");
+    click(&mut f, "details-sub-Data");
+    wait_drawn(&mut f, "details-data");
+
+    // The same table again: the same tab.
+    let t = orders.clone();
+    f.ws.update_in(&mut f.cx, |w, window, cx| {
+        w.open_details(super::details_tab::Target::Table(t), window, cx)
+    });
+    f.ws.read_with(&f.cx, |w, _| assert_eq!(w.tabs.len(), tabs + 1));
+
+    // The database: its tables, each a link.
+    let id = f.ws.read_with(&f.cx, |w, _| w.doc.active.unwrap());
+    // Opened from a SQL tab connected to it.
+    f.ws.update_in(&mut f.cx, |w, window, cx| {
+        let q = w.tabs.iter().position(|t| matches!(t, super::MainTab::Query(_))).unwrap();
+        w.activate_tab(q, window, cx);
+        w.open_database_details(id, window, cx)
+    });
+    wait_drawn(&mut f, "details-tables");
+    assert!(on_screen(&mut f, "details-table-orders"));
+    f.ws.read_with(&f.cx, |w, _| assert_eq!(w.tabs.len(), tabs + 2));
+    click(&mut f, "details-table-orders");
+    wait_drawn(&mut f, "details-columns");
+
+    // Ctrl+W closes it like any tab.
+    f.cx.simulate_keystrokes("ctrl-w");
+    f.ws.read_with(&f.cx, |w, _| assert_eq!(w.tabs.len(), tabs + 1));
+}

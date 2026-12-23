@@ -40,7 +40,7 @@ use tokio::sync::{mpsc, watch};
 use crate::{is_loopback, Transport};
 use crate::{
     pageable, CancelHandle, Capabilities, Column, ColumnInfo, ColumnRef, DriverError, ErrorKind,
-    IndexInfo, NamespaceKind, Namespaces, ResultSink, Role, Session, Summary, TableDetail,
+    IndexInfo, NamespaceKind, Namespaces, ResultSink, Role, Session, Summary, TableDetail, TableStats,
     TableKind, TableRef, Value,
 };
 
@@ -658,6 +658,37 @@ impl Session for ChSession {
                 table: r[0].clone().unwrap_or_default(),
                 name: r[1].clone().unwrap_or_default(),
                 data_type: r[2].clone().unwrap_or_default(),
+            })
+            .collect())
+    }
+
+    async fn table_stats(
+        &mut self,
+        only: Option<&TableRef>,
+    ) -> Result<Vec<(TableRef, TableStats)>, DriverError> {
+        // MergeTree keeps exact totals per table; views have none.
+        let db = only
+            .and_then(|t| t.schema.clone())
+            .unwrap_or_else(|| self.database.clone());
+        let name = only.map(|t| t.name.clone()).unwrap_or_default();
+        let p = [("param_db", db.as_str()), ("param_t", name.as_str())];
+        let rows = self
+            .catalog(
+                "SELECT name, total_rows, total_bytes FROM system.tables \
+                 WHERE database = {db:String} AND ({t:String} = '' OR name = {t:String}) \
+                   AND NOT is_temporary AND engine NOT LIKE '%View' \
+                 ORDER BY name",
+                &p,
+            )
+            .await?;
+        let num = |v: &Option<String>| v.as_deref().and_then(|s| s.parse::<u64>().ok());
+        Ok(rows
+            .iter()
+            .map(|r| {
+                (
+                    TableRef { schema: Some(db.clone()), name: r[0].clone().unwrap_or_default(), kind: TableKind::Table },
+                    TableStats { rows: num(&r[1]), data_bytes: num(&r[2]), index_bytes: None },
+                )
             })
             .collect())
     }
@@ -1738,6 +1769,9 @@ mod tests {
         let r = TableRef { schema: None, name: t.clone(), kind: TableKind::Table };
         let ddl = s.table_ddl(&r).await.unwrap();
         assert!(ddl.contains("ENGINE = MergeTree"), "{ddl}");
+        let stats = s.table_stats(Some(&r)).await.unwrap();
+        assert_eq!(stats.len(), 1, "{stats:?}");
+        assert_eq!(stats[0].1.rows, Some(0));
         assert!(ddl.contains('\n'), "real line breaks, not \\n:\n{ddl}");
         run(&mut s, &format!("DROP TABLE {t}")).await.unwrap();
         run(&mut s, ddl.trim_end_matches(';')).await.unwrap();

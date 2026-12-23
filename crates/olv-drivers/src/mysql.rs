@@ -519,6 +519,94 @@ impl Session for MySqlSession {
         }
     }
 
+    async fn table_stats(
+        &mut self,
+        only: Option<&TableRef>,
+    ) -> Result<Vec<(TableRef, TableStats)>, DriverError> {
+        // TABLE_ROWS is InnoDB's estimate; the lengths are its pages.
+        let schema = match only.and_then(|t| t.schema.clone()) {
+            Some(s) => s,
+            None => self.cell("select database()").await?.unwrap_or_default(),
+        };
+        let filter = match only {
+            Some(_) => "table_name = ?",
+            None => "? = ''",
+        };
+        let rows = self
+            .bound(
+                &format!(
+                    "select table_name, table_rows, data_length, index_length \
+                     from information_schema.tables \
+                     where table_schema = ? and table_type = 'BASE TABLE' and {filter} \
+                     order by table_name"
+                ),
+                (schema.clone(), only.map(|t| t.name.clone()).unwrap_or_default()),
+            )
+            .await?;
+        let num = |v: &Option<String>| v.as_deref().and_then(|s| s.parse::<u64>().ok());
+        Ok(rows
+            .iter()
+            .map(|r| {
+                (
+                    TableRef {
+                        schema: Some(schema.clone()),
+                        name: r[0].clone().unwrap_or_default(),
+                        kind: TableKind::Table,
+                    },
+                    TableStats {
+                        rows: num(&r[1]),
+                        data_bytes: num(&r[2]),
+                        index_bytes: num(&r[3]),
+                    },
+                )
+            })
+            .collect())
+    }
+
+    async fn referencing(&mut self, table: &TableRef) -> Result<Vec<Incoming>, DriverError> {
+        let schema = match &table.schema {
+            Some(s) => s.clone(),
+            None => self.cell("select database()").await?.unwrap_or_default(),
+        };
+        let rows = self
+            .bound(
+                "select table_schema, table_name, constraint_name, column_name, \
+                        referenced_column_name \
+                 from information_schema.key_column_usage \
+                 where referenced_table_schema = ? and referenced_table_name = ? \
+                 order by table_schema, table_name, constraint_name, ordinal_position",
+                (schema.clone(), table.name.clone()),
+            )
+            .await?;
+        let mut out: Vec<Incoming> = Vec::new();
+        for r in rows {
+            let (s, t, c) = (
+                r[0].clone().unwrap_or_default(),
+                r[1].clone().unwrap_or_default(),
+                r[2].clone().unwrap_or_default(),
+            );
+            let same = out.last().is_some_and(|i| {
+                i.table.schema.as_deref() == Some(s.as_str()) && i.table.name == t && i.key.name == c
+            });
+            if !same {
+                out.push(Incoming {
+                    table: TableRef { schema: Some(s), name: t, kind: TableKind::Table },
+                    key: ForeignKey {
+                        name: c,
+                        columns: Vec::new(),
+                        ref_schema: Some(schema.clone()),
+                        ref_table: table.name.clone(),
+                        ref_columns: Vec::new(),
+                    },
+                });
+            }
+            let k = &mut out.last_mut().expect("pushed above").key;
+            k.columns.push(r[3].clone().unwrap_or_default());
+            k.ref_columns.push(r[4].clone().unwrap_or_default());
+        }
+        Ok(out)
+    }
+
     async fn describe_table(&mut self, table: &TableRef) -> Result<TableDetail, DriverError> {
         let schema = match &table.schema {
             Some(s) => s.clone(),

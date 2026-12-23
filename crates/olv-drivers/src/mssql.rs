@@ -28,7 +28,7 @@ use crate::Transport;
 use crate::{
     pageable, CancelHandle, Capabilities, CheckInfo, Column, ColumnInfo, ColumnRef, DriverError,
     ErrorKind, ForeignKey, IndexInfo, NamespaceKind, Namespaces, ResultSink, Role, Session,
-    Summary, TableDetail, TableKind, TableRef, Value,
+    Summary, TableDetail, TableStats, Incoming, TableKind, TableRef, Value,
 };
 
 type Conn = Client<Compat<TcpStream>>;
@@ -488,6 +488,94 @@ impl Session for MsSqlSession {
                 table: r[1].clone().unwrap_or_default(),
                 name: r[2].clone().unwrap_or_default(),
                 data_type: r[3].clone().unwrap_or_default(),
+            })
+            .collect())
+    }
+
+    async fn table_stats(
+        &mut self,
+        only: Option<&TableRef>,
+    ) -> Result<Vec<(TableRef, TableStats)>, DriverError> {
+        // Row counts kept by the storage engine (exact for committed rows);
+        // 8 KB pages: heap or clustered index = data, the rest = indexes.
+        let schema = only.map(|t| t.schema.clone().unwrap_or_else(|| "dbo".into()));
+        let name = only.map(|t| t.name.clone());
+        let filter = if only.is_some() {
+            "and s.name = @P1 and t.name = @P2"
+        } else {
+            ""
+        };
+        let p: Vec<&str> = match (&schema, &name) {
+            (Some(s), Some(n)) => vec![s.as_str(), n.as_str()],
+            _ => Vec::new(),
+        };
+        let rows = self
+            .rows(
+                &format!(
+                    "select s.name, t.name, \
+                       cast(sum(case when ps.index_id in (0, 1) then ps.row_count else 0 end) as bigint), \
+                       cast(sum(case when ps.index_id in (0, 1) then ps.used_page_count else 0 end) * 8192 as bigint), \
+                       cast(sum(case when ps.index_id > 1 then ps.used_page_count else 0 end) * 8192 as bigint) \
+                     from sys.tables t join sys.schemas s on s.schema_id = t.schema_id \
+                     join sys.dm_db_partition_stats ps on ps.object_id = t.object_id \
+                     where t.is_ms_shipped = 0 {filter} \
+                     group by s.name, t.name order by s.name, t.name"
+                ),
+                &p,
+            )
+            .await?;
+        let num = |v: &Option<String>| v.as_deref().and_then(|s| s.parse::<u64>().ok());
+        Ok(rows
+            .iter()
+            .map(|r| {
+                (
+                    TableRef {
+                        schema: r[0].clone(),
+                        name: r[1].clone().unwrap_or_default(),
+                        kind: TableKind::Table,
+                    },
+                    TableStats { rows: num(&r[2]), data_bytes: num(&r[3]), index_bytes: num(&r[4]) },
+                )
+            })
+            .collect())
+    }
+
+    async fn referencing(&mut self, table: &TableRef) -> Result<Vec<Incoming>, DriverError> {
+        let schema = table.schema.clone().unwrap_or_else(|| "dbo".into());
+        let p = [schema.as_str(), table.name.as_str()];
+        let rows = self
+            .rows(
+                "select object_schema_name(f.parent_object_id), object_name(f.parent_object_id), \
+                   f.name, \
+                   string_agg(col_name(fc.parent_object_id, fc.parent_column_id), char(31)) \
+                     within group (order by fc.constraint_column_id), \
+                   string_agg(col_name(fc.referenced_object_id, fc.referenced_column_id), char(31)) \
+                     within group (order by fc.constraint_column_id) \
+                 from sys.foreign_keys f \
+                 join sys.foreign_key_columns fc on fc.constraint_object_id = f.object_id \
+                 where f.referenced_object_id = object_id(quotename(@P1) + '.' + quotename(@P2)) \
+                 group by f.parent_object_id, f.name order by 1, 2, 3",
+                &p,
+            )
+            .await?;
+        let split = |v: &Option<String>| -> Vec<String> {
+            v.as_deref().unwrap_or_default().split('\u{1f}').map(str::to_owned).collect()
+        };
+        Ok(rows
+            .iter()
+            .map(|r| Incoming {
+                table: TableRef {
+                    schema: r[0].clone(),
+                    name: r[1].clone().unwrap_or_default(),
+                    kind: TableKind::Table,
+                },
+                key: ForeignKey {
+                    name: r[2].clone().unwrap_or_default(),
+                    columns: split(&r[3]),
+                    ref_schema: Some(schema.clone()),
+                    ref_table: table.name.clone(),
+                    ref_columns: split(&r[4]),
+                },
             })
             .collect())
     }
