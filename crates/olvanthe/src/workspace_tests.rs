@@ -7007,3 +7007,84 @@ fn explain_shows_the_plan_without_running(cx: &mut TestAppContext) {
     wait(&mut f, "the rows", finished);
     assert_eq!(rows(&f), 3, "the delete was not run");
 }
+
+fn split(f: &mut Fixture) {
+    f.cx.simulate_keystrokes("ctrl-1 ctrl-\\");
+}
+
+/// Split right: a second pane with a new query on the same database. A
+/// click in a pane gives it the keyboard; new tabs join the pane in use;
+/// closing the last tab of a pane ends the split.
+#[gpui::test]
+fn split_right_opens_a_second_pane(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let (first, conn) = f.ws.read_with(&f.cx, |w, _| (w.doc.id(), w.doc.active));
+    split(&mut f);
+    let second = f.ws.read_with(&f.cx, |w, _| {
+        let sp = w.split.as_ref().expect("split");
+        assert!(sp.focus_right);
+        assert_eq!(w.tabs.len(), 2);
+        assert_ne!(w.doc.id(), first);
+        assert_eq!(w.doc.active.or(w.doc.want), conn, "same database");
+        w.doc.id()
+    });
+    assert!(on_screen(&mut f, "pane-left"));
+    assert!(on_screen(&mut f, "pane-right"));
+
+    // Each pane runs its own SQL.
+    set_sql(&mut f, "select * from items");
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(&mut f, "right run", finished);
+    assert_eq!(rows(&f), 3);
+
+    // A press in the left pane brings its tab to the front.
+    click(&mut f, "pane-left");
+    f.ws.read_with(&f.cx, |w, _| {
+        assert_eq!(w.doc.id(), first);
+        assert!(!w.split.as_ref().unwrap().focus_right);
+        assert!(matches!(w.doc.run, RunState::Idle), "left tab did not run");
+    });
+
+    // Ctrl+T in the left pane: the new tab stays on the left.
+    f.cx.simulate_keystrokes("ctrl-t");
+    f.ws.read_with(&f.cx, |w, _| {
+        let sp = w.split.as_ref().unwrap();
+        assert_eq!(w.tabs.len(), 3);
+        assert!(!sp.right.contains(&w.doc.id()));
+        assert_eq!(sp.right.len(), 1);
+    });
+
+    // Closing the right pane's only tab ends the split.
+    click(&mut f, "pane-right");
+    f.ws.read_with(&f.cx, |w, _| assert_eq!(w.doc.id(), second));
+    f.cx.simulate_keystrokes("ctrl-w");
+    f.ws.read_with(&f.cx, |w, _| {
+        assert!(w.split.is_none());
+        assert_eq!(w.tabs.len(), 2);
+    });
+    assert!(!on_screen(&mut f, "pane-right"));
+}
+
+/// Closing the front tab of a pane brings the next tab of the same pane,
+/// not one from the other pane.
+#[gpui::test]
+fn closing_a_tab_stays_in_its_pane(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let first = f.ws.read_with(&f.cx, |w, _| w.doc.id());
+    split(&mut f);
+    f.cx.simulate_keystrokes("ctrl-t");
+    let (right_a, right_b) = f.ws.read_with(&f.cx, |w, _| {
+        let sp = w.split.as_ref().unwrap();
+        assert_eq!(sp.right.len(), 2);
+        let mut r: Vec<_> = sp.right.iter().copied().collect();
+        r.sort();
+        (r[0], r[1])
+    });
+    f.cx.simulate_keystrokes("ctrl-w");
+    f.ws.read_with(&f.cx, |w, _| {
+        let sp = w.split.as_ref().expect("still split");
+        assert!(sp.focus_right);
+        assert!(w.doc.id() == right_a || w.doc.id() == right_b);
+        assert_eq!(sp.other, first);
+    });
+}

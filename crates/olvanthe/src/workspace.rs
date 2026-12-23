@@ -2,7 +2,7 @@
 //! SQL editor with its toolbar, the output panel (Results, Messages,
 //! Execution log) and the status bar.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -392,6 +392,12 @@ pub struct Workspace {
     /// The tab strip's scroll, and which tab it last brought into view.
     tab_scroll: ScrollHandle,
     tab_scrolled_to: std::cell::Cell<Option<usize>>,
+    /// Split right (`None`: one pane).
+    pub(crate) split: Option<Split>,
+    /// The other pane's tab strip scroll, and whether it is being drawn.
+    tab_scroll_other: ScrollHandle,
+    tab_scrolled_to_other: std::cell::Cell<Option<usize>>,
+    pane_other: bool,
     /// Tunnels started this session, by id (stopped ones are absent).
     tunnel_runs: HashMap<Uuid, pages::TunnelRun>,
     tunnel_form: Option<pages::TunnelForm>,
@@ -610,6 +616,20 @@ pub fn run_target(
         return (start < end).then_some((RunTarget::Selection, start..end));
     }
     olv_sql::statement_at(text, cursor).map(|s| (RunTarget::Statement, s.range))
+}
+
+/// Split right: two panes side by side, each with its own tabs, address bar
+/// and results. The front tab (`active_tab`, `doc`) is in the focused pane.
+#[derive(Clone)]
+pub(crate) struct Split {
+    /// Tabs that live in the right pane; the rest are on the left.
+    right: HashSet<EntityId>,
+    /// Every tab seen, so a new one joins the pane the user is in.
+    known: HashSet<EntityId>,
+    /// Whether the keyboard is in the right pane.
+    focus_right: bool,
+    /// The other pane's front tab.
+    other: EntityId,
 }
 
 enum MainTab {
@@ -988,6 +1008,10 @@ impl Workspace {
             page_rows: olv_core::DEFAULT_PAGE_ROWS,
             tab_scroll: ScrollHandle::new(),
             tab_scrolled_to: Default::default(),
+            split: None,
+            tab_scroll_other: ScrollHandle::new(),
+            tab_scrolled_to_other: Default::default(),
+            pane_other: false,
             tunnel_runs: HashMap::new(),
             tunnel_form: None,
             settings_dialog: None,
@@ -5770,6 +5794,17 @@ fn tab_menu(
                             }
                         })),
                 )
+                .item(
+                    PopupMenuItem::new("Split right")
+                        .icon(icons::in_menu(icons::split_right()))
+                        .action(Box::new(SplitRight))
+                        .on_click(on(|this, tab, window, cx| {
+                            if let Some(ix) = tab.and_then(|id| this.tab_index(id)) {
+                                this.activate_tab(ix, window, cx);
+                            }
+                            this.split_right(&SplitRight, window, cx);
+                        })),
+                )
                 .separator()
                 .item(
                     PopupMenuItem::new("Close")
@@ -7754,6 +7789,14 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, w, cx| this.show_history(w, cx))),
             )
             .child(
+                icon_btn(
+                    "split-right",
+                    icons::split_right(),
+                    format!("Split right: a second pane ({m}+\\)"),
+                )
+                .on_click(cx.listener(|this, _, w, cx| this.split_right(&SplitRight, w, cx))),
+            )
+            .child(
                 icon_btn("tab-more", icons::more(), "More".into())
                     .dropdown_menu(move |menu, _, cx| {
                         crate::menu_state::track_menu(menu, cx)
@@ -7779,21 +7822,42 @@ impl Workspace {
         // leave it out and join the editor below it.
         // Past a handful of tabs, drop the connection name and cap titles so
         // more fit; the rest scroll, with the active one kept in view.
-        let compact = self.tabs.len() > 5;
-        if self.tab_scrolled_to.get() != Some(self.active_tab) {
-            self.tab_scroll.scroll_to_item(self.active_tab);
-            self.tab_scrolled_to.set(Some(self.active_tab));
+        // Split: this pane's tabs only (the pane of the tab in front).
+        let pane_right = self
+            .split
+            .as_ref()
+            .map(|sp| self.tab_id(self.active_tab).is_some_and(|k| sp.right.contains(&k)));
+        let in_pane = |ix: usize| match (&self.split, pane_right) {
+            (Some(sp), Some(right)) => {
+                self.tab_id(ix).is_some_and(|k| sp.right.contains(&k) == right)
+            }
+            _ => true,
+        };
+        let compact = (0..self.tabs.len()).filter(|&i| in_pane(i)).count() > 5;
+        let (scroll, scrolled_to) = if self.pane_other {
+            (&self.tab_scroll_other, &self.tab_scrolled_to_other)
+        } else {
+            (&self.tab_scroll, &self.tab_scrolled_to)
+        };
+        if scrolled_to.get() != Some(self.active_tab) {
+            // Item positions count this pane's tabs only.
+            let pos = (0..self.active_tab).filter(|&i| in_pane(i)).count();
+            scroll.scroll_to_item(pos);
+            scrolled_to.set(Some(self.active_tab));
         }
         // File-tab strip (docs/design/fresh/mockup.html): flush tabs split by
         // hairlines on a grey strip; the active tab is the sheet's colour and
         // opens into the address bar below (no line under it).
         let mut bar = h_flex()
             .id("tab-bar")
-            .track_scroll(&self.tab_scroll)
+            .track_scroll(scroll)
             .size_full()
             .items_stretch()
             .overflow_x_scroll();
         for (ix, tab) in self.tabs.iter().enumerate() {
+            if !in_pane(ix) {
+                continue;
+            }
             let active = ix == self.active_tab;
             let mut running = false;
             let mut subtitle = None;
@@ -7854,7 +7918,15 @@ impl Workspace {
                     .text_size(px(ts::BODY))
                     .border_r_1()
                     .border_color(colors::border())
-                    .when(active, |d| d.bg(colors::bg_base()).text_color(colors::text()))
+                    // The other pane's front tab: still the sheet's colour,
+                    // quieter text, so the pane with the keyboard stands out.
+                    .when(active, |d| {
+                        d.bg(colors::bg_base()).text_color(if self.pane_other {
+                            colors::text_muted()
+                        } else {
+                            colors::text()
+                        })
+                    })
                     // One hover per element (GPUI panics on a second).
                     .when(!active, |d| {
                         d.border_b_1()
@@ -8164,6 +8236,17 @@ impl Workspace {
         if ix >= self.tabs.len() {
             return;
         }
+        // A tab in the other pane: that pane gets the keyboard, and the tab
+        // in front here becomes this pane's front when the user comes back.
+        self.settle_split();
+        let (from, to) = (self.tab_id(self.active_tab), self.tab_id(ix));
+        if let (Some(sp), Some(from), Some(to)) = (self.split.as_mut(), from, to) {
+            let right = sp.right.contains(&to);
+            if right != sp.focus_right {
+                sp.other = from;
+                sp.focus_right = right;
+            }
+        }
         self.active_tab = ix;
         match &self.tabs[ix] {
             MainTab::Query(id) => {
@@ -8262,7 +8345,32 @@ impl Workspace {
                 self.closed_tabs.remove(0);
             }
         }
+        // Split: the next front tab comes from the same pane; a pane that
+        // empties hands the keyboard to the other one.
+        let split_front = self.split.as_ref().map(|sp| {
+            if ix != self.active_tab {
+                return self.tab_id(self.active_tab);
+            }
+            let key = self.tab_id(ix);
+            let right = key.is_some_and(|k| sp.right.contains(&k));
+            let same = |i: usize| {
+                i != ix && self.tab_id(i).is_some_and(|k| sp.right.contains(&k) == right)
+            };
+            (0..ix)
+                .rev()
+                .find(|&i| same(i))
+                .or_else(|| (ix + 1..self.tabs.len()).find(|&i| same(i)))
+                .and_then(|i| self.tab_id(i))
+                .or(Some(sp.other))
+        });
         self.tabs.remove(ix);
+        if let Some(front) = split_front.flatten().and_then(|k| self.tab_index(k)) {
+            self.active_tab = front;
+            self.settle_split();
+            self.activate_tab(front, window, cx);
+            self.save_session_soon(window, cx);
+            return;
+        }
         if self.tabs.is_empty() {
             self.active_tab = 0;
             self.save_session_soon(window, cx);
@@ -8820,6 +8928,7 @@ impl Workspace {
             .on_action(cx.listener(Self::preview_affected_rows))
             .on_action(cx.listener(Self::format_sql))
             .on_action(cx.listener(Self::explain))
+            .on_action(cx.listener(Self::split_right))
             .on_action(cx.listener(Self::focus_side_find))
             .m_2()
             .p_3()
@@ -9924,6 +10033,258 @@ impl Workspace {
     /// The work sheet: tabs, editor and results, flat against the side and
     /// the title bar (docs/design/fresh/mockup.html): one hairline on the
     /// left and on top, no gap, no rounding.
+    /// Keeps the split true to the tabs: new tabs join the pane the user is
+    /// in, closed ones leave, and a pane with no tabs ends the split.
+    pub(crate) fn settle_split(&mut self) {
+        if self.split.is_none() {
+            return;
+        }
+        let keys: Vec<EntityId> = (0..self.tabs.len()).filter_map(|i| self.tab_id(i)).collect();
+        let active = self.tab_id(self.active_tab);
+        let Some(sp) = self.split.as_mut() else { return };
+        for k in &keys {
+            if sp.known.insert(*k) && sp.focus_right {
+                sp.right.insert(*k);
+            }
+        }
+        sp.known.retain(|k| keys.contains(k));
+        sp.right.retain(|k| keys.contains(k));
+        if let Some(a) = active {
+            sp.focus_right = sp.right.contains(&a);
+        }
+        let other_right = !sp.focus_right;
+        let others: Vec<EntityId> = keys
+            .iter()
+            .copied()
+            .filter(|k| sp.right.contains(k) == other_right)
+            .collect();
+        if others.is_empty() || others.len() == keys.len() {
+            self.split = None;
+            return;
+        }
+        if !others.contains(&sp.other) {
+            sp.other = others[0];
+        }
+    }
+
+    /// Puts the keyboard in the left or right pane (a click there does it).
+    fn focus_pane(&mut self, right: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.settle_split();
+        let Some(sp) = &self.split else { return };
+        if sp.focus_right == right {
+            return;
+        }
+        if let Some(ix) = self.tab_index(sp.other) {
+            self.activate_tab(ix, window, cx);
+        }
+    }
+
+    /// Ctrl+\: a second pane. It opens with a new tab like the one in front:
+    /// a query on the same database, or a shell on the same host. Already
+    /// split: the new tab opens in the other pane.
+    fn split_right(&mut self, _: &SplitRight, window: &mut Window, cx: &mut Context<Self>) {
+        self.settle_split();
+        let Some(from) = self.tab_id(self.active_tab) else {
+            return self.new_sql_editor(&NewSqlEditor, window, cx);
+        };
+        let go_right = self.split.as_ref().is_none_or(|sp| !sp.focus_right);
+        let before: HashSet<EntityId> =
+            (0..self.tabs.len()).filter_map(|i| self.tab_id(i)).collect();
+        let origin = self.term_info.get(&from).map(|i| i.origin.clone());
+        match origin {
+            Some(TermOrigin::Ssh(id)) if self.store.get(id).is_some() => {
+                self.open_ssh_terminal(id, window, cx)
+            }
+            Some(TermOrigin::Cli(id)) if self.store.get(id).is_some() => {
+                self.open_cli_for(id, window, cx)
+            }
+            Some(_) => self.new_terminal(&NewTerminal, window, cx),
+            None => {
+                let on = if self.front_is_query() {
+                    self.doc.active.or(self.doc.want).filter(|id| self.is_database(*id))
+                } else {
+                    None
+                };
+                self.open_query_tab(on, "", window, cx);
+            }
+        }
+        let Some(new) = (0..self.tabs.len())
+            .filter_map(|i| self.tab_id(i))
+            .find(|k| !before.contains(k))
+        else {
+            return;
+        };
+        let sp = self.split.get_or_insert_with(|| Split {
+            right: HashSet::new(),
+            known: before.clone(),
+            focus_right: false,
+            other: from,
+        });
+        sp.known.insert(new);
+        if go_right {
+            sp.right.insert(new);
+        } else {
+            sp.right.remove(&new);
+        }
+        sp.focus_right = go_right;
+        sp.other = from;
+        if let Some(ix) = self.tab_index(new) {
+            self.active_tab = ix;
+        }
+        self.settle_split();
+        cx.notify();
+    }
+
+    /// Both panes when split, else the one. The other pane is drawn with its
+    /// own front tab in front for a moment; a press anywhere in it first
+    /// gives it the keyboard, so its buttons act on its own tab.
+    fn render_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(sp) = self.split.clone() else {
+            return self.render_pane_body(window, cx);
+        };
+        let focused = self.render_pane_body(window, cx);
+        let other = match self.tab_index(sp.other) {
+            Some(ix) => {
+                let keep = self.active_tab;
+                self.active_tab = ix;
+                self.pane_other = true;
+                let el = match self.tabs[ix] {
+                    MainTab::Query(id) => {
+                        self.in_doc(id, |this| this.render_pane_body(window, cx))
+                    }
+                    _ => Some(self.render_pane_body(window, cx)),
+                };
+                self.pane_other = false;
+                self.active_tab = keep;
+                el.unwrap_or_else(|| div().into_any_element())
+            }
+            None => div().into_any_element(),
+        };
+        let (left, right) = if sp.focus_right {
+            (other, focused)
+        } else {
+            (focused, other)
+        };
+        let pane = |id: &'static str, is_right: bool, el: AnyElement, cx: &mut Context<Self>| {
+            div()
+                .id(id)
+                .debug_selector(move || id.into())
+                .size_full()
+                .min_w_0()
+                .when(is_right, |d| d.border_l_1().border_color(colors::border()))
+                .when(is_right != sp.focus_right, |d| {
+                    d.capture_any_mouse_down(cx.listener(move |this, _, window, cx| {
+                        this.focus_pane(is_right, window, cx)
+                    }))
+                })
+                .child(el)
+        };
+        let left = pane("pane-left", false, left, cx);
+        let right = pane("pane-right", true, right, cx);
+        h_resizable("panes")
+            .with_handle_appearance(quiet_divider())
+            .child(resizable_panel().size_range(px(360.)..Pixels::MAX).child(left))
+            .child(resizable_panel().size_range(px(360.)..Pixels::MAX).child(right))
+            .into_any_element()
+    }
+
+    /// One pane: its tab strip, address bar, editor (or terminal / macro)
+    /// and results, for the tab in front (`self.active_tab`, `self.doc`).
+    fn render_pane_body(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let active_terminal: Option<AnyView> = match self.tabs.get(self.active_tab) {
+            Some(MainTab::Terminal(t)) => Some(t.clone().into()),
+            Some(MainTab::Macro(m)) => Some(m.clone().into()),
+            _ => None,
+        };
+        let query_active = self.front_is_query();
+        v_flex()
+            .size_full()
+            .min_w_0()
+            .child(self.render_tab_bar(cx))
+            .when(query_active, |d| {
+                d.child(self.render_toolbar(cx))
+                    .children(self.render_conn_banner(cx))
+            })
+            .child(
+                // Drag the divider; Ctrl+J hides the output panel.
+                // Its own id while the panel is hidden:
+                // the split's remembered sizes go, and
+                // showing the panel lays it out afresh.
+                // Kept, they pushed the panel past the
+                // window's bottom edge.
+                v_resizable(if self.output_shown() {
+                    "editor-split"
+                } else {
+                    "editor-solo"
+                })
+                .on_resize({
+                    let ws = cx.entity().downgrade();
+                    move |state, _, cx| {
+                        let last = state
+                            .read(cx)
+                            .sizes()
+                            .last()
+                            .copied();
+                        if let Some(h) = last
+                            .map(f32::from)
+                            .filter(|h| *h > 0.)
+                        {
+                            let _ = ws.update(
+                                cx,
+                                |this, cx| {
+                                    this.panel_resized(
+                                        None,
+                                        Some(h),
+                                        cx,
+                                    )
+                                },
+                            );
+                        }
+                    }
+                })
+                .child(
+                    resizable_panel()
+                        .child(match &active_terminal {
+                        Some(t) => {
+                            t.clone().into_any_element()
+                        }
+                        None if !query_active => self
+                            .render_no_tabs(cx)
+                            .into_any_element(),
+                        None => v_flex()
+                            .size_full()
+                            .child(
+                                div()
+                                    .debug_selector(|| {
+                                        "editor".into()
+                                    })
+                                    .flex_1()
+                                    .min_h_0()
+                                    .child(
+                                        Editor::new(
+                                            &self
+                                                .doc
+                                                .editor,
+                                        )
+                                        .h_full()
+                                        .bordered(false).on_paste(self.paste_guard(cx)),
+                                    ),
+                            )
+                            .into_any_element(),
+                    }),
+                )
+                .child(
+                    resizable_panel()
+                        .visible(self.output_shown())
+                        .size(px(self.output_fit(window)))
+                        .size_range(px(120.)..px(900.))
+                        .fixed()
+                        .child(self.render_output(cx)),
+                ),
+            )
+        .into_any_element()
+    }
+
     fn frame_sheet(&self, content: impl IntoElement) -> impl IntoElement {
         // min_w_0 at every level: a wide child (many tabs) scrolls inside
         // instead of pushing the sheet past the window.
@@ -9944,12 +10305,8 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::startup::first_frame();
-        let active_terminal: Option<AnyView> = match self.tabs.get(self.active_tab) {
-            Some(MainTab::Terminal(t)) => Some(t.clone().into()),
-            Some(MainTab::Macro(m)) => Some(m.clone().into()),
-            _ => None,
-        };
-        let query_active = self.front_is_query();
+        self.settle_split();
+        let panes = self.render_panes(window, cx);
         v_flex()
             .size_full()
             .key_context("Workspace")
@@ -9958,6 +10315,7 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::preview_affected_rows))
             .on_action(cx.listener(Self::format_sql))
             .on_action(cx.listener(Self::explain))
+            .on_action(cx.listener(Self::split_right))
             .on_action(cx.listener(Self::focus_side_find))
             .on_action(cx.listener(Self::run_script))
             .on_action(cx.listener(Self::cancel_query))
@@ -10045,91 +10403,7 @@ impl Render for Workspace {
                                     resizable_panel().child(
                                         self.frame_sheet(
                                             self.with_details(
-                                                v_flex()
-                                                    .size_full()
-                                                    .min_w_0()
-                                                    .child(self.render_tab_bar(cx))
-                                                    .when(query_active, |d| {
-                                                        d.child(self.render_toolbar(cx))
-                                                            .children(self.render_conn_banner(cx))
-                                                    })
-                                                    .child(
-                                                        // Drag the divider; Ctrl+J hides the output panel.
-                                                        // Its own id while the panel is hidden:
-                                                        // the split's remembered sizes go, and
-                                                        // showing the panel lays it out afresh.
-                                                        // Kept, they pushed the panel past the
-                                                        // window's bottom edge.
-                                                        v_resizable(if self.output_shown() {
-                                                            "editor-split"
-                                                        } else {
-                                                            "editor-solo"
-                                                        })
-                                                        .on_resize({
-                                                            let ws = cx.entity().downgrade();
-                                                            move |state, _, cx| {
-                                                                let last = state
-                                                                    .read(cx)
-                                                                    .sizes()
-                                                                    .last()
-                                                                    .copied();
-                                                                if let Some(h) = last
-                                                                    .map(f32::from)
-                                                                    .filter(|h| *h > 0.)
-                                                                {
-                                                                    let _ = ws.update(
-                                                                        cx,
-                                                                        |this, cx| {
-                                                                            this.panel_resized(
-                                                                                None,
-                                                                                Some(h),
-                                                                                cx,
-                                                                            )
-                                                                        },
-                                                                    );
-                                                                }
-                                                            }
-                                                        })
-                                                        .child(
-                                                            resizable_panel()
-                                                                .child(match &active_terminal {
-                                                                Some(t) => {
-                                                                    t.clone().into_any_element()
-                                                                }
-                                                                None if !query_active => self
-                                                                    .render_no_tabs(cx)
-                                                                    .into_any_element(),
-                                                                None => v_flex()
-                                                                    .size_full()
-                                                                    .child(
-                                                                        div()
-                                                                            .debug_selector(|| {
-                                                                                "editor".into()
-                                                                            })
-                                                                            .flex_1()
-                                                                            .min_h_0()
-                                                                            .child(
-                                                                                Editor::new(
-                                                                                    &self
-                                                                                        .doc
-                                                                                        .editor,
-                                                                                )
-                                                                                .h_full()
-                                                                                .bordered(false).on_paste(self.paste_guard(cx)),
-                                                                            ),
-                                                                    )
-                                                                    .into_any_element(),
-                                                            }),
-                                                        )
-                                                        .child(
-                                                            resizable_panel()
-                                                                .visible(self.output_shown())
-                                                                .size(px(self.output_fit(window)))
-                                                                .size_range(px(120.)..px(900.))
-                                                                .fixed()
-                                                                .child(self.render_output(cx)),
-                                                        ),
-                                                    ),
+                                                panes,
                                                 cx,
                                             ),
                                         ),

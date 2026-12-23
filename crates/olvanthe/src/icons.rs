@@ -47,6 +47,7 @@ icons! {
     run_script => "list-video",
     format => "text-align-start",
     explain => "list-tree",
+    split_right => "columns-2",
     stop => "square",
     commit => "check",
     rollback => "undo-2",
