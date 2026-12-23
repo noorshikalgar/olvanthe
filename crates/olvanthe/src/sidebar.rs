@@ -527,6 +527,59 @@ impl Workspace {
         self.open_query_tab(conn, &sql, window, cx);
     }
 
+    /// The statements that create a table or view (DB-4), read from the
+    /// server in the background: into a new SQL tab, or to the clipboard.
+    pub(crate) fn table_ddl(
+        &mut self,
+        t: TableRef,
+        copy: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ConnState::Connected { session, .. } = &self.doc.conn else {
+            self.info(Level::Warning, "Not connected: connect to read the DDL.");
+            cx.notify();
+            return;
+        };
+        let session = session.clone();
+        let doc_id = self.doc.id();
+        let conn = self.doc.active;
+        let name = t.name.clone();
+        let pending = crate::io::spawn(async move {
+            let mut s = session.lock().await;
+            s.table_ddl(&t).await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let executor = cx.background_executor().clone();
+            let ddl: Result<String, String> = match pending.wait(&executor).await {
+                Ok(Ok(d)) => Ok(d),
+                Ok(Err(e)) => Err(e.message),
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = this.update_in(cx, |this, window, cx| match ddl {
+                Ok(ddl) if copy => {
+                    cx.write_to_clipboard(ClipboardItem::new_string(ddl));
+                    this.in_doc(doc_id, |this| {
+                        this.info(Level::Info, format!("Copied the DDL of {name}"));
+                    });
+                    cx.notify();
+                }
+                Ok(ddl) => {
+                    this.open_query_tab(conn, &format!("{ddl}\n"), window, cx);
+                    this.doc.title = format!("{name} DDL");
+                    cx.notify();
+                }
+                Err(e) => {
+                    this.in_doc(doc_id, |this| {
+                        this.info(Level::Error, format!("Could not read the DDL of {name}: {e}"));
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// The first 100 rows of a table: SQL Server says `TOP`, the rest `LIMIT`.
     fn first_rows_sql(&self, t: &TableRef, gap: &str) -> String {
         let name = self.qualified_name(t);
@@ -569,6 +622,12 @@ impl Workspace {
                     let _ = ws.update(cx, |this, cx| this.generate(t.clone(), kind, window, cx));
                 }
             };
+            let ddl = {
+                let (ws, t) = (ws.clone(), t.clone());
+                move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    let _ = ws.update(cx, |this, cx| this.table_ddl(t.clone(), false, window, cx));
+                }
+            };
             let (g1, g2, g3, g4) = (
                 gen(Generate::Select),
                 gen(Generate::Insert),
@@ -596,7 +655,10 @@ impl Workspace {
                 cx,
                 move |m, _, cx| {
                     let m = crate::menu_state::track_menu(m, cx).min_w(px(super::MENU_MIN_W));
-                    let m = m.item(PopupMenuItem::new("SELECT").on_click(g1.clone()));
+                    let m = m
+                        .item(PopupMenuItem::new("DDL (CREATE)").on_click(ddl.clone()))
+                        .separator()
+                        .item(PopupMenuItem::new("SELECT").on_click(g1.clone()));
                     if is_view {
                         return m;
                     }
@@ -609,6 +671,9 @@ impl Workspace {
             .item(item("Copy name", icons::copy(), |this, t, _, cx| {
                 let name = this.qualified_name(t);
                 this.copy_text(name, cx)
+            }))
+            .item(item("Copy DDL", icons::copy(), |this, t, w, cx| {
+                this.table_ddl(t.clone(), true, w, cx)
             }))
             .item(item("Refresh", icons::reconnect(), |this, _, w, cx| {
                 this.refresh_tables(w, cx)

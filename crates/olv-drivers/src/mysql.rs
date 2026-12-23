@@ -501,6 +501,24 @@ impl Session for MySqlSession {
             .collect())
     }
 
+    async fn table_ddl(&mut self, table: &TableRef) -> Result<String, DriverError> {
+        // The server's own text: SHOW CREATE, column 2.
+        let q = |n: &str| olv_sql::quote_ident(n, olv_sql::QuoteStyle::Backtick);
+        let name = match &table.schema {
+            Some(s) => format!("{}.{}", q(s), q(&table.name)),
+            None => q(&table.name),
+        };
+        let what = match table.kind {
+            TableKind::View => "VIEW",
+            TableKind::Table => "TABLE",
+        };
+        let rows = self.rows(&format!("SHOW CREATE {what} {name}")).await?;
+        match rows.into_iter().next().and_then(|r| r.into_iter().nth(1)) {
+            Some(text) if !text.is_empty() => Ok(join_statements([text])),
+            _ => Err(DriverError::query(format!("{} was not found.", table.name))),
+        }
+    }
+
     async fn describe_table(&mut self, table: &TableRef) -> Result<TableDetail, DriverError> {
         let schema = match &table.schema {
             Some(s) => s.clone(),
@@ -1539,6 +1557,19 @@ mod tests {
         rw.execute(&format!("drop table {table}"), &mut CollectSink::default())
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn mysql_ddl_round_trips() {
+        if let Some((cfg, pass)) = config("OLV_TEST_MYSQL") {
+            let mut s = MySqlSession::connect(&cfg, pass.as_deref()).await.unwrap();
+            s.execute("create database if not exists olv_lab", &mut CollectSink::default())
+                .await
+                .unwrap();
+            s.use_namespace("olv_lab").await.unwrap();
+            let (_, [parent, ..]) = crate::ddl_check::check(&mut s, None, "varchar").await;
+            assert!(parent.starts_with("CREATE TABLE `olv_dp_"), "{parent}");
+        }
     }
 
     #[tokio::test]

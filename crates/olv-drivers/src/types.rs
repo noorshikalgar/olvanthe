@@ -346,6 +346,15 @@ pub trait Session: Send {
     /// Columns, keys and indexes of one table, when the tree opens it.
     async fn describe_table(&mut self, table: &TableRef) -> Result<TableDetail, DriverError>;
 
+    /// The statements that create one table or view, ready to run: the
+    /// server's own text where it has one, else built from the catalogs.
+    /// Each ends with `;`; statements are apart by a blank line. Foreign
+    /// keys come last, so tables that point at each other still load.
+    async fn table_ddl(&mut self, table: &TableRef) -> Result<String, DriverError> {
+        let _ = table;
+        Err(DriverError::query("This database cannot show a table's DDL."))
+    }
+
     /// Every column of every table and view, in table then column order.
     async fn list_columns(&mut self) -> Result<Vec<ColumnRef>, DriverError>;
 
@@ -403,6 +412,18 @@ pub trait Session: Send {
             "This database has no schemas to switch.",
         ))
     }
+}
+
+/// Statements as one script: each ends with `;`, a blank line between.
+pub fn join_statements(parts: impl IntoIterator<Item = String>) -> String {
+    parts
+        .into_iter()
+        .map(|p| {
+            let p = p.trim().trim_end_matches(';').trim_end().to_string();
+            format!("{p};")
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 #[cfg(test)]

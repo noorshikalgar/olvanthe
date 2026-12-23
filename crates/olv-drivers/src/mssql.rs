@@ -492,6 +492,201 @@ impl Session for MsSqlSession {
             .collect())
     }
 
+    async fn table_ddl(&mut self, table: &TableRef) -> Result<String, DriverError> {
+        // Views: the server keeps the text. Tables: built from sys.* (never
+        // INFORMATION_SCHEMA), the way SSMS scripts them, without GO.
+        let schema = table.schema.clone().unwrap_or_else(|| "dbo".into());
+        let p = [schema.as_str(), table.name.as_str()];
+        let object = "object_id(quotename(@P1) + '.' + quotename(@P2))";
+        let cell = |r: &Vec<Option<String>>, i: usize| r.get(i).cloned().flatten().unwrap_or_default();
+
+        let head = self
+            .rows(
+                &format!(
+                    "select rtrim(o.type), quotename(s.name) + '.' + quotename(o.name), \
+                       object_definition(o.object_id) \
+                     from sys.objects o join sys.schemas s on s.schema_id = o.schema_id \
+                     where o.object_id = {object}"
+                ),
+                &p,
+            )
+            .await?;
+        let Some(h) = head.first() else {
+            return Err(DriverError::query(format!("{} was not found.", table.name)));
+        };
+        let qname = cell(h, 1);
+        if cell(h, 0) == "V" {
+            return match h.get(2).cloned().flatten() {
+                Some(def) => Ok(crate::types::join_statements([def])),
+                None => Err(DriverError::query(format!(
+                    "{} is encrypted: the server will not show its text.",
+                    table.name
+                ))),
+            };
+        }
+
+        let cols = self
+            .rows(
+                &format!(
+                    "select quotename(c.name), {TYPE_TEXT}, cast(c.is_nullable as int), \
+                       cast(c.is_identity as int), cast(ic.seed_value as nvarchar(40)), \
+                       cast(ic.increment_value as nvarchar(40)), \
+                       cast(c.is_computed as int), cc.definition, cast(cc.is_persisted as int), \
+                       quotename(dc.name), dc.definition, \
+                       case when c.collation_name <> \
+                         cast(databasepropertyex(db_name(), 'Collation') as nvarchar(128)) \
+                         then c.collation_name end \
+                     from sys.columns c \
+                     left join sys.identity_columns ic \
+                       on ic.object_id = c.object_id and ic.column_id = c.column_id \
+                     left join sys.computed_columns cc \
+                       on cc.object_id = c.object_id and cc.column_id = c.column_id \
+                     left join sys.default_constraints dc on dc.object_id = c.default_object_id \
+                     where c.object_id = {object} order by c.column_id"
+                ),
+                &p,
+            )
+            .await?;
+        let mut lines: Vec<String> = cols
+            .iter()
+            .map(|r| {
+                let name = cell(r, 0);
+                if cell(r, 6) == "1" {
+                    let persisted = if cell(r, 8) == "1" { " PERSISTED" } else { "" };
+                    return format!("    {name} AS {}{persisted}", cell(r, 7));
+                }
+                let mut l = format!("    {name} {}", cell(r, 1));
+                if let Some(c) = r.get(11).cloned().flatten() {
+                    l += &format!(" COLLATE {c}");
+                }
+                if cell(r, 3) == "1" {
+                    l += &format!(" IDENTITY({},{})", cell(r, 4), cell(r, 5));
+                }
+                l += if cell(r, 2) == "1" { " NULL" } else { " NOT NULL" };
+                if let Some(def) = r.get(10).cloned().flatten() {
+                    l += &format!(" CONSTRAINT {} DEFAULT {def}", cell(r, 9));
+                }
+                l
+            })
+            .collect();
+
+        let agg = |cols: &str, filter: &str| {
+            format!(
+                "(select string_agg(quotename(col_name(ic.object_id, ic.column_id)) \
+                   + case when ic.is_descending_key = 1 then ' DESC' else '' end, ', ') \
+                   within group (order by {cols}) \
+                 from sys.index_columns ic \
+                 where ic.object_id = i.object_id and ic.index_id = i.index_id and {filter})"
+            )
+        };
+        let keys = self
+            .rows(
+                &format!(
+                    "select quotename(k.name), rtrim(k.type), i.type_desc, {} \
+                     from sys.key_constraints k \
+                     join sys.indexes i on i.object_id = k.parent_object_id \
+                       and i.index_id = k.unique_index_id \
+                     where k.parent_object_id = {object} \
+                     order by case k.type when 'PK' then 0 else 1 end, k.name",
+                    agg("ic.key_ordinal", "ic.key_ordinal > 0")
+                ),
+                &p,
+            )
+            .await?;
+        for r in &keys {
+            let what = if cell(r, 1) == "PK" { "PRIMARY KEY" } else { "UNIQUE" };
+            lines.push(format!(
+                "    CONSTRAINT {} {what} {} ({})",
+                cell(r, 0),
+                cell(r, 2),
+                cell(r, 3)
+            ));
+        }
+        for r in self
+            .rows(
+                &format!(
+                    "select quotename(name), definition from sys.check_constraints \
+                     where parent_object_id = {object} order by name"
+                ),
+                &p,
+            )
+            .await?
+        {
+            lines.push(format!("    CONSTRAINT {} CHECK {}", cell(&r, 0), cell(&r, 1)));
+        }
+        let mut out = vec![format!("CREATE TABLE {qname} (\n{}\n)", lines.join(",\n"))];
+
+        for r in self
+            .rows(
+                &format!(
+                    "select quotename(i.name), cast(i.is_unique as int), i.type_desc, {}, {}, \
+                       i.filter_definition \
+                     from sys.indexes i \
+                     where i.object_id = {object} and i.is_primary_key = 0 \
+                       and i.is_unique_constraint = 0 and i.type > 0 \
+                     order by i.name",
+                    agg("ic.key_ordinal", "ic.key_ordinal > 0 and ic.is_included_column = 0"),
+                    agg("ic.index_column_id", "ic.is_included_column = 1")
+                ),
+                &p,
+            )
+            .await?
+        {
+            let unique = if cell(&r, 1) == "1" { "UNIQUE " } else { "" };
+            let mut l = format!("CREATE {unique}{} INDEX {} ON {qname}", cell(&r, 2), cell(&r, 0));
+            let (k, inc) = (cell(&r, 3), cell(&r, 4));
+            if !k.is_empty() {
+                l += &format!(" ({k})");
+            }
+            if !inc.is_empty() {
+                l += &format!(" INCLUDE ({inc})");
+            }
+            if let Some(f) = r.get(5).cloned().flatten() {
+                l += &format!(" WHERE {f}");
+            }
+            out.push(l);
+        }
+
+        // Foreign keys last: tables that point at each other still load.
+        for r in self
+            .rows(
+                &format!(
+                    "select quotename(f.name), \
+                       string_agg(quotename(col_name(fc.parent_object_id, fc.parent_column_id)), ', ') \
+                         within group (order by fc.constraint_column_id), \
+                       quotename(object_schema_name(f.referenced_object_id)) + '.' \
+                         + quotename(object_name(f.referenced_object_id)), \
+                       string_agg(quotename(col_name(fc.referenced_object_id, fc.referenced_column_id)), ', ') \
+                         within group (order by fc.constraint_column_id), \
+                       f.delete_referential_action_desc, f.update_referential_action_desc \
+                     from sys.foreign_keys f \
+                     join sys.foreign_key_columns fc on fc.constraint_object_id = f.object_id \
+                     where f.parent_object_id = {object} \
+                     group by f.name, f.referenced_object_id, \
+                       f.delete_referential_action_desc, f.update_referential_action_desc \
+                     order by f.name"
+                ),
+                &p,
+            )
+            .await?
+        {
+            let mut l = format!(
+                "ALTER TABLE {qname} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {} ({})",
+                cell(&r, 0),
+                cell(&r, 1),
+                cell(&r, 2),
+                cell(&r, 3)
+            );
+            for (on, act) in [("DELETE", cell(&r, 4)), ("UPDATE", cell(&r, 5))] {
+                if !act.is_empty() && act != "NO_ACTION" {
+                    l += &format!(" ON {on} {}", act.replace('_', " "));
+                }
+            }
+            out.push(l);
+        }
+        Ok(crate::types::join_statements(out))
+    }
+
     async fn describe_table(&mut self, table: &TableRef) -> Result<TableDetail, DriverError> {
         let schema = table.schema.clone().unwrap_or_else(|| "dbo".into());
         let p = [schema.as_str(), table.name.as_str()];
@@ -1138,6 +1333,18 @@ fn hms(ns: u64, scale: u8) -> String {
     out
 }
 
+/// A column's type as it is written in a CREATE TABLE, from sys.columns `c`.
+const TYPE_TEXT: &str = "type_name(c.user_type_id) + case \
+     when type_name(c.user_type_id) in ('varchar', 'char', 'varbinary', 'binary') \
+       then '(' + case when c.max_length = -1 then 'max' else cast(c.max_length as varchar) end + ')' \
+     when type_name(c.user_type_id) in ('nvarchar', 'nchar') \
+       then '(' + case when c.max_length = -1 then 'max' else cast(c.max_length / 2 as varchar) end + ')' \
+     when type_name(c.user_type_id) in ('decimal', 'numeric') \
+       then '(' + cast(c.precision as varchar) + ',' + cast(c.scale as varchar) + ')' \
+     when type_name(c.user_type_id) in ('datetime2', 'time', 'datetimeoffset') \
+       then '(' + cast(c.scale as varchar) + ')' \
+     else '' end";
+
 #[cfg(test)]
 mod tests {
     //! Live tests run when `OLV_TEST_MSSQL` is set, e.g.
@@ -1572,6 +1779,16 @@ mod tests {
             .unwrap();
         assert_eq!(sum.rows_affected, Some(3));
         assert!(!sum.more);
+    }
+
+    #[tokio::test]
+    async fn ddl_round_trips() {
+        let Some(mut s) = session().await else { return };
+        one(&mut s, "if db_id('olv_lab') is null create database olv_lab").await;
+        s.use_namespace("olv_lab").await.unwrap();
+        let (_, [parent, child, _]) = crate::ddl_check::check(&mut s, Some("dbo"), "varchar").await;
+        assert!(parent.contains("PRIMARY KEY CLUSTERED ([a], [b])"), "{parent}");
+        assert!(child.contains("FOREIGN KEY ([a], [b]) REFERENCES [dbo].[olv_dp_"), "{child}");
     }
 
     #[tokio::test]

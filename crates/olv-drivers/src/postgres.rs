@@ -680,6 +680,186 @@ impl Session for PgSession {
             .collect())
     }
 
+    async fn table_ddl(&mut self, table: &TableRef) -> Result<String, DriverError> {
+        // Built from pg_catalog (never information_schema): what pg_dump
+        // would write for this one table, without owners and grants.
+        let schema = table.schema.clone().unwrap_or_else(|| "public".into());
+        let params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&schema, &table.name];
+        const REL: &str = "with rel as (select c.oid from pg_class c \
+             join pg_namespace n on n.oid = c.relnamespace \
+             where n.nspname = $1 and c.relname = $2) ";
+        let q = |sql: String| {
+            let client = &self.client;
+            async move { client.query(&sql, &params).await.map_err(|e| map_err(&e)) }
+        };
+
+        let head = q(format!(
+            "{REL}select c.relkind::text, \
+               quote_ident(n.nspname) || '.' || quote_ident(c.relname), \
+               pg_get_partkeydef(c.oid), \
+               case when c.relkind in ('v', 'm') then pg_get_viewdef(c.oid, true) end, \
+               c.relispartition, pg_get_expr(c.relpartbound, c.oid), \
+               (select quote_ident(pn.nspname) || '.' || quote_ident(p.relname) \
+                  from pg_inherits i join pg_class p on p.oid = i.inhparent \
+                  join pg_namespace pn on pn.oid = p.relnamespace \
+                  where i.inhrelid = c.oid limit 1), \
+               quote_literal(obj_description(c.oid, 'pg_class')) \
+             from pg_class c join pg_namespace n on n.oid = c.relnamespace \
+             where c.oid = (select oid from rel)"
+        ))
+        .await?;
+        let Some(h) = head.first() else {
+            return Err(DriverError::query(format!("{} was not found.", table.name)));
+        };
+        let kind: String = h.get(0);
+        let qname: String = h.get(1);
+        let mut out: Vec<String> = Vec::new();
+
+        match kind.as_str() {
+            "v" => {
+                let def: String = h.get(3);
+                out.push(format!("CREATE OR REPLACE VIEW {qname} AS\n{}", def.trim_end()));
+            }
+            "m" => {
+                let def: String = h.get(3);
+                out.push(format!("CREATE MATERIALIZED VIEW {qname} AS\n{}", def.trim_end()));
+            }
+            _ if h.get::<_, bool>(4) => {
+                let parent: Option<String> = h.get(6);
+                let bound: Option<String> = h.get(5);
+                out.push(format!(
+                    "CREATE TABLE {qname} PARTITION OF {}\n    {}",
+                    parent.unwrap_or_default(),
+                    bound.unwrap_or_default()
+                ));
+            }
+            _ => {
+                let cols = q(format!(
+                    "{REL}select quote_ident(a.attname), format_type(a.atttypid, a.atttypmod), \
+                       a.attnotnull, pg_get_expr(d.adbin, d.adrelid), a.attidentity::text, \
+                       a.attgenerated::text, \
+                       pg_get_serial_sequence(a.attrelid::regclass::text, a.attname) is not null, \
+                       case when a.attcollation <> t.typcollation and a.attcollation <> 0 \
+                         then quote_ident(co.collname) end \
+                     from pg_attribute a \
+                     join pg_type t on t.oid = a.atttypid \
+                     left join pg_attrdef d on d.adrelid = a.attrelid and d.adnum = a.attnum \
+                     left join pg_collation co on co.oid = a.attcollation \
+                     where a.attrelid = (select oid from rel) and a.attnum > 0 \
+                       and not a.attisdropped \
+                     order by a.attnum"
+                ))
+                .await?;
+                let cons = q(format!(
+                    "{REL}select quote_ident(conname), pg_get_constraintdef(oid, true) \
+                     from pg_constraint where conrelid = (select oid from rel) \
+                       and contype in ('p', 'u', 'c', 'x') \
+                     order by case contype when 'p' then 0 when 'u' then 1 \
+                       when 'c' then 2 else 3 end, conname"
+                ))
+                .await?;
+                let mut lines: Vec<String> = cols
+                    .iter()
+                    .map(|r| {
+                        let name: String = r.get(0);
+                        let ty: String = r.get(1);
+                        let not_null: bool = r.get(2);
+                        let default: Option<String> = r.get(3);
+                        let identity: String = r.get(4);
+                        let generated: String = r.get(5);
+                        let owned_seq: bool = r.get(6);
+                        let collate: Option<String> = r.get(7);
+                        // A sequence the column owns and fills: serial.
+                        let serial = identity.is_empty()
+                            && owned_seq
+                            && default.as_deref().is_some_and(|d| d.starts_with("nextval("));
+                        let ty = match (serial, ty.as_str()) {
+                            (true, "integer") => "serial".to_string(),
+                            (true, "bigint") => "bigserial".to_string(),
+                            (true, "smallint") => "smallserial".to_string(),
+                            _ => ty,
+                        };
+                        let serial = serial && ty.ends_with("serial");
+                        let mut l = format!("    {name} {ty}");
+                        if let Some(c) = collate {
+                            l += &format!(" COLLATE {c}");
+                        }
+                        match identity.as_str() {
+                            "a" => l += " GENERATED ALWAYS AS IDENTITY",
+                            "d" => l += " GENERATED BY DEFAULT AS IDENTITY",
+                            _ => {}
+                        }
+                        match (generated.as_str(), default) {
+                            ("s", Some(e)) => l += &format!(" GENERATED ALWAYS AS ({e}) STORED"),
+                            (_, Some(d)) if !serial => l += &format!(" DEFAULT {d}"),
+                            _ => {}
+                        }
+                        if not_null {
+                            l += " NOT NULL";
+                        }
+                        l
+                    })
+                    .collect();
+                for r in &cons {
+                    let name: String = r.get(0);
+                    let def: String = r.get(1);
+                    lines.push(format!("    CONSTRAINT {name} {def}"));
+                }
+                let part: Option<String> = h.get(2);
+                out.push(format!(
+                    "CREATE TABLE {qname} (\n{}\n){}",
+                    lines.join(",\n"),
+                    part.map(|p| format!(" PARTITION BY {p}")).unwrap_or_default()
+                ));
+            }
+        }
+
+        // Indexes that no constraint made.
+        for r in q(format!(
+            "{REL}select pg_get_indexdef(i.indexrelid) from pg_index i \
+               join pg_class ic on ic.oid = i.indexrelid \
+             where i.indrelid = (select oid from rel) \
+               and not exists (select 1 from pg_constraint k where k.conindid = i.indexrelid \
+                 and k.conrelid = i.indrelid and k.contype in ('p', 'u', 'x')) \
+             order by ic.relname"
+        ))
+        .await?
+        {
+            out.push(r.get(0));
+        }
+        if let Some(c) = h.get::<_, Option<String>>(7) {
+            let what = if kind == "v" { "VIEW" } else if kind == "m" { "MATERIALIZED VIEW" } else { "TABLE" };
+            out.push(format!("COMMENT ON {what} {qname} IS {c}"));
+        }
+        for r in q(format!(
+            "{REL}select quote_ident(a.attname), quote_literal(d.description) \
+             from pg_description d join pg_attribute a \
+               on a.attrelid = d.objoid and a.attnum = d.objsubid \
+             where d.objoid = (select oid from rel) and d.classoid = 'pg_class'::regclass \
+               and d.objsubid > 0 \
+             order by a.attnum"
+        ))
+        .await?
+        {
+            let col: String = r.get(0);
+            let c: String = r.get(1);
+            out.push(format!("COMMENT ON COLUMN {qname}.{col} IS {c}"));
+        }
+        // Foreign keys last: tables that point at each other still load.
+        for r in q(format!(
+            "{REL}select quote_ident(conname), pg_get_constraintdef(oid, true) \
+             from pg_constraint where conrelid = (select oid from rel) and contype = 'f' \
+             order by conname"
+        ))
+        .await?
+        {
+            let name: String = r.get(0);
+            let def: String = r.get(1);
+            out.push(format!("ALTER TABLE {qname} ADD CONSTRAINT {name} {def}"));
+        }
+        Ok(join_statements(out))
+    }
+
     async fn describe_table(&mut self, table: &TableRef) -> Result<TableDetail, DriverError> {
         let schema = table.schema.clone().unwrap_or_else(|| "public".into());
         let params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&schema, &table.name];
@@ -1133,6 +1313,46 @@ mod tests {
         c.user = Some(user.into());
         c.database = Some(db.into());
         Some((c, pass))
+    }
+
+    #[tokio::test]
+    async fn ddl_round_trips() {
+        let Some((cfg, pass)) = config() else { return };
+        let mut s = PgSession::connect(&cfg, pass.as_deref()).await.unwrap();
+        let (n, [parent, child, view]) =
+            crate::ddl_check::check(&mut s, Some("public"), "varchar").await;
+        assert!(parent.contains("CONSTRAINT"), "{parent}");
+        assert!(child.contains(&format!("ALTER TABLE public.{} ADD CONSTRAINT", n.child)), "{child}");
+        assert!(view.starts_with(&format!("CREATE OR REPLACE VIEW public.{} AS", n.view)), "{view}");
+        // serial, identity, generated, comments.
+        let t = format!("olv_ds_{}", std::process::id());
+        let _ = s.execute(&format!("drop table if exists {t}"), &mut CollectSink::default()).await;
+        for sql in [
+            format!("create table {t} (id serial primary key, k bigint generated by default as identity, \
+                     g int generated always as (id * 2) stored, \"Odd Name\" text collate \"C\")"),
+            format!("comment on table {t} is 'the ''notes'''"),
+            format!("comment on column {t}.id is 'key'"),
+        ] {
+            s.execute(&sql, &mut CollectSink::default()).await.unwrap();
+        }
+        let r = TableRef { schema: Some("public".into()), name: t.clone(), kind: TableKind::Table };
+        let ddl = s.table_ddl(&r).await.unwrap();
+        for want in [
+            "id serial NOT NULL",
+            "k bigint GENERATED BY DEFAULT AS IDENTITY NOT NULL",
+            "g integer GENERATED ALWAYS AS ((id * 2)) STORED",
+            "\"Odd Name\" text COLLATE \"C\"",
+            "IS 'the ''notes'''",
+            "COMMENT ON COLUMN",
+        ] {
+            assert!(ddl.contains(want), "{want} not in:\n{ddl}");
+        }
+        s.execute(&format!("drop table {t}"), &mut CollectSink::default()).await.unwrap();
+        for stmt in ddl.split(";\n\n") {
+            s.execute(stmt.trim_end_matches(';'), &mut CollectSink::default()).await.unwrap();
+        }
+        assert_eq!(s.table_ddl(&r).await.unwrap(), ddl);
+        s.execute(&format!("drop table {t}"), &mut CollectSink::default()).await.unwrap();
     }
 
     #[tokio::test]

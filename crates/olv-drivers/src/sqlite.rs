@@ -440,6 +440,33 @@ impl Session for SqliteSession {
             .collect())
     }
 
+    async fn table_ddl(&mut self, table: &TableRef) -> Result<String, DriverError> {
+        // SQLite keeps each CREATE as it was typed: the table or view
+        // first, then its indexes and triggers.
+        let master = match table.schema.as_deref() {
+            Some(s) if s != "main" => format!(
+                "{}.sqlite_master",
+                olv_sql::quote_ident(s, olv_sql::QuoteStyle::Double)
+            ),
+            _ => "sqlite_master".into(),
+        };
+        let mut sink = CollectSink::default();
+        self.run(
+            &format!(
+                "select sql from {master} where tbl_name = {} and sql is not null \
+                 order by case type when 'table' then 0 when 'view' then 0 \
+                   when 'index' then 1 else 2 end, name",
+                literal(&table.name)
+            ),
+            &mut sink,
+        )
+        .await?;
+        if sink.rows.is_empty() {
+            return Err(DriverError::query(format!("{} was not found.", table.name)));
+        }
+        Ok(join_statements(sink.rows.iter().map(|r| r[0].to_string())))
+    }
+
     async fn describe_table(&mut self, table: &TableRef) -> Result<TableDetail, DriverError> {
         // Pragma functions take the name as a string literal: quoted, never pasted.
         let name = literal(&table.name);
@@ -608,6 +635,13 @@ fn map_err(e: rusqlite::Error) -> DriverError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn ddl_round_trips() {
+        let mut s = SqliteSession::memory().await.unwrap();
+        let (_, [parent, ..]) = crate::ddl_check::check(&mut s, None, "varchar").await;
+        assert!(parent.starts_with("CREATE TABLE olv_dp_"), "the text as kept:\n{parent}");
+    }
 
     #[tokio::test]
     async fn describes_a_table() {

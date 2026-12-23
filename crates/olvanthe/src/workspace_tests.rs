@@ -7267,3 +7267,47 @@ fn saving_on_prod_shows_the_sql_first(cx: &mut TestAppContext) {
     wait_saved(&mut f);
     assert_eq!(item_names(&f.db), ["prod value", "b", "c"]);
 }
+
+/// DB-4: Generate SQL > DDL opens the table's CREATE in a new tab on the
+/// same database; Copy DDL puts it on the clipboard.
+#[gpui::test]
+fn ddl_opens_in_a_new_tab_and_copies(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let items = olv_drivers::TableRef {
+        schema: None,
+        name: "items".into(),
+        kind: olv_drivers::TableKind::Table,
+    };
+    let before = f.ws.read_with(&f.cx, |w, _| w.tabs.len());
+    let t = items.clone();
+    f.ws.update_in(&mut f.cx, |w, window, cx| w.table_ddl(t, false, window, cx));
+    wait(&mut f, "the DDL tab", |w| w.tabs.len() == before + 1);
+    wait(&mut f, "connected", |w| matches!(w.doc.conn, ConnState::Connected { .. }));
+    f.ws.read_with(&f.cx, |w, cx| {
+        assert_eq!(w.doc.title, "items DDL");
+        let text = w.doc.editor.read(cx).value().to_string();
+        assert!(text.starts_with("CREATE TABLE items (id integer primary key"), "{text}");
+        assert!(text.trim_end().ends_with(';'));
+    });
+    // The DDL runs: drop the table, run the tab, it is back.
+    rusqlite::Connection::open(&f.db).unwrap().execute("drop table items", []).unwrap();
+    f.cx.simulate_keystrokes("ctrl-1 ctrl-enter");
+    wait(&mut f, "the run", finished);
+    let n: i64 = rusqlite::Connection::open(&f.db)
+        .unwrap()
+        .query_row("select count(*) from sqlite_master where name = 'items'", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 1);
+
+    f.ws.update_in(&mut f.cx, |w, window, cx| w.table_ddl(items, true, window, cx));
+    wait(&mut f, "copied", |w| w.doc.messages.iter().any(|m| m.text == "Copied the DDL of items"));
+    let clip = f.cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+    assert!(clip.starts_with("CREATE TABLE items"), "{clip}");
+
+    // A table that is gone says so.
+    let gone = olv_drivers::TableRef { schema: None, name: "nope".into(), kind: olv_drivers::TableKind::Table };
+    f.ws.update_in(&mut f.cx, |w, window, cx| w.table_ddl(gone, true, window, cx));
+    wait(&mut f, "the error", |w| {
+        w.doc.messages.iter().any(|m| m.text.starts_with("Could not read the DDL of nope"))
+    });
+}

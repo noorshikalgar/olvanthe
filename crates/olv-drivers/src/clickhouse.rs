@@ -662,6 +662,23 @@ impl Session for ChSession {
             .collect())
     }
 
+    async fn table_ddl(&mut self, table: &TableRef) -> Result<String, DriverError> {
+        let db = table
+            .schema
+            .clone()
+            .unwrap_or_else(|| self.database.clone());
+        let rows = self
+            .catalog(
+                &format!("SHOW CREATE TABLE {}.{}", quote(&db), quote(&table.name)),
+                &[],
+            )
+            .await?;
+        match rows.into_iter().next().and_then(|r| r.into_iter().next().flatten()) {
+            Some(text) if !text.is_empty() => Ok(crate::types::join_statements([text])),
+            _ => Err(DriverError::query(format!("{} was not found.", table.name))),
+        }
+    }
+
     async fn describe_table(&mut self, table: &TableRef) -> Result<TableDetail, DriverError> {
         let db = table
             .schema
@@ -1702,6 +1719,33 @@ mod tests {
             .unwrap();
         assert_eq!(sum.rows_affected, Some(2));
         run(&mut s, "drop table olv_writes").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ddl_round_trips() {
+        let Some(mut s) = session().await else { return };
+        let t = format!("olv_dd_{}", std::process::id());
+        let _ = run(&mut s, &format!("DROP TABLE IF EXISTS {t}")).await;
+        run(
+            &mut s,
+            &format!(
+                "CREATE TABLE {t} (id UInt64, note String DEFAULT 'it''s', at DateTime) \
+                 ENGINE = MergeTree ORDER BY id"
+            ),
+        )
+        .await
+        .unwrap();
+        let r = TableRef { schema: None, name: t.clone(), kind: TableKind::Table };
+        let ddl = s.table_ddl(&r).await.unwrap();
+        assert!(ddl.contains("ENGINE = MergeTree"), "{ddl}");
+        assert!(ddl.contains('\n'), "real line breaks, not \\n:\n{ddl}");
+        run(&mut s, &format!("DROP TABLE {t}")).await.unwrap();
+        run(&mut s, ddl.trim_end_matches(';')).await.unwrap();
+        assert_eq!(s.table_ddl(&r).await.unwrap(), ddl);
+        run(&mut s, &format!("DROP TABLE {t}")).await.unwrap();
+        if std::env::var("OLV_SHOW_DDL").is_ok() {
+            eprintln!("{ddl}");
+        }
     }
 
     #[tokio::test]
