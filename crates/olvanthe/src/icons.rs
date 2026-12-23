@@ -90,6 +90,8 @@ icons! {
     sqlite_file => "hard-drive",
     edit => "pencil",
     delete => "trash",
+    set_null => "circle-slash",
+    keep_row => "undo-2",
     arrow_right => "arrow-right",
     workspace => "layers",
     ok_check => "check",

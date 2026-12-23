@@ -212,6 +212,8 @@ pub(crate) enum ConfirmAction {
     DeleteWorkspace(String),
     /// Point this tab at a Prod connection: asked once, Enter keeps it as is.
     SwitchToProd(Uuid),
+    /// Save the grid's edits; the message is the SQL.
+    SaveEdits,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -293,6 +295,10 @@ pub(crate) struct Doc {
     shown_result: usize,
     /// The read statement behind the grid, which Export runs again.
     result_sql: Option<String>,
+    /// Why this result cannot be edited in the grid (footer), if it cannot.
+    edit_note: Option<String>,
+    /// Grid edits are being saved.
+    saving: bool,
     /// The SELECT that Preview (Alt+Enter) ran; the results header says so
     /// while it is the result shown.
     preview_sql: Option<String>,
@@ -460,6 +466,8 @@ pub struct Workspace {
     away: HashMap<String, workspaces_ui::Away>,
     /// The right-click menu on a grid cell, where it opened.
     pub(crate) cell_menu: Option<(Point<Pixels>, Entity<PopupMenu>, Subscription)>,
+    /// The editor open over a grid cell (DB-2).
+    pub(crate) cell_editor: Option<grid_edit_ui::CellEditor>,
     /// Re-reads the memory figure; dropped with this workspace's state, so
     /// a switch never leaves an old reader running.
     _memory_task: Option<Task<()>>,
@@ -1043,6 +1051,7 @@ impl Workspace {
             save_task: None,
             away: HashMap::new(),
             cell_menu: None,
+            cell_editor: None,
             _memory_task: None,
             _subscriptions: Vec::new(),
             side_view: SideView::Connections,
@@ -1261,7 +1270,12 @@ impl Workspace {
                     match ev {
                         TableEvent::DoubleClickedCell(r, c) => {
                             if let Some(c) = data(c) {
-                                this.show_value_at(*r, c, cx)
+                                // An editable result: type into the cell.
+                                if this.can_edit(c, cx) {
+                                    this.open_cell_editor(*r, c, window, cx)
+                                } else {
+                                    this.show_value_at(*r, c, cx)
+                                }
                             }
                         }
                         TableEvent::RightClickedCell(r, c) => {
@@ -1311,6 +1325,8 @@ impl Workspace {
             result_tabs: Vec::new(),
             shown_result: 0,
             result_sql: None,
+            edit_note: None,
+            saving: false,
             sorting: false,
             server_base: None,
             server_sort_name: None,
@@ -2766,6 +2782,19 @@ impl Workspace {
         let at = window.mouse_position();
         let ws = cx.entity().downgrade();
         let table_focus = self.doc.table.focus_handle(cx);
+        // Editing (DB-2): offered when this result can be written back.
+        let (has_edit, editable, deleted) = {
+            let d = self.doc.table.read(cx).delegate();
+            let row = d.data_row(r);
+            match d.edit.as_ref() {
+                Some(e) => (
+                    true,
+                    e.locked(c).is_none(),
+                    row.is_some_and(|row| e.deleted.contains(&row)),
+                ),
+                None => (false, false, false),
+            }
+        };
         let (name, loaded) = {
             let t = self.doc.table.read(cx);
             let res = &t.delegate().result;
@@ -2794,6 +2823,29 @@ impl Workspace {
                         .on_click(move |_, window, cx| {
                             let _ = ws.update(cx, |this, cx| f(this, r, c, window, cx));
                         })
+                };
+                let menu = if has_edit {
+                    let menu = if editable && !deleted {
+                        menu.item(item("Edit value".into(), icons::edit(), |this, r, c, w, cx| {
+                            this.open_cell_editor(r, c, w, cx)
+                        }))
+                        .item(item("Set NULL".into(), icons::set_null(), |this, r, c, w, cx| {
+                            this.set_cell_null(r, c, w, cx)
+                        }))
+                    } else {
+                        menu
+                    };
+                    menu.item(item(
+                        if deleted { "Keep row".into() } else { "Delete row".into() },
+                        if deleted { icons::keep_row() } else { icons::delete() },
+                        |this, r, _, _, cx| this.toggle_delete_row(r, cx),
+                    ))
+                    .item(item("Add row".into(), icons::plus(), |this, _, _, w, cx| {
+                        this.add_grid_row(w, cx)
+                    }))
+                    .separator()
+                } else {
+                    menu
                 };
                 menu.item(
                     item("Copy value".into(), icons::copy(), |this, _, _, w, cx| {
@@ -3967,6 +4019,21 @@ impl Workspace {
             );
             return;
         }
+        // A new result replaces the grid: edits waiting to be saved would
+        // be lost without a word.
+        let unsaved = self.pending_edits(cx);
+        if unsaved > 0 {
+            self.info(
+                Level::Warning,
+                format!(
+                    "{unsaved} grid change{} not saved yet: Save or Discard them first.",
+                    if unsaved == 1 { " is" } else { "s are" }
+                ),
+            );
+            cx.notify();
+            return;
+        }
+        self.doc.edit_note = None;
         self.doc.lost_run = None;
         let ConnState::Connected { session, .. } = &self.doc.conn else {
             self.info(
@@ -4215,6 +4282,7 @@ impl Workspace {
                         self.remember(&sql, Ok(&summary));
                         if !wrote {
                             self.doc.result_sql = Some(sql.clone());
+                            self.check_editable(sql.clone(), window, cx);
                         }
                         self.doc.more = summary.more;
                         if summary.more {
@@ -5391,6 +5459,7 @@ impl Workspace {
             ConfirmAction::SwitchWorkspace(id) => self.switch_workspace(&id, window, cx),
             ConfirmAction::DeleteWorkspace(id) => self.delete_workspace(&id, window, cx),
             ConfirmAction::SwitchToProd(id) => self.connect(id, window, cx),
+            ConfirmAction::SaveEdits => self.run_save(window, cx),
         }
     }
 
@@ -5450,7 +5519,10 @@ impl Workspace {
 
     fn render_confirm(&self, c: &ConfirmDialog, cx: &mut Context<Self>) -> impl IntoElement {
         dialog_scrim("confirm-scrim").child(
-            dialog_box("confirm-dialog", 440.)
+            dialog_box(
+                "confirm-dialog",
+                if c.action == ConfirmAction::SaveEdits { 620. } else { 440. },
+            )
                 .key_context("ConfirmDialog")
                 .track_focus(&c.focus)
                 .on_action(
@@ -5471,13 +5543,31 @@ impl Workspace {
                     "confirm-close",
                     cx.listener(|this, _, w, cx| this.close_confirm(w, cx)),
                 ))
-                .child(
-                    div()
+                .child(match c.action {
+                    // The statements Save runs, as they will run.
+                    ConfirmAction::SaveEdits => div()
+                        .id("confirm-sql")
+                        .debug_selector(|| "confirm-sql".into())
+                        .m_4()
+                        .p_3()
+                        .max_h(px(300.))
+                        .overflow_y_scroll()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(colors::border())
+                        .bg(colors::bg_base())
+                        .font_family(crate::fonts::mono())
+                        .text_size(px(ts::MONO))
+                        .text_color(colors::text())
+                        .children(c.message.lines().map(|l| div().child(l.to_string())))
+                        .into_any_element(),
+                    _ => div()
                         .p_4()
                         .text_size(px(ts::BODY))
                         .text_color(colors::text_soft())
-                        .child(c.message.clone()),
-                )
+                        .child(c.message.clone())
+                        .into_any_element(),
+                })
                 .child(
                     dialog_footer()
                         .justify_end()
@@ -5496,6 +5586,13 @@ impl Workspace {
                                 .small()
                                 .map(|b| match c.action {
                                     ConfirmAction::SwitchWorkspace(_) => b.primary(),
+                                    ConfirmAction::SaveEdits
+                                        if !self.active_config().is_some_and(|c| {
+                                            c.environment == Environment::Prod
+                                        }) =>
+                                    {
+                                        b.primary()
+                                    }
                                     _ => b.danger(),
                                 })
                                 .label(c.yes)
@@ -8300,7 +8397,10 @@ impl Workspace {
                 let id = *id;
                 let d = self.doc_ref(id).expect("every SQL tab has a Doc");
                 // Work in flight must be finished on purpose, not by a stray click.
-                let why = if d.tx_open {
+                let unsaved = d.table.read(cx).delegate().edit.as_ref().is_some_and(|e| !e.is_clean());
+                let why = if unsaved {
+                    Some("Save or discard its grid changes first.")
+                } else if d.tx_open {
                     Some("Commit or roll back its transaction first.")
                 } else if matches!(d.run, RunState::Running { .. }) {
                     Some("Stop its running query first.")
@@ -8929,6 +9029,11 @@ impl Workspace {
             .on_action(cx.listener(Self::format_sql))
             .on_action(cx.listener(Self::explain))
             .on_action(cx.listener(Self::split_right))
+            .on_action(cx.listener(|this, _: &SaveGridEdits, w, cx| {
+                if this.pending_edits(cx) > 0 {
+                    this.save_edits(w, cx)
+                }
+            }))
             .on_action(cx.listener(Self::focus_side_find))
             .m_2()
             .p_3()
@@ -9501,6 +9606,20 @@ impl Workspace {
         };
         let mut footer = footer;
         footer.extend(self.view_footer(cx));
+        // Whether these rows can be edited here, and if not, why.
+        if matches!(self.doc.run, RunState::Done(_)) {
+            let pending = self.pending_edits(cx) > 0;
+            if pending {
+                // The footer's right side says it.
+            } else if self.doc.table.read(cx).delegate().edit.is_some() {
+                footer.push((
+                    icons::edit(),
+                    "Editable: double-click a cell, right-click for rows".into(),
+                ));
+            } else if let Some(why) = &self.doc.edit_note {
+                footer.push((icons::lock(), format!("Read-only: {why}")));
+            }
+        }
 
         v_flex()
             .size_full()
@@ -9572,7 +9691,10 @@ impl Workspace {
                                 .child(small_text(value))
                         }))
                         // The rows that wait sit beside what acts on them.
-                        .when(fetch_buttons, |d| d.child(self.render_fetch_more(cx))),
+                        .when(fetch_buttons, |d| d.child(self.render_fetch_more(cx)))
+                        // Unsaved grid edits: in the fixed footer, so the grid
+                        // never moves under the mouse when the first edit lands.
+                        .children(self.render_changes_bar(cx)),
                 )
             })
             .into_any_element()
@@ -10316,6 +10438,11 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::format_sql))
             .on_action(cx.listener(Self::explain))
             .on_action(cx.listener(Self::split_right))
+            .on_action(cx.listener(|this, _: &SaveGridEdits, w, cx| {
+                if this.pending_edits(cx) > 0 {
+                    this.save_edits(w, cx)
+                }
+            }))
             .on_action(cx.listener(Self::focus_side_find))
             .on_action(cx.listener(Self::run_script))
             .on_action(cx.listener(Self::cancel_query))
@@ -10435,6 +10562,9 @@ impl Render for Workspace {
             .when_some(self.palette.as_ref(), |d, p| {
                 d.child(self.render_palette(p, window, cx))
             })
+            .when_some(self.cell_editor.as_ref(), |d, ed| {
+                d.child(self.render_cell_editor(ed, cx))
+            })
             .when_some(self.cell_menu.as_ref(), |d, (at, menu, _)| {
                 d.child(
                     deferred(
@@ -10467,6 +10597,9 @@ mod workspaces_ui;
 
 #[path = "macros.rs"]
 mod macros;
+
+#[path = "grid_edit_ui.rs"]
+mod grid_edit_ui;
 use macros::MacroView;
 
 #[cfg(test)]

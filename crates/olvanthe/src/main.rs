@@ -10,6 +10,7 @@ mod conn_url;
 mod demo;
 mod fonts;
 mod grid;
+mod grid_edit;
 mod icons;
 mod io;
 mod memory;

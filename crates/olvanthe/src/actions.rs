@@ -11,6 +11,7 @@ actions!(
         FormatSql,
         ExplainQuery,
         SplitRight,
+        SaveGridEdits,
         FocusSideFind,
         CancelQuery,
         Commit,
@@ -107,6 +108,7 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new("shift-alt-f", FormatSql, ctx),
             KeyBinding::new(m!("e"), ExplainQuery, ctx),
             KeyBinding::new(m!("\\"), SplitRight, ctx),
+            KeyBinding::new(m!("s"), SaveGridEdits, ctx),
             KeyBinding::new(m!("alt-backspace"), Rollback, ctx),
             KeyBinding::new(m!("alt-a"), ToggleCommitMode, ctx),
             KeyBinding::new(m!("b"), ToggleSidePanel, ctx),
@@ -180,6 +182,8 @@ pub fn bind_keys(cx: &mut App) {
         "CommandPalette > Input",
         "Switcher",
         "Switcher > Input",
+        "CellEditor",
+        "CellEditor > Input",
     ] {
         cx.bind_keys([
             KeyBinding::new("up", PaletteUp, Some(ctx)),

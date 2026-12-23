@@ -38,6 +38,8 @@ pub struct ResultDelegate {
     /// The rows shown, in order (row numbers into `result.rows`), while
     /// sorted or filtered; `None` = all, as the server sent them.
     pub view: Option<Arc<Vec<u32>>>,
+    /// Edits waiting to be saved, when this result can be edited (DB-2).
+    pub edit: Option<crate::grid_edit::EditState>,
 }
 
 /// The grid's first column is the row number; data column `c` is grid
@@ -72,6 +74,7 @@ const LOAD_MORE_AT: usize = 60;
 
 impl ResultDelegate {
     pub fn reset(&mut self, columns: Vec<olv_drivers::Column>) {
+        self.edit = None;
         self.result = ResultSet::new(columns);
         self.widths.clear();
         self.has_more = false;
@@ -80,6 +83,7 @@ impl ResultDelegate {
 
     /// Takes the result out (for another result tab), leaving it empty.
     pub fn take(&mut self) -> ResultSet {
+        self.edit = None;
         self.widths.clear();
         self.has_more = false;
         self.clear_view();
@@ -88,6 +92,7 @@ impl ResultDelegate {
 
     /// Shows a finished result again, sized from its first rows.
     pub fn load(&mut self, result: ResultSet) {
+        self.edit = None;
         self.has_more = false;
         self.clear_view();
         self.result = result;
@@ -255,6 +260,16 @@ impl TableDelegate for ResultDelegate {
                 .into_any_element();
         };
         let numeric = self.result.columns.get(col_ix).is_some_and(|c| c.numeric);
+        // Edits waiting to be saved: changed (amber), new row (green),
+        // deleted row (struck through on red).
+        let (changed, added, deleted) = match (&self.edit, self.data_row(row_ix)) {
+            (Some(e), Some(r)) => (
+                e.changed.contains(&(r, col_ix)),
+                e.added.contains(&r),
+                e.deleted.contains(&r),
+            ),
+            _ => (false, false, false),
+        };
         let value = self.value(row_ix, col_ix);
         let is_null = value.is_some_and(Value::is_null);
         let text = value.map(olv_grid::display_text).unwrap_or_default();
@@ -269,8 +284,27 @@ impl TableDelegate for ResultDelegate {
             // Right-aligned numbers keep clear of the next column's text.
             .when(numeric, |d| d.text_right().pr_1())
             .when(is_null, |d| d.italic().text_color(colors::text_muted()))
+            .when(changed && !deleted && !added, |d| d.bg(colors::warn_soft()).text_color(colors::warn()))
+            .when(deleted, |d| d.line_through().text_color(colors::text_muted()))
             .child(text)
             .into_any_element()
+    }
+
+    /// A new row is green, a row marked for deletion red, until Save.
+    fn render_tr(
+        &mut self,
+        row_ix: usize,
+        _: &mut Window,
+        _: &mut Context<TableState<Self>>,
+    ) -> Stateful<Div> {
+        let (added, deleted) = match (&self.edit, self.data_row(row_ix)) {
+            (Some(e), Some(r)) => (e.added.contains(&r), e.deleted.contains(&r)),
+            _ => (false, false),
+        };
+        div()
+            .id(("row", row_ix))
+            .when(added && !deleted, |d| d.bg(colors::ok_soft()))
+            .when(deleted, |d| d.bg(colors::error_soft()))
     }
 
     /// Column names in the UI font, one step quieter than the data.

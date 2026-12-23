@@ -8,10 +8,10 @@
 
 /// A word at nesting depth 0, outside quotes and comments.
 #[derive(Debug)]
-struct Word {
-    lower: String,
-    start: usize,
-    end: usize,
+pub(crate) struct Word {
+    pub(crate) lower: String,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
 }
 
 /// Why no preview could be built.
@@ -336,7 +336,7 @@ fn first_item(s: &str) -> &str {
 }
 
 /// Splits on spaces outside quotes and brackets.
-fn split_spaces(s: &str) -> Vec<&str> {
+pub(crate) fn split_spaces(s: &str) -> Vec<&str> {
     let (mut out, mut start) = (Vec::new(), None::<usize>);
     let mut depth = 0i32;
     let mut quote: Option<char> = None;
@@ -375,7 +375,7 @@ fn mentions(list: &str, r: &str) -> bool {
 }
 
 /// Words at depth 0, outside strings, quoted names and comments.
-fn top_words(sql: &str) -> Vec<Word> {
+pub(crate) fn top_words(sql: &str) -> Vec<Word> {
     let b = sql.as_bytes();
     let mut out = Vec::new();
     let (mut i, mut depth) = (0usize, 0i32);

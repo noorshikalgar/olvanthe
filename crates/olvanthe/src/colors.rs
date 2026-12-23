@@ -105,6 +105,8 @@ tokens! {
     // Text selection and focus: blue where the accent is ink.
     focus       => 0x8AB4FF, 0x2B59C3, 0xE78A53;
     ok_text     => 0x8FD6A8, 0x1A6434, 0x9FCB9F;
+    // Grid edits: a new row (green); changed cells use warn_soft, deleted error_soft.
+    ok_soft     => 0x24382C, 0xE5F3E9, 0x132313;
     warn        => 0xF0C46A, 0x8A5300, 0xFBCB97;
     warn_soft   => 0x3D3420, 0xFDF3E2, 0x2A2116;
     error       => 0xF07A72, 0xB4261A, 0xE0645A;
@@ -294,7 +296,14 @@ mod tests {
             if r < 5.0 {
                 failures.push(format!("{} warn on warn_soft: {r:.2}", name));
             }
-            for (fg, bg) in [("error_text", "prod_tag"), ("warn", "stg_tag"), ("text_soft", "bg_selected")] {
+            for (fg, bg) in [
+                ("error_text", "prod_tag"),
+                ("warn", "stg_tag"),
+                ("text_soft", "bg_selected"),
+                ("text", "ok_soft"),
+                ("text", "warn_soft"),
+                ("text_muted", "error_soft"),
+            ] {
                 let r = contrast(token(fg, theme), token(bg, theme));
                 if r < 5.0 {
                     failures.push(format!("{} {fg} on {bg}: {r:.2}", name));

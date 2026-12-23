@@ -7088,3 +7088,182 @@ fn closing_a_tab_stays_in_its_pane(cx: &mut TestAppContext) {
         assert_eq!(sp.other, first);
     });
 }
+
+// ---- DB-2 grid editing ------------------------------------------------------
+
+fn run_and_wait(f: &mut Fixture, sql: &str) {
+    set_sql(f, sql);
+    f.cx.simulate_keystrokes("ctrl-enter");
+    wait(f, "the run", finished);
+}
+
+fn editable(w: &Workspace, cx: &gpui::App) -> bool {
+    w.doc.table.read(cx).delegate().edit.is_some()
+}
+
+fn wait_editable(f: &mut Fixture) {
+    for _ in 0..500 {
+        f.cx.run_until_parked();
+        if f.ws.read_with(&f.cx, |w, cx| editable(w, cx)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let note = f.ws.read_with(&f.cx, |w, _| w.doc.edit_note.clone());
+    panic!("never editable: {note:?}");
+}
+
+/// Type into cell (`row`, `col`) the way a user does: open the editor, type,
+/// Enter.
+fn type_in_cell(f: &mut Fixture, row: usize, col: usize, text: &str) {
+    f.ws.update_in(&mut f.cx, |w, window, cx| w.open_cell_editor(row, col, window, cx));
+    assert!(on_screen(f, "cell-editor"));
+    f.cx.simulate_keystrokes("ctrl-a backspace");
+    f.cx.simulate_input(text);
+    f.cx.simulate_keystrokes("enter");
+}
+
+fn item_names(db: &std::path::Path) -> Vec<String> {
+    let c = rusqlite::Connection::open(db).unwrap();
+    let mut st = c.prepare("select coalesce(name, '<null>') from items order by id").unwrap();
+    st.query_map([], |r| r.get::<_, String>(0)).unwrap().map(|r| r.unwrap()).collect()
+}
+
+fn wait_saved(f: &mut Fixture) {
+    wait(f, "the save", |w| !w.doc.saving);
+}
+
+/// Fix a value: double-click, type, Enter, Save. The table has it; the grid
+/// shows no pending change after.
+#[gpui::test]
+fn edit_a_cell_and_save(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    run_and_wait(&mut f, "select * from items order by id");
+    wait_editable(&mut f);
+    assert!(on_screen(&mut f, "cell-0-1"));
+    type_in_cell(&mut f, 1, 1, "bee");
+    f.ws.read_with(&f.cx, |w, cx| assert_eq!(w.pending_edits(cx), 1));
+    assert!(on_screen(&mut f, "changes-bar"));
+    assert!(!on_screen(&mut f, "cell-editor"), "Enter closes the editor");
+    // Nothing is written before Save.
+    assert_eq!(item_names(&f.db), ["a", "b", "c"]);
+    click(&mut f, "edits-save");
+    wait_saved(&mut f);
+    assert_eq!(item_names(&f.db), ["a", "bee", "c"]);
+    f.ws.read_with(&f.cx, |w, cx| assert_eq!(w.pending_edits(cx), 0));
+    assert!(!on_screen(&mut f, "changes-bar"));
+}
+
+/// Set NULL is its own button; delete and add rows; Preview SQL shows the
+/// statements and saves from there.
+#[gpui::test]
+fn null_delete_and_add_rows(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    run_and_wait(&mut f, "select * from items order by id");
+    wait_editable(&mut f);
+    f.ws.update_in(&mut f.cx, |w, window, cx| {
+        w.set_cell_null(0, 1, window, cx);
+        w.toggle_delete_row(2, cx);
+        w.add_grid_row(window, cx);
+    });
+    type_in_cell(&mut f, 3, 1, "d");
+    f.ws.read_with(&f.cx, |w, cx| assert_eq!(w.pending_edits(cx), 3));
+    click(&mut f, "edits-preview");
+    let sql = f.ws.read_with(&f.cx, |w, _| w.confirm.as_ref().map(|c| c.message.clone()));
+    let sql = sql.expect("the preview dialog");
+    assert!(sql.contains("DELETE FROM items WHERE id = 3"), "{sql}");
+    assert!(sql.contains("UPDATE items SET name = NULL WHERE id = 1 AND name = 'a'"), "{sql}");
+    assert!(sql.contains("INSERT INTO items (name) VALUES ('d')"), "{sql}");
+    click(&mut f, "confirm-yes");
+    wait_saved(&mut f);
+    assert_eq!(item_names(&f.db), ["<null>", "b", "d"]);
+    assert_eq!(rows(&f), 3, "the deleted row left the grid");
+}
+
+/// Someone else changed the row since it was loaded: nothing is saved,
+/// the edits stay, and Messages says why.
+#[gpui::test]
+fn a_row_changed_meanwhile_saves_nothing(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    run_and_wait(&mut f, "select * from items order by id");
+    wait_editable(&mut f);
+    type_in_cell(&mut f, 0, 1, "mine");
+    type_in_cell(&mut f, 1, 1, "also mine");
+    rusqlite::Connection::open(&f.db)
+        .unwrap()
+        .execute("update items set name = 'theirs' where id = 2", [])
+        .unwrap();
+    click(&mut f, "edits-save");
+    wait_saved(&mut f);
+    assert_eq!(item_names(&f.db), ["a", "theirs", "c"], "rolled back: not even row 1");
+    f.ws.read_with(&f.cx, |w, cx| {
+        assert_eq!(w.pending_edits(cx), 2, "edits kept");
+        assert!(w.doc.messages.iter().any(|m| m.text.contains("someone else")));
+    });
+}
+
+/// Results that cannot be written back say why, and double-click opens the
+/// value viewer as before.
+#[gpui::test]
+fn read_only_results_say_why(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    run_and_wait(&mut f, "select name, count(*) as n from items group by name");
+    f.cx.run_until_parked();
+    f.ws.read_with(&f.cx, |w, cx| {
+        assert!(!editable(w, cx));
+        assert_eq!(w.doc.edit_note.as_deref(), Some("it groups rows"));
+    });
+    run_and_wait(&mut f, "select name from items");
+    for _ in 0..200 {
+        f.cx.run_until_parked();
+        if f.ws.read_with(&f.cx, |w, _| w.doc.edit_note.is_some()) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    f.ws.read_with(&f.cx, |w, _| {
+        assert_eq!(w.doc.edit_note.as_deref(), Some("its key (id) is not in the result"));
+    });
+}
+
+/// A new run with unsaved edits is refused, so the edits are not lost; the
+/// tab will not close either.
+#[gpui::test]
+fn unsaved_edits_are_not_lost(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    run_and_wait(&mut f, "select * from items order by id");
+    wait_editable(&mut f);
+    type_in_cell(&mut f, 0, 1, "x");
+    set_sql(&mut f, "select 1");
+    f.cx.simulate_keystrokes("ctrl-enter");
+    f.cx.run_until_parked();
+    f.ws.read_with(&f.cx, |w, cx| {
+        assert_eq!(w.pending_edits(cx), 1);
+        assert_eq!(rows(&f), 3, "the old result stays");
+        let _ = cx;
+    });
+    f.cx.simulate_keystrokes("ctrl-w");
+    f.ws.read_with(&f.cx, |w, _| assert_eq!(w.tabs.len(), 1, "tab stays"));
+    click(&mut f, "edits-discard");
+    assert_eq!(item_names(&f.db), ["a", "b", "c"]);
+    f.ws.read_with(&f.cx, |w, cx| assert_eq!(w.pending_edits(cx), 0));
+}
+
+/// On Prod, Save (here Ctrl+S) always shows the SQL first, with a red Save.
+#[gpui::test]
+fn saving_on_prod_shows_the_sql_first(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Prod);
+    run_and_wait(&mut f, "select * from items order by id");
+    wait_editable(&mut f);
+    type_in_cell(&mut f, 0, 1, "prod value");
+    f.cx.simulate_keystrokes("ctrl-s");
+    f.ws.read_with(&f.cx, |w, _| {
+        let c = w.confirm.as_ref().expect("asks first");
+        assert!(c.title.contains("on Prod"), "{}", c.title);
+        assert!(c.message.starts_with("UPDATE items SET name = 'prod value'"));
+    });
+    assert_eq!(item_names(&f.db), ["a", "b", "c"], "not saved yet");
+    click(&mut f, "confirm-yes");
+    wait_saved(&mut f);
+    assert_eq!(item_names(&f.db), ["prod value", "b", "c"]);
+}
