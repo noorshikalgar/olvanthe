@@ -183,9 +183,10 @@ pub fn apply_to_theme(theme: &mut Theme) {
     c.table_head_foreground = text_muted().into();
     c.table_hover = bg_selected().into();
     c.table_row_border = border().into();
-    // See-through: the title bar sits on the frame's glow.
+    // The title bar is flat canvas; one hairline closes it off from the
+    // rail, sidebar and tabs below (owner, 2026-12-23).
     c.title_bar = gpui_kit::transparent_black();
-    c.title_bar_border = gpui_kit::transparent_black();
+    c.title_bar_border = border().into();
     // Editor selection: one soft accent block across the lines.
     let focus_now: gpui_kit::Hsla = focus().into();
     c.selection = focus_now.opacity(if is_light() { 0.20 } else { 0.30 });
