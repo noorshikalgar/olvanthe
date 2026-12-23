@@ -370,7 +370,9 @@ pub trait Session: Send {
     /// keys come last, so tables that point at each other still load.
     async fn table_ddl(&mut self, table: &TableRef) -> Result<String, DriverError> {
         let _ = table;
-        Err(DriverError::query("This database cannot show a table's DDL."))
+        Err(DriverError::query(
+            "This database cannot show a table's DDL.",
+        ))
     }
 
     /// Rows and sizes from the server's statistics, for every table it
@@ -386,6 +388,25 @@ pub trait Session: Send {
     /// Foreign keys on other tables that point at `table`.
     async fn referencing(&mut self, table: &TableRef) -> Result<Vec<Incoming>, DriverError> {
         let _ = table;
+        Ok(Vec::new())
+    }
+
+    /// Every table and view with its columns, keys and indexes, for the ER
+    /// diagram (checks and comments left out). The default asks table by
+    /// table; engines with catalogs read it in a few statements.
+    async fn schema_model(&mut self) -> Result<Vec<(TableRef, TableDetail)>, DriverError> {
+        let tables = self.list_tables().await?;
+        let mut out = Vec::with_capacity(tables.len());
+        for t in tables {
+            let d = self.describe_table(&t).await?;
+            out.push((t, d));
+        }
+        Ok(out)
+    }
+
+    /// Which tables each view reads, as (view, table) pairs, for the
+    /// diagram's dashed lines. Empty where the engine does not say.
+    async fn view_reads(&mut self) -> Result<Vec<(TableRef, TableRef)>, DriverError> {
         Ok(Vec::new())
     }
 

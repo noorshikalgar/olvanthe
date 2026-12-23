@@ -112,6 +112,14 @@ icons! {
     index => "hash",
     schema => "folder",
     column => "columns-2",
+    // ER diagram
+    network => "network",
+    fit => "scan",
+    minus => "minus",
+    tidy => "layout-dashboard",
+    index_order => "arrow-down-wide-narrow",
+    move_tables => "move",
+    leave_focus => "locate-off",
 }
 
 #[cfg(test)]

@@ -46,7 +46,11 @@ pub async fn check(s: &mut dyn Session, schema: Option<&str>, text: &str) -> (Na
         child: format!("olv_dc_{n}"),
         view: format!("olv_dv_{n}"),
     };
-    let Names { parent: p, child: c, view: v } = &names;
+    let Names {
+        parent: p,
+        child: c,
+        view: v,
+    } = &names;
     drop_all(s, &names).await;
     run(
         s,
@@ -80,7 +84,11 @@ pub async fn check(s: &mut dyn Session, schema: Option<&str>, text: &str) -> (Na
     ];
     let mut first: Vec<String> = Vec::new();
     for r in &refs {
-        first.push(s.table_ddl(r).await.unwrap_or_else(|e| panic!("{}: {}", r.name, e.message)));
+        first.push(
+            s.table_ddl(r)
+                .await
+                .unwrap_or_else(|e| panic!("{}: {}", r.name, e.message)),
+        );
     }
     // What points at the parent, and the child's statistics.
     let inc = s.referencing(&refs[0]).await.unwrap();
@@ -89,17 +97,32 @@ pub async fn check(s: &mut dyn Session, schema: Option<&str>, text: &str) -> (Na
     assert_eq!(inc[0].key.columns, ["a", "b"]);
     assert_eq!(inc[0].key.ref_columns, ["a", "b"]);
     let stats = s.table_stats(Some(&refs[1])).await.unwrap();
-    assert!(stats.len() <= 1 && stats.iter().all(|(t, _)| t.name == *c), "{stats:?}");
+    assert!(
+        stats.len() <= 1 && stats.iter().all(|(t, _)| t.name == *c),
+        "{stats:?}"
+    );
     let all = s.table_stats(None).await.unwrap();
     assert!(stats.is_empty() || all.iter().any(|(t, _)| t.name == *c));
     if std::env::var("OLV_SHOW_DDL").is_ok() {
         eprintln!("{}", first.join("\n\n"));
     }
     let child = first[1].to_lowercase();
-    assert!(child.contains("references"), "foreign key missing:\n{}", first[1]);
-    assert!(child.contains(&format!("{c}_note")), "index missing:\n{}", first[1]);
+    assert!(
+        child.contains("references"),
+        "foreign key missing:\n{}",
+        first[1]
+    );
+    assert!(
+        child.contains(&format!("{c}_note")),
+        "index missing:\n{}",
+        first[1]
+    );
     assert!(child.contains("qty"), "{}", first[1]);
-    assert!(first[0].contains("it''s"), "default text quoted:\n{}", first[0]);
+    assert!(
+        first[0].contains("it''s"),
+        "default text quoted:\n{}",
+        first[0]
+    );
     assert!(first.iter().all(|d| d.ends_with(';')), "{first:?}");
 
     drop_all(s, &names).await;
@@ -110,10 +133,11 @@ pub async fn check(s: &mut dyn Session, schema: Option<&str>, text: &str) -> (Na
         let after = s.table_ddl(r).await.unwrap();
         assert_eq!(&after, before, "{} changed after a round trip", r.name);
     }
-    let missing = s
-        .table_ddl(&t("olv_no_such_table", TableKind::Table))
-        .await;
+    let missing = s.table_ddl(&t("olv_no_such_table", TableKind::Table)).await;
     assert!(missing.is_err(), "a missing table is an error");
     drop_all(s, &names).await;
-    (names, [first[0].clone(), first[1].clone(), first[2].clone()])
+    (
+        names,
+        [first[0].clone(), first[1].clone(), first[2].clone()],
+    )
 }

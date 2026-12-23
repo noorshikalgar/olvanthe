@@ -459,7 +459,11 @@ impl Session for SqliteSession {
             let key = (r[0].to_string(), r[1].clone());
             if last.as_ref() != Some(&key) {
                 out.push(Incoming {
-                    table: TableRef { schema: None, name: key.0.clone(), kind: TableKind::Table },
+                    table: TableRef {
+                        schema: None,
+                        name: key.0.clone(),
+                        kind: TableKind::Table,
+                    },
                     key: ForeignKey {
                         name: format!("{}_fk{}", key.0, out.len() + 1),
                         columns: Vec::new(),
@@ -473,7 +477,11 @@ impl Session for SqliteSession {
             let k = &mut out.last_mut().expect("pushed above").key;
             k.columns.push(r[2].to_string());
             // A key without the column names points at the primary key.
-            k.ref_columns.push(if r[3].is_null() { String::new() } else { r[3].to_string() });
+            k.ref_columns.push(if r[3].is_null() {
+                String::new()
+            } else {
+                r[3].to_string()
+            });
         }
         Ok(out)
     }
@@ -678,7 +686,10 @@ mod tests {
     async fn ddl_round_trips() {
         let mut s = SqliteSession::memory().await.unwrap();
         let (_, [parent, ..]) = crate::ddl_check::check(&mut s, None, "varchar").await;
-        assert!(parent.starts_with("CREATE TABLE olv_dp_"), "the text as kept:\n{parent}");
+        assert!(
+            parent.starts_with("CREATE TABLE olv_dp_"),
+            "the text as kept:\n{parent}"
+        );
     }
 
     #[tokio::test]

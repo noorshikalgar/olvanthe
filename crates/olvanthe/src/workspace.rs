@@ -424,6 +424,14 @@ pub struct Workspace {
     _details_filter_changes: Subscription,
     /// Pane sections the user folded.
     details_closed: std::collections::HashSet<&'static str>,
+    /// The ER diagram over the window (DB-6), when open.
+    pub(crate) diagram: Option<Entity<diagram_view::DiagramView>>,
+    /// Where the user put tables on each database's diagram, kept while
+    /// the app runs.
+    diagram_moves: std::collections::HashMap<(Uuid, String), std::rc::Rc<std::cell::RefCell<crate::diagram::Moves>>>,
+    /// The diagram's "Move tables" switch, the same for every map (off: a
+    /// drag always moves the map).
+    pub(crate) diagram_can_move: std::rc::Rc<std::cell::Cell<bool>>,
     /// Focus mode: the sidebar folds to the rail and only peeks, floating,
     /// when asked (rail icon or Ctrl+B). `show_side` then means "peeking".
     pub(crate) focus_mode: bool,
@@ -1034,6 +1042,9 @@ impl Workspace {
             details_filter: details_filter.clone(),
             _details_filter_changes: details_filter_changes,
             details_closed: Default::default(),
+            diagram: None,
+            diagram_moves: Default::default(),
+            diagram_can_move: Default::default(),
             focus_mode: false,
             side_before_focus: true,
             peek_focus: cx.focus_handle(),
@@ -10523,7 +10534,8 @@ impl Render for Workspace {
             .font_family(crate::fonts::UI)
             .font_weight(FontWeight(crate::fonts::UI_WEIGHT))
             .child(self.render_title_bar(cx))
-            .child(
+            .when_some(self.diagram.clone(), |d, v| d.child(div().flex_1().min_h_0().child(v)))
+            .when(self.diagram.is_none(), |d| d.child(
                 h_flex()
                     .flex_1()
                     .min_h_0()
@@ -10570,9 +10582,9 @@ impl Render for Workspace {
                                 ),
                         ),
                     ),
-            )
-            .child(self.render_status_bar(cx))
-            .when(self.focus_mode && self.show_side, |d| {
+            ))
+            .when(self.diagram.is_none(), |d| d.child(self.render_status_bar(cx)))
+            .when(self.focus_mode && self.show_side && self.diagram.is_none(), |d| {
                 d.child(self.render_peek(window, cx))
             })
             .when_some(self.form.as_ref(), |d, f| {
@@ -10635,6 +10647,9 @@ mod grid_edit_ui;
 
 #[path = "details_tab.rs"]
 mod details_tab;
+
+#[path = "diagram_view.rs"]
+mod diagram_view;
 use macros::MacroView;
 
 #[cfg(test)]

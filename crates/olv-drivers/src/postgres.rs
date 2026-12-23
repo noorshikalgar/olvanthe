@@ -745,6 +745,143 @@ impl Session for PgSession {
             .collect())
     }
 
+    async fn schema_model(&mut self) -> Result<Vec<(TableRef, TableDetail)>, DriverError> {
+        use std::collections::HashMap;
+        const USER: &str = "n.nspname not in ('pg_catalog', 'information_schema') \
+                            and n.nspname not like 'pg_toast%' and n.nspname not like 'pg_temp%'";
+        let tables = self.list_tables().await?;
+        let key = |s: String, t: String| (s, t);
+        let mut details: HashMap<(String, String), TableDetail> = HashMap::new();
+        let client = &self.client;
+        let q = |sql: String| async move { client.query(&sql, &[]).await.map_err(|e| map_err(&e)) };
+
+        for r in q(format!(
+            "select n.nspname::text, c.relname::text, a.attname::text, \
+               format_type(a.atttypid, a.atttypmod), not a.attnotnull, \
+               coalesce(a.attnum = any(pk.indkey), false) \
+             from pg_attribute a \
+             join pg_class c on c.oid = a.attrelid and c.relkind in ('r', 'p', 'v', 'm', 'f') \
+             join pg_namespace n on n.oid = c.relnamespace \
+             left join pg_index pk on pk.indrelid = c.oid and pk.indisprimary \
+             where {USER} and a.attnum > 0 and not a.attisdropped \
+             order by 1, 2, a.attnum"
+        ))
+        .await?
+        {
+            details
+                .entry(key(r.get(0), r.get(1)))
+                .or_default()
+                .columns
+                .push(ColumnInfo {
+                    name: r.get(2),
+                    data_type: r.get(3),
+                    nullable: r.get(4),
+                    default: None,
+                    primary_key: r.get(5),
+                    comment: None,
+                });
+        }
+        for r in q(format!(
+            "select n.nspname::text, c.relname::text, ic.relname::text, i.indisunique, i.indisprimary, \
+               array(select pg_get_indexdef(i.indexrelid, k, true) \
+                     from generate_series(1, i.indnkeyatts) k) \
+             from pg_index i \
+             join pg_class c on c.oid = i.indrelid \
+             join pg_namespace n on n.oid = c.relnamespace \
+             join pg_class ic on ic.oid = i.indexrelid \
+             where {USER} \
+             order by 1, 2, i.indisprimary desc, ic.relname"
+        ))
+        .await?
+        {
+            details.entry(key(r.get(0), r.get(1))).or_default().indexes.push(IndexInfo {
+                name: r.get(2),
+                unique: r.get(3),
+                primary: r.get(4),
+                columns: r.get(5),
+            });
+        }
+        for r in q(format!(
+            "select n.nspname::text, c.relname::text, con.conname::text, \
+               array(select a.attname::text from unnest(con.conkey) with ordinality u(n, o) \
+                     join pg_attribute a on a.attrelid = con.conrelid and a.attnum = u.n order by u.o), \
+               fn.nspname::text, fc.relname::text, \
+               array(select a.attname::text from unnest(con.confkey) with ordinality u(n, o) \
+                     join pg_attribute a on a.attrelid = con.confrelid and a.attnum = u.n order by u.o) \
+             from pg_constraint con \
+             join pg_class c on c.oid = con.conrelid \
+             join pg_namespace n on n.oid = c.relnamespace \
+             join pg_class fc on fc.oid = con.confrelid \
+             join pg_namespace fn on fn.oid = fc.relnamespace \
+             where con.contype = 'f' and {USER} \
+             order by 1, 2, con.conname"
+        ))
+        .await?
+        {
+            details.entry(key(r.get(0), r.get(1))).or_default().foreign_keys.push(ForeignKey {
+                name: r.get(2),
+                columns: r.get(3),
+                ref_schema: Some(r.get(4)),
+                ref_table: r.get(5),
+                ref_columns: r.get(6),
+            });
+        }
+        Ok(tables
+            .into_iter()
+            .map(|t| {
+                let k = (t.schema.clone().unwrap_or_default(), t.name.clone());
+                let d = details.remove(&k).unwrap_or_default();
+                (t, d)
+            })
+            .collect())
+    }
+
+    async fn view_reads(&mut self) -> Result<Vec<(TableRef, TableRef)>, DriverError> {
+        let rows = self
+            .client
+            .query(
+                "select distinct vn.nspname::text, v.relname::text, tn.nspname::text, t.relname::text, \
+                   t.relkind in ('v', 'm') \
+                 from pg_rewrite r \
+                 join pg_class v on v.oid = r.ev_class and v.relkind in ('v', 'm') \
+                 join pg_namespace vn on vn.oid = v.relnamespace \
+                 join pg_depend d on d.objid = r.oid and d.classid = 'pg_rewrite'::regclass \
+                   and d.refclassid = 'pg_class'::regclass \
+                 join pg_class t on t.oid = d.refobjid and t.oid <> v.oid \
+                   and t.relkind in ('r', 'p', 'v', 'm', 'f') \
+                 join pg_namespace tn on tn.oid = t.relnamespace \
+                 where vn.nspname not in ('pg_catalog', 'information_schema') \
+                   and vn.nspname not like 'pg_toast%' \
+                 order by 1, 2, 3, 4",
+                &[],
+            )
+            .await
+            .map_err(|e| map_err(&e))?;
+        Ok(rows
+            .iter()
+            .map(|r| {
+                let view = TableRef {
+                    schema: Some(r.get(0)),
+                    name: r.get(1),
+                    kind: TableKind::View,
+                };
+                let kind = if r.get::<_, bool>(4) {
+                    TableKind::View
+                } else {
+                    TableKind::Table
+                };
+                (
+                    view,
+                    TableRef {
+                        schema: Some(r.get(2)),
+                        name: r.get(3),
+                        kind,
+                    },
+                )
+            })
+            .collect())
+    }
+
     async fn list_columns(&mut self) -> Result<Vec<ColumnRef>, DriverError> {
         let rows = match self.client.query(&columns_sql(true), &[]).await {
             Ok(rows) => rows,
@@ -803,11 +940,17 @@ impl Session for PgSession {
         match kind.as_str() {
             "v" => {
                 let def: String = h.get(3);
-                out.push(format!("CREATE OR REPLACE VIEW {qname} AS\n{}", def.trim_end()));
+                out.push(format!(
+                    "CREATE OR REPLACE VIEW {qname} AS\n{}",
+                    def.trim_end()
+                ));
             }
             "m" => {
                 let def: String = h.get(3);
-                out.push(format!("CREATE MATERIALIZED VIEW {qname} AS\n{}", def.trim_end()));
+                out.push(format!(
+                    "CREATE MATERIALIZED VIEW {qname} AS\n{}",
+                    def.trim_end()
+                ));
             }
             _ if h.get::<_, bool>(4) => {
                 let parent: Option<String> = h.get(6);
@@ -857,7 +1000,9 @@ impl Session for PgSession {
                         // A sequence the column owns and fills: serial.
                         let serial = identity.is_empty()
                             && owned_seq
-                            && default.as_deref().is_some_and(|d| d.starts_with("nextval("));
+                            && default
+                                .as_deref()
+                                .is_some_and(|d| d.starts_with("nextval("));
                         let ty = match (serial, ty.as_str()) {
                             (true, "integer") => "serial".to_string(),
                             (true, "bigint") => "bigserial".to_string(),
@@ -894,7 +1039,8 @@ impl Session for PgSession {
                 out.push(format!(
                     "CREATE TABLE {qname} (\n{}\n){}",
                     lines.join(",\n"),
-                    part.map(|p| format!(" PARTITION BY {p}")).unwrap_or_default()
+                    part.map(|p| format!(" PARTITION BY {p}"))
+                        .unwrap_or_default()
                 ));
             }
         }
@@ -913,7 +1059,13 @@ impl Session for PgSession {
             out.push(r.get(0));
         }
         if let Some(c) = h.get::<_, Option<String>>(7) {
-            let what = if kind == "v" { "VIEW" } else if kind == "m" { "MATERIALIZED VIEW" } else { "TABLE" };
+            let what = if kind == "v" {
+                "VIEW"
+            } else if kind == "m" {
+                "MATERIALIZED VIEW"
+            } else {
+                "TABLE"
+            };
             out.push(format!("COMMENT ON {what} {qname} IS {c}"));
         }
         for r in q(format!(
@@ -1401,17 +1553,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn views_say_which_tables_they_read() {
+        let Some((cfg, pass)) = config() else { return };
+        let mut s = PgSession::connect(&cfg, pass.as_deref()).await.unwrap();
+        let mut sink = CollectSink::default();
+        for sql in [
+            "drop schema if exists olv_vr cascade",
+            "create schema olv_vr",
+            "create table olv_vr.a (id int primary key)",
+            "create table olv_vr.b (id int primary key, a_id int references olv_vr.a(id))",
+            "create view olv_vr.ab as select b.id from olv_vr.b join olv_vr.a on a.id = b.a_id",
+            "create view olv_vr.ab2 as select id from olv_vr.ab",
+        ] {
+            s.execute(sql, &mut sink).await.unwrap();
+        }
+        let model: Vec<_> = s
+            .schema_model()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|(t, _)| t.schema.as_deref() == Some("olv_vr"))
+            .collect();
+        let names: Vec<_> = model.iter().map(|(t, _)| t.name.as_str()).collect();
+        assert_eq!(names, ["a", "ab", "ab2", "b"]);
+        let b = &model[3].1;
+        assert_eq!(b.columns.len(), 2);
+        assert!(b.columns[0].primary_key && !b.columns[1].primary_key);
+        assert_eq!(b.foreign_keys[0].ref_table, "a");
+        assert_eq!(b.foreign_keys[0].columns, ["a_id"]);
+        assert!(b.indexes[0].primary);
+        assert_eq!(model[1].1.columns.len(), 1);
+        let reads: Vec<_> = s
+            .view_reads()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|(v, _)| v.schema.as_deref() == Some("olv_vr"))
+            .map(|(v, t)| (v.name, t.name, t.kind))
+            .collect();
+        s.execute("drop schema olv_vr cascade", &mut sink)
+            .await
+            .unwrap();
+        assert_eq!(
+            reads,
+            vec![
+                ("ab".into(), "a".into(), TableKind::Table),
+                ("ab".into(), "b".into(), TableKind::Table),
+                ("ab2".into(), "ab".into(), TableKind::View),
+            ]
+        );
+    }
+
+    #[tokio::test]
     async fn ddl_round_trips() {
         let Some((cfg, pass)) = config() else { return };
         let mut s = PgSession::connect(&cfg, pass.as_deref()).await.unwrap();
         let (n, [parent, child, view]) =
             crate::ddl_check::check(&mut s, Some("public"), "varchar").await;
         assert!(parent.contains("CONSTRAINT"), "{parent}");
-        assert!(child.contains(&format!("ALTER TABLE public.{} ADD CONSTRAINT", n.child)), "{child}");
-        assert!(view.starts_with(&format!("CREATE OR REPLACE VIEW public.{} AS", n.view)), "{view}");
+        assert!(
+            child.contains(&format!("ALTER TABLE public.{} ADD CONSTRAINT", n.child)),
+            "{child}"
+        );
+        assert!(
+            view.starts_with(&format!("CREATE OR REPLACE VIEW public.{} AS", n.view)),
+            "{view}"
+        );
         // serial, identity, generated, comments.
         let t = format!("olv_ds_{}", std::process::id());
-        let _ = s.execute(&format!("drop table if exists {t}"), &mut CollectSink::default()).await;
+        let _ = s
+            .execute(
+                &format!("drop table if exists {t}"),
+                &mut CollectSink::default(),
+            )
+            .await;
         for sql in [
             format!("create table {t} (id serial primary key, k bigint generated by default as identity, \
                      g int generated always as (id * 2) stored, \"Odd Name\" text collate \"C\")"),
@@ -1420,7 +1635,11 @@ mod tests {
         ] {
             s.execute(&sql, &mut CollectSink::default()).await.unwrap();
         }
-        let r = TableRef { schema: Some("public".into()), name: t.clone(), kind: TableKind::Table };
+        let r = TableRef {
+            schema: Some("public".into()),
+            name: t.clone(),
+            kind: TableKind::Table,
+        };
         let ddl = s.table_ddl(&r).await.unwrap();
         for want in [
             "id serial NOT NULL",
@@ -1432,12 +1651,18 @@ mod tests {
         ] {
             assert!(ddl.contains(want), "{want} not in:\n{ddl}");
         }
-        s.execute(&format!("drop table {t}"), &mut CollectSink::default()).await.unwrap();
+        s.execute(&format!("drop table {t}"), &mut CollectSink::default())
+            .await
+            .unwrap();
         for stmt in ddl.split(";\n\n") {
-            s.execute(stmt.trim_end_matches(';'), &mut CollectSink::default()).await.unwrap();
+            s.execute(stmt.trim_end_matches(';'), &mut CollectSink::default())
+                .await
+                .unwrap();
         }
         assert_eq!(s.table_ddl(&r).await.unwrap(), ddl);
-        s.execute(&format!("drop table {t}"), &mut CollectSink::default()).await.unwrap();
+        s.execute(&format!("drop table {t}"), &mut CollectSink::default())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

@@ -151,7 +151,7 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([KeyBinding::new(
         "/",
         FocusSideFind,
-        Some("Workspace && !Input && !Terminal"),
+        Some("Workspace && !Input && !Terminal && !Diagram"),
     )]);
 
     // A macro tab: Ctrl+S saves the file.

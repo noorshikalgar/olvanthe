@@ -6,9 +6,9 @@
 //! [`CancelHandle`] from any thread.
 
 #[cfg(test)]
-mod describe_check;
-#[cfg(test)]
 mod ddl_check;
+#[cfg(test)]
+mod describe_check;
 #[cfg(test)]
 mod preview_check;
 mod types;

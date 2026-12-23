@@ -8,6 +8,7 @@ mod colors;
 mod completion;
 mod conn_url;
 mod demo;
+mod diagram;
 mod fonts;
 mod grid;
 mod grid_edit;

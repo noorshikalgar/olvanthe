@@ -7421,3 +7421,151 @@ fn details_tab_shows_a_table_and_its_relations(cx: &mut TestAppContext) {
     f.cx.simulate_keystrokes("ctrl-w");
     f.ws.read_with(&f.cx, |w, _| assert_eq!(w.tabs.len(), tabs + 1));
 }
+
+fn front_diagram(f: &Fixture) -> Entity<super::diagram_view::DiagramView> {
+    f.ws.read_with(&f.cx, |w, _| w.diagram.clone().expect("diagram open"))
+}
+
+fn wait_diagram(f: &mut Fixture, what: &str, done: impl Fn(&super::diagram_view::DiagramView) -> bool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        f.cx.executor().advance_clock(crate::io::TICK);
+        f.cx.run_until_parked();
+        let ok = f.ws.read_with(&f.cx, |w, cx| w.diagram.as_ref().is_some_and(|d| done(d.read(cx))));
+        if ok {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("timed out waiting for: {what}");
+}
+
+#[gpui::test]
+fn er_diagram_opens_selects_focuses_and_closes(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    rusqlite::Connection::open(&f.db)
+        .unwrap()
+        .execute_batch(
+            "create table customers (id integer primary key, email text);
+             create table orders (id integer primary key,
+               customer_id integer references customers(id), amount real);
+             create index orders_customer on orders(customer_id);
+             create view big_orders as select * from orders where amount > 100;",
+        )
+        .unwrap();
+    f.ws.update_in(&mut f.cx, |w, window, cx| w.refresh_tables(window, cx));
+    wait(&mut f, "the new tables", |w| w.doc.tables.iter().any(|t| t.name == "orders"));
+    let id = f.ws.read_with(&f.cx, |w, _| w.doc.active.unwrap());
+    f.ws.update_in(&mut f.cx, |w, window, cx| w.open_database_details(id, window, cx));
+    wait_drawn(&mut f, "details-tables");
+
+    // The button in the database header opens the map over the window.
+    click(&mut f, "details-diagram");
+    wait_diagram(&mut f, "the map", |d| d.test_ready());
+    let d = front_diagram(&f);
+    let mut names = d.read_with(&f.cx, |d, _| d.test_names());
+    names.sort();
+    assert_eq!(names, ["big_orders", "customers", "items", "orders"]);
+    assert!(on_screen(&mut f, "dm-count"));
+    assert!(on_screen(&mut f, "dm-mini"));
+    assert!(!on_screen(&mut f, "dm-nokeys"), "orders points at customers");
+    // The status bar and the tabs make room for it.
+    assert!(!on_screen(&mut f, "editor"));
+
+    // Zoom buttons change the zoom.
+    let s0 = d.read_with(&f.cx, |d, _| d.test_scale());
+    click(&mut f, "dm-zoom-in");
+    assert!(d.read_with(&f.cx, |d, _| d.test_scale()) > s0);
+    click(&mut f, "dm-fit");
+
+    // Clicking a table selects it and shows its card.
+    let at = d.read_with(&f.cx, |d, _| d.test_point_of("orders")).unwrap();
+    f.cx.simulate_click(at, gpui::Modifiers::none());
+    f.cx.run_until_parked();
+    assert_eq!(d.read_with(&f.cx, |d, _| d.test_selected()).as_deref(), Some("orders"));
+    assert!(on_screen(&mut f, "dm-card"));
+
+    // f focuses on it; its card's Focus turns into Leave focus.
+    f.cx.simulate_keystrokes("f");
+    assert!(d.read_with(&f.cx, |d, _| d.test_in_focus()));
+    assert!(on_screen(&mut f, "dm-focus-bar"));
+    assert!(!on_screen(&mut f, "dm-card-focus"));
+    click(&mut f, "dm-card-leave");
+    assert!(!d.read_with(&f.cx, |d, _| d.test_in_focus()));
+    assert!(on_screen(&mut f, "dm-card-focus"));
+    click(&mut f, "dm-card-focus");
+    assert!(d.read_with(&f.cx, |d, _| d.test_in_focus()));
+    // Esc steps back out, one thing at a time.
+    f.cx.simulate_keystrokes("escape");
+    assert!(!d.read_with(&f.cx, |d, _| d.test_in_focus()));
+    assert!(d.read_with(&f.cx, |d, _| d.test_selected()).is_some());
+    f.cx.simulate_keystrokes("escape");
+    assert!(d.read_with(&f.cx, |d, _| d.test_selected()).is_none());
+
+    // The info button explains the marks; Esc closes it first.
+    click(&mut f, "dm-info-btn");
+    assert!(on_screen(&mut f, "dm-info"));
+    f.cx.simulate_keystrokes("escape");
+    assert!(f.ws.read_with(&f.cx, |w, _| w.diagram.is_some()));
+
+    // Find: typing lists tables, Enter goes to the first one.
+    f.cx.simulate_keystrokes("/");
+    f.cx.simulate_input("cust");
+    f.cx.run_until_parked();
+    let q = d.read_with(&f.cx, |d, cx| d.test_query(cx));
+    assert_eq!(q, "cust");
+    assert!(on_screen(&mut f, "dm-sug-0"));
+    f.cx.simulate_keystrokes("enter");
+    f.cx.run_until_parked();
+    assert_eq!(d.read_with(&f.cx, |d, _| d.test_selected()).as_deref(), Some("customers"));
+    click(&mut f, "dm-card-close");
+
+    // With Move tables off (the default), dragging a table moves the map.
+    click(&mut f, "dm-fit");
+    let drag = |f: &mut Fixture, at: gpui::Point<gpui::Pixels>| {
+        f.cx.simulate_mouse_down(at, gpui::MouseButton::Left, gpui::Modifiers::none());
+        for k in 1..=5 {
+            let p = gpui::point(at.x + gpui::px(12. * k as f32), at.y + gpui::px(8. * k as f32));
+            f.cx.simulate_mouse_move(p, gpui::MouseButton::Left, gpui::Modifiers::none());
+        }
+        let to = gpui::point(at.x + gpui::px(60.), at.y + gpui::px(40.));
+        f.cx.simulate_mouse_up(to, gpui::MouseButton::Left, gpui::Modifiers::none());
+        f.cx.run_until_parked();
+    };
+    let at = d.read_with(&f.cx, |d, _| d.test_point_of("items")).unwrap();
+    drag(&mut f, at);
+    assert!(!d.read_with(&f.cx, |d, _| d.test_kept("items")));
+    let moved = d.read_with(&f.cx, |d, _| d.test_point_of("items")).unwrap();
+    assert_eq!((moved.x - at.x, moved.y - at.y), (gpui::px(60.), gpui::px(40.)), "the map moved");
+
+    // Move tables on: a dragged table stays there, also after closing and opening again.
+    click(&mut f, "dm-move");
+    let at = d.read_with(&f.cx, |d, _| d.test_point_of("items")).unwrap();
+    drag(&mut f, at);
+    assert!(d.read_with(&f.cx, |d, _| d.test_kept("items")));
+    assert!(on_screen(&mut f, "dm-toast"));
+
+    // Esc with nothing open closes the map; the Details tab is back.
+    f.cx.simulate_keystrokes("escape");
+    f.cx.run_until_parked();
+    assert!(f.ws.read_with(&f.cx, |w, _| w.diagram.is_none()));
+    assert!(on_screen(&mut f, "details-tables"));
+    click(&mut f, "details-diagram");
+    wait_diagram(&mut f, "the map again", |d| d.test_ready());
+    let d = front_diagram(&f);
+    assert!(d.read_with(&f.cx, |d, _| d.test_kept("items")));
+
+    // Tidy up lays it out again, with Undo.
+    click(&mut f, "dm-tidy");
+    assert!(!d.read_with(&f.cx, |d, _| d.test_kept("items")));
+    click(&mut f, "dm-undo");
+    assert!(d.read_with(&f.cx, |d, _| d.test_kept("items")));
+
+    // Open details on the side card goes to the table's Details tab.
+    let at = d.read_with(&f.cx, |d, _| d.test_point_of("orders")).unwrap();
+    f.cx.simulate_click(at, gpui::Modifiers::none());
+    f.cx.run_until_parked();
+    click(&mut f, "dm-card-open");
+    assert!(f.ws.read_with(&f.cx, |w, _| w.diagram.is_none()));
+    wait_drawn(&mut f, "details-columns");
+}

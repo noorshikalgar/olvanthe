@@ -459,6 +459,46 @@ impl Session for MySqlSession {
         Ok(())
     }
 
+    async fn view_reads(&mut self) -> Result<Vec<(TableRef, TableRef)>, DriverError> {
+        // VIEW_TABLE_USAGE is new in MySQL 8.0.13; older servers draw no view lines.
+        let Ok(rows) = self
+            .rows(&format!(
+                "select u.view_schema, u.view_name, u.table_schema, u.table_name, coalesce(t.table_type, '') \
+                 from information_schema.view_table_usage u \
+                 left join information_schema.tables t \
+                   on t.table_schema = u.table_schema and t.table_name = u.table_name \
+                 where {} order by 1, 2, 3, 4",
+                schema_filter().replace("table_schema", "u.view_schema")
+            ))
+            .await
+        else {
+            return Ok(Vec::new());
+        };
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let view = TableRef {
+                    schema: Some(r[0].clone()),
+                    name: r[1].clone(),
+                    kind: TableKind::View,
+                };
+                let kind = if r[4].contains("VIEW") {
+                    TableKind::View
+                } else {
+                    TableKind::Table
+                };
+                (
+                    view,
+                    TableRef {
+                        schema: Some(r[2].clone()),
+                        name: r[3].clone(),
+                        kind,
+                    },
+                )
+            })
+            .collect())
+    }
+
     async fn list_tables(&mut self) -> Result<Vec<TableRef>, DriverError> {
         let rows = self
             .rows(&format!(
@@ -540,7 +580,10 @@ impl Session for MySqlSession {
                      where table_schema = ? and table_type = 'BASE TABLE' and {filter} \
                      order by table_name"
                 ),
-                (schema.clone(), only.map(|t| t.name.clone()).unwrap_or_default()),
+                (
+                    schema.clone(),
+                    only.map(|t| t.name.clone()).unwrap_or_default(),
+                ),
             )
             .await?;
         let num = |v: &Option<String>| v.as_deref().and_then(|s| s.parse::<u64>().ok());
@@ -586,11 +629,17 @@ impl Session for MySqlSession {
                 r[2].clone().unwrap_or_default(),
             );
             let same = out.last().is_some_and(|i| {
-                i.table.schema.as_deref() == Some(s.as_str()) && i.table.name == t && i.key.name == c
+                i.table.schema.as_deref() == Some(s.as_str())
+                    && i.table.name == t
+                    && i.key.name == c
             });
             if !same {
                 out.push(Incoming {
-                    table: TableRef { schema: Some(s), name: t, kind: TableKind::Table },
+                    table: TableRef {
+                        schema: Some(s),
+                        name: t,
+                        kind: TableKind::Table,
+                    },
                     key: ForeignKey {
                         name: c,
                         columns: Vec::new(),
@@ -1648,12 +1697,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mysql_views_say_which_tables_they_read() {
+        if let Some((cfg, pass)) = config("OLV_TEST_MYSQL") {
+            let mut s = MySqlSession::connect(&cfg, pass.as_deref()).await.unwrap();
+            let mut sink = CollectSink::default();
+            for sql in [
+                "drop view if exists olv_vr_ab",
+                "drop table if exists olv_vr_b",
+                "drop table if exists olv_vr_a",
+                "create table olv_vr_a (id int primary key)",
+                "create table olv_vr_b (id int primary key, a_id int, foreign key (a_id) references olv_vr_a(id))",
+                "create view olv_vr_ab as select olv_vr_b.id from olv_vr_b join olv_vr_a on olv_vr_a.id = olv_vr_b.a_id",
+            ] {
+                s.execute(sql, &mut sink).await.unwrap();
+            }
+            let reads: Vec<_> = s
+                .view_reads()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|(v, _)| v.name == "olv_vr_ab")
+                .map(|(_, t)| t.name)
+                .collect();
+            for sql in [
+                "drop view olv_vr_ab",
+                "drop table olv_vr_b",
+                "drop table olv_vr_a",
+            ] {
+                s.execute(sql, &mut sink).await.unwrap();
+            }
+            assert_eq!(reads, vec!["olv_vr_a".to_owned(), "olv_vr_b".to_owned()]);
+        }
+    }
+
+    #[tokio::test]
     async fn mysql_ddl_round_trips() {
         if let Some((cfg, pass)) = config("OLV_TEST_MYSQL") {
             let mut s = MySqlSession::connect(&cfg, pass.as_deref()).await.unwrap();
-            s.execute("create database if not exists olv_lab", &mut CollectSink::default())
-                .await
-                .unwrap();
+            s.execute(
+                "create database if not exists olv_lab",
+                &mut CollectSink::default(),
+            )
+            .await
+            .unwrap();
             s.use_namespace("olv_lab").await.unwrap();
             let (_, [parent, ..]) = crate::ddl_check::check(&mut s, None, "varchar").await;
             assert!(parent.starts_with("CREATE TABLE `olv_dp_"), "{parent}");

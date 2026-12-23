@@ -40,8 +40,8 @@ use tokio::sync::{mpsc, watch};
 use crate::{is_loopback, Transport};
 use crate::{
     pageable, CancelHandle, Capabilities, Column, ColumnInfo, ColumnRef, DriverError, ErrorKind,
-    IndexInfo, NamespaceKind, Namespaces, ResultSink, Role, Session, Summary, TableDetail, TableStats,
-    TableKind, TableRef, Value,
+    IndexInfo, NamespaceKind, Namespaces, ResultSink, Role, Session, Summary, TableDetail,
+    TableKind, TableRef, TableStats, Value,
 };
 
 type Http = Client<hyper_rustls::HttpsConnector<HttpConnector<LocalFirst>>, Full<Bytes>>;
@@ -686,8 +686,16 @@ impl Session for ChSession {
             .iter()
             .map(|r| {
                 (
-                    TableRef { schema: Some(db.clone()), name: r[0].clone().unwrap_or_default(), kind: TableKind::Table },
-                    TableStats { rows: num(&r[1]), data_bytes: num(&r[2]), index_bytes: None },
+                    TableRef {
+                        schema: Some(db.clone()),
+                        name: r[0].clone().unwrap_or_default(),
+                        kind: TableKind::Table,
+                    },
+                    TableStats {
+                        rows: num(&r[1]),
+                        data_bytes: num(&r[2]),
+                        index_bytes: None,
+                    },
                 )
             })
             .collect())
@@ -704,7 +712,11 @@ impl Session for ChSession {
                 &[],
             )
             .await?;
-        match rows.into_iter().next().and_then(|r| r.into_iter().next().flatten()) {
+        match rows
+            .into_iter()
+            .next()
+            .and_then(|r| r.into_iter().next().flatten())
+        {
             Some(text) if !text.is_empty() => Ok(crate::types::join_statements([text])),
             _ => Err(DriverError::query(format!("{} was not found.", table.name))),
         }
@@ -1766,7 +1778,11 @@ mod tests {
         )
         .await
         .unwrap();
-        let r = TableRef { schema: None, name: t.clone(), kind: TableKind::Table };
+        let r = TableRef {
+            schema: None,
+            name: t.clone(),
+            kind: TableKind::Table,
+        };
         let ddl = s.table_ddl(&r).await.unwrap();
         assert!(ddl.contains("ENGINE = MergeTree"), "{ddl}");
         let stats = s.table_stats(Some(&r)).await.unwrap();

@@ -495,6 +495,21 @@ impl DetailsView {
                     .on_click(cx.listener(move |this, _, w, cx| this.open_sql(sql.clone(), w, cx))),
             );
         }
+        if self.target == Target::Database {
+            buttons = buttons.child(
+                button("details-diagram")
+                    .debug_selector(|| "details-diagram".into())
+                    .outline()
+                    .small()
+                    .icon(icons::network())
+                    .label("ER diagram")
+                    .tooltip("The tables and how they point at each other, over the whole window")
+                    .on_click(cx.listener(|this, _, w, cx| {
+                        let (place, session) = (this.place.clone(), this.session.clone());
+                        let _ = this.ws.update(cx, |ws, cx| ws.open_diagram(place, session, w, cx));
+                    })),
+            );
+        }
         buttons = buttons.child(
             button("details-refresh")
                 .debug_selector(|| "details-refresh".into())
@@ -1381,6 +1396,26 @@ mod tests {
 }
 
 impl Workspace {
+    /// The ER diagram of `place`'s database, over the whole window.
+    pub(crate) fn open_diagram(&mut self, place: Place, session: SharedSession, window: &mut Window, cx: &mut Context<Self>) {
+        let key = (place.connection, place.database.clone().unwrap_or_default());
+        let moves = self.diagram_moves.entry(key).or_default().clone();
+        let ws = cx.entity().downgrade();
+        let can_move = self.diagram_can_move.clone();
+        let view = cx.new(|cx| super::diagram_view::DiagramView::new(place, session, moves, can_move, ws, window, cx));
+        window.focus(&view.focus_handle(cx), cx);
+        self.diagram = Some(view);
+        cx.notify();
+    }
+
+    pub(crate) fn close_diagram(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.diagram.take().is_some() {
+            let at = self.active_tab;
+            self.activate_tab(at, window, cx);
+            cx.notify();
+        }
+    }
+
     /// Opens `target` of the front SQL tab's database in a Details tab, or
     /// goes to the one already open for it.
     pub(crate) fn open_details(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
@@ -1403,10 +1438,13 @@ impl Workspace {
             conn_name: config.name.clone(),
             env: config.environment,
             engine: config.engine,
+            // PostgreSQL's namespaces are schemas inside the database it
+            // connected to; MySQL's are the databases themselves.
             database: self
                 .doc
                 .namespaces
                 .as_ref()
+                .filter(|n| n.kind == olv_drivers::NamespaceKind::Database)
                 .and_then(|n| n.current.clone())
                 .or_else(|| config.database.clone())
                 .filter(|_| config.engine != Engine::Sqlite),

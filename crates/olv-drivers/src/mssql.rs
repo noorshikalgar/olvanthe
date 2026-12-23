@@ -27,8 +27,8 @@ use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 use crate::Transport;
 use crate::{
     pageable, CancelHandle, Capabilities, CheckInfo, Column, ColumnInfo, ColumnRef, DriverError,
-    ErrorKind, ForeignKey, IndexInfo, NamespaceKind, Namespaces, ResultSink, Role, Session,
-    Summary, TableDetail, TableStats, Incoming, TableKind, TableRef, Value,
+    ErrorKind, ForeignKey, Incoming, IndexInfo, NamespaceKind, Namespaces, ResultSink, Role,
+    Session, Summary, TableDetail, TableKind, TableRef, TableStats, Value,
 };
 
 type Conn = Client<Compat<TcpStream>>;
@@ -446,6 +446,48 @@ impl Session for MsSqlSession {
         Ok(())
     }
 
+    async fn view_reads(&mut self) -> Result<Vec<(TableRef, TableRef)>, DriverError> {
+        let Ok(rows) = self
+            .rows(
+                "select distinct vs.name, v.name, ts.name, t.name, t.type \
+                 from sys.sql_expression_dependencies d \
+                 join sys.objects v on v.object_id = d.referencing_id and v.type = 'V' \
+                 join sys.schemas vs on vs.schema_id = v.schema_id \
+                 join sys.objects t on t.object_id = d.referenced_id and t.type in ('U', 'V') \
+                 join sys.schemas ts on ts.schema_id = t.schema_id \
+                 where v.is_ms_shipped = 0 \
+                 order by 1, 2, 3, 4",
+                &[],
+            )
+            .await
+        else {
+            return Ok(Vec::new());
+        };
+        Ok(rows
+            .into_iter()
+            .map(|r| {
+                let view = TableRef {
+                    schema: r[0].clone(),
+                    name: r[1].clone().unwrap_or_default(),
+                    kind: TableKind::View,
+                };
+                let kind = if r[4].as_deref().map(str::trim) == Some("V") {
+                    TableKind::View
+                } else {
+                    TableKind::Table
+                };
+                (
+                    view,
+                    TableRef {
+                        schema: r[2].clone(),
+                        name: r[3].clone().unwrap_or_default(),
+                        kind,
+                    },
+                )
+            })
+            .collect())
+    }
+
     async fn list_tables(&mut self) -> Result<Vec<TableRef>, DriverError> {
         let rows = self
             .rows(
@@ -534,7 +576,11 @@ impl Session for MsSqlSession {
                         name: r[1].clone().unwrap_or_default(),
                         kind: TableKind::Table,
                     },
-                    TableStats { rows: num(&r[2]), data_bytes: num(&r[3]), index_bytes: num(&r[4]) },
+                    TableStats {
+                        rows: num(&r[2]),
+                        data_bytes: num(&r[3]),
+                        index_bytes: num(&r[4]),
+                    },
                 )
             })
             .collect())
@@ -559,7 +605,11 @@ impl Session for MsSqlSession {
             )
             .await?;
         let split = |v: &Option<String>| -> Vec<String> {
-            v.as_deref().unwrap_or_default().split('\u{1f}').map(str::to_owned).collect()
+            v.as_deref()
+                .unwrap_or_default()
+                .split('\u{1f}')
+                .map(str::to_owned)
+                .collect()
         };
         Ok(rows
             .iter()
@@ -586,7 +636,8 @@ impl Session for MsSqlSession {
         let schema = table.schema.clone().unwrap_or_else(|| "dbo".into());
         let p = [schema.as_str(), table.name.as_str()];
         let object = "object_id(quotename(@P1) + '.' + quotename(@P2))";
-        let cell = |r: &Vec<Option<String>>, i: usize| r.get(i).cloned().flatten().unwrap_or_default();
+        let cell =
+            |r: &Vec<Option<String>>, i: usize| r.get(i).cloned().flatten().unwrap_or_default();
 
         let head = self
             .rows(
@@ -650,7 +701,11 @@ impl Session for MsSqlSession {
                 if cell(r, 3) == "1" {
                     l += &format!(" IDENTITY({},{})", cell(r, 4), cell(r, 5));
                 }
-                l += if cell(r, 2) == "1" { " NULL" } else { " NOT NULL" };
+                l += if cell(r, 2) == "1" {
+                    " NULL"
+                } else {
+                    " NOT NULL"
+                };
                 if let Some(def) = r.get(10).cloned().flatten() {
                     l += &format!(" CONSTRAINT {} DEFAULT {def}", cell(r, 9));
                 }
@@ -682,7 +737,11 @@ impl Session for MsSqlSession {
             )
             .await?;
         for r in &keys {
-            let what = if cell(r, 1) == "PK" { "PRIMARY KEY" } else { "UNIQUE" };
+            let what = if cell(r, 1) == "PK" {
+                "PRIMARY KEY"
+            } else {
+                "UNIQUE"
+            };
             lines.push(format!(
                 "    CONSTRAINT {} {what} {} ({})",
                 cell(r, 0),
@@ -700,7 +759,11 @@ impl Session for MsSqlSession {
             )
             .await?
         {
-            lines.push(format!("    CONSTRAINT {} CHECK {}", cell(&r, 0), cell(&r, 1)));
+            lines.push(format!(
+                "    CONSTRAINT {} CHECK {}",
+                cell(&r, 0),
+                cell(&r, 1)
+            ));
         }
         let mut out = vec![format!("CREATE TABLE {qname} (\n{}\n)", lines.join(",\n"))];
 
@@ -713,7 +776,10 @@ impl Session for MsSqlSession {
                      where i.object_id = {object} and i.is_primary_key = 0 \
                        and i.is_unique_constraint = 0 and i.type > 0 \
                      order by i.name",
-                    agg("ic.key_ordinal", "ic.key_ordinal > 0 and ic.is_included_column = 0"),
+                    agg(
+                        "ic.key_ordinal",
+                        "ic.key_ordinal > 0 and ic.is_included_column = 0"
+                    ),
                     agg("ic.index_column_id", "ic.is_included_column = 1")
                 ),
                 &p,
@@ -721,7 +787,11 @@ impl Session for MsSqlSession {
             .await?
         {
             let unique = if cell(&r, 1) == "1" { "UNIQUE " } else { "" };
-            let mut l = format!("CREATE {unique}{} INDEX {} ON {qname}", cell(&r, 2), cell(&r, 0));
+            let mut l = format!(
+                "CREATE {unique}{} INDEX {} ON {qname}",
+                cell(&r, 2),
+                cell(&r, 0)
+            );
             let (k, inc) = (cell(&r, 3), cell(&r, 4));
             if !k.is_empty() {
                 l += &format!(" ({k})");
@@ -1606,6 +1676,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn views_say_which_tables_they_read() {
+        let Some(mut s) = session().await else { return };
+        for sql in [
+            "drop view if exists dbo.olv_vr_ab",
+            "drop table if exists dbo.olv_vr_b",
+            "drop table if exists dbo.olv_vr_a",
+            "create table dbo.olv_vr_a (id int primary key)",
+            "create table dbo.olv_vr_b (id int primary key, a_id int references dbo.olv_vr_a(id))",
+            "create view dbo.olv_vr_ab as select b.id from dbo.olv_vr_b b join dbo.olv_vr_a a on a.id = b.a_id",
+        ] {
+            one(&mut s, sql).await;
+        }
+        let reads: Vec<_> = s
+            .view_reads()
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|(v, _)| v.name == "olv_vr_ab")
+            .map(|(_, t)| t.name)
+            .collect();
+        for sql in [
+            "drop view dbo.olv_vr_ab",
+            "drop table dbo.olv_vr_b",
+            "drop table dbo.olv_vr_a",
+        ] {
+            one(&mut s, sql).await;
+        }
+        assert_eq!(reads, vec!["olv_vr_a".to_owned(), "olv_vr_b".to_owned()]);
+    }
+
+    #[tokio::test]
     async fn end_to_end() {
         let Some(mut s) = session().await else { return };
         let version = s.server_version().await.unwrap();
@@ -1872,11 +1973,21 @@ mod tests {
     #[tokio::test]
     async fn ddl_round_trips() {
         let Some(mut s) = session().await else { return };
-        one(&mut s, "if db_id('olv_lab') is null create database olv_lab").await;
+        one(
+            &mut s,
+            "if db_id('olv_lab') is null create database olv_lab",
+        )
+        .await;
         s.use_namespace("olv_lab").await.unwrap();
         let (_, [parent, child, _]) = crate::ddl_check::check(&mut s, Some("dbo"), "varchar").await;
-        assert!(parent.contains("PRIMARY KEY CLUSTERED ([a], [b])"), "{parent}");
-        assert!(child.contains("FOREIGN KEY ([a], [b]) REFERENCES [dbo].[olv_dp_"), "{child}");
+        assert!(
+            parent.contains("PRIMARY KEY CLUSTERED ([a], [b])"),
+            "{parent}"
+        );
+        assert!(
+            child.contains("FOREIGN KEY ([a], [b]) REFERENCES [dbo].[olv_dp_"),
+            "{child}"
+        );
     }
 
     #[tokio::test]
