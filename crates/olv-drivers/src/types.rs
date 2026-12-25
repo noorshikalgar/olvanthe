@@ -362,6 +362,19 @@ pub trait Session: Send {
     async fn commit(&mut self) -> Result<(), DriverError>;
     async fn rollback(&mut self) -> Result<(), DriverError>;
 
+    /// Before a statement inside an open transaction: a point to go back to
+    /// if it fails, so one bad statement does not spoil the work before it.
+    /// `true` when a point was set. Only PostgreSQL needs it: there one
+    /// failed statement breaks the whole transaction.
+    async fn statement_guard(&mut self) -> bool {
+        false
+    }
+
+    /// After a guarded statement: keep it (`ok`) or undo just that one.
+    async fn statement_guard_end(&mut self, ok: bool) {
+        let _ = ok;
+    }
+
     /// Tables and views, for the schema tree and autocomplete.
     async fn list_tables(&mut self) -> Result<Vec<TableRef>, DriverError>;
 

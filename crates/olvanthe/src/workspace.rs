@@ -34,6 +34,7 @@ use uuid::Uuid;
 
 use crate::actions::*;
 use crate::cli;
+use crate::plain_errors;
 use crate::colors::type_scale as ts;
 use crate::grid::ResultDelegate;
 use crate::io::{self, Mailbox};
@@ -170,6 +171,11 @@ pub(crate) struct ConnectionForm {
     /// Host, database, user and file edits keep the Name hint current.
     _name_hint: Vec<Subscription>,
     environment: Environment,
+    /// Safety switches, all off for a new connection: the user picks them,
+    /// the environment does not.
+    read_only: bool,
+    manual_commit: bool,
+    confirm_by_name: bool,
     pub(crate) name: Entity<InputState>,
     pub(crate) host: Entity<InputState>,
     pub(crate) port: Entity<InputState>,
@@ -4089,7 +4095,7 @@ impl Workspace {
         if !confirmed {
             if let Some(d) = statements.iter().find_map(|s| olv_sql::classify(s)) {
                 let target = d.target.map(|t| format!(" ({t})")).unwrap_or_default();
-                let confirm = config.environment.requires_typed_confirmation().then(|| {
+                let confirm = config.confirms_by_name().then(|| {
                     cx.new(|cx| {
                         InputState::new(window, cx)
                             .placeholder(format!("Type {} to confirm", config.name))
@@ -4118,6 +4124,7 @@ impl Workspace {
 
         let manual = self.doc.commit_mode == CommitMode::Manual;
         let mut need_begin = manual && !self.doc.tx_open;
+        let mut in_tx = manual && self.doc.tx_open;
         self.doc.table.update(cx, |t, cx| {
             t.delegate_mut().reset(Vec::new());
             t.refresh(cx);
@@ -4163,6 +4170,7 @@ impl Workspace {
             let last = statements.len().saturating_sub(1);
             for (i, sql) in statements.into_iter().enumerate() {
                 let wrote = !olv_sql::is_read_only(&sql);
+                let mut began_here = false;
                 if need_begin && wrote {
                     if let Err(e) = s.begin().await {
                         out.push(RunEvent::StatementDone {
@@ -4173,7 +4181,11 @@ impl Workspace {
                         break;
                     }
                     need_begin = false;
+                    began_here = true;
                 }
+                // Inside the user's transaction: a failure undoes only this
+                // statement, the work before it still waits for Commit.
+                let guarded = in_tx && s.statement_guard().await;
                 let mut sink = MailboxSink {
                     out: out.clone(),
                     sent: 0,
@@ -4186,6 +4198,18 @@ impl Workspace {
                     s.execute(&sql, &mut sink).await
                 };
                 let failed = result.is_err();
+                if guarded {
+                    s.statement_guard_end(!failed).await;
+                }
+                if began_here {
+                    if failed {
+                        // The transaction holds nothing but this failure:
+                        // end it, or it would stay open and broken unseen.
+                        let _ = s.rollback().await;
+                    } else {
+                        in_tx = true;
+                    }
+                }
                 out.push(RunEvent::StatementDone { sql, result, wrote });
                 if failed {
                     break;
@@ -4344,7 +4368,12 @@ impl Workspace {
                                 Some(at) => at..word_end(&sql, at - o) + o,
                                 None => o..o + sql.len(),
                             };
-                            self.mark_error(range, e.message.clone(), cx);
+                            let mark = if e.code.as_deref() == Some(plain_errors::BROKEN_TX) {
+                                format!("{}\n{}", e.message, plain_errors::BROKEN_TX_PLAIN)
+                            } else {
+                                e.message.clone()
+                            };
+                            self.mark_error(range, mark, cx);
                         }
                         if let Some(p) = e.position {
                             text.push_str(&format!(" (at character {})", p + 1));
@@ -4642,7 +4671,11 @@ impl Workspace {
 
     fn finish_transaction(&mut self, commit: bool, window: &mut Window, cx: &mut Context<Self>) {
         let doc_id = self.doc.id();
-        if !self.doc.tx_open {
+        // A broken transaction the tab did not start (a typed BEGIN) can
+        // still be rolled back from the error's button.
+        let broken = !commit
+            && matches!(&self.doc.run, RunState::Failed(e) if e.code.as_deref() == Some(plain_errors::BROKEN_TX));
+        if !self.doc.tx_open && !broken {
             return;
         }
         let ConnState::Connected { session, .. } = &self.doc.conn else {
@@ -4680,10 +4713,19 @@ impl Workspace {
                             this.doc.tx_statements = 0;
                             this.doc.tx_since = None;
                             let verb = if commit { "Committed" } else { "Rolled back" };
-                            this.info(
-                                Level::Info,
-                                format!("{verb} {n} statement{}.", if n == 1 { "" } else { "s" }),
-                            );
+                            if n == 0 {
+                                this.info(Level::Info, format!("{verb}. The tab is ready to run again."));
+                            } else {
+                                this.info(
+                                    Level::Info,
+                                    format!("{verb} {n} statement{}.", if n == 1 { "" } else { "s" }),
+                                );
+                            }
+                            if let RunState::Failed(e) = &this.doc.run {
+                                if e.code.as_deref() == Some(plain_errors::BROKEN_TX) {
+                                    this.doc.run = RunState::Idle;
+                                }
+                            }
                         }
                         Err(e) => this.info(Level::Error, e.message),
                     }
@@ -4882,6 +4924,9 @@ impl Workspace {
             has_password,
             engine,
             environment: s.map_or(Environment::Local, |c| c.environment),
+            read_only: s.is_some_and(|c| c.is_read_only()),
+            manual_commit: s.is_some_and(|c| c.commit_mode() == CommitMode::Manual),
+            confirm_by_name: s.is_some_and(|c| c.confirms_by_name()),
             url,
             focus: cx.focus_handle(),
             before,
@@ -5081,8 +5126,8 @@ impl Workspace {
         if name.is_empty() {
             name = crate::conn_url::default_name(form.engine, &host, &database, &user, &path);
         }
-        // Editing keeps what the dialog does not show (folder, read-only,
-        // commit mode, start-up SQL) and the id everything points at.
+        // Editing keeps what the dialog does not show (folder,
+        // start-up SQL) and the id everything points at.
         let mut config = match saved {
             Some(mut c) => {
                 c.name = name;
@@ -5091,6 +5136,15 @@ impl Workspace {
             None => ConnectionConfig::new(name, form.engine),
         };
         config.environment = form.environment;
+        if form.engine != Engine::Ssh {
+            config.read_only = Some(form.read_only);
+            config.commit_mode = form.engine.has_transactions().then_some(if form.manual_commit {
+                CommitMode::Manual
+            } else {
+                CommitMode::Auto
+            });
+            config.confirm_by_name = Some(form.confirm_by_name);
+        }
         if form.engine != Engine::Sqlite {
             config.via = form.via;
         }
@@ -7363,10 +7417,15 @@ impl Workspace {
                         .child(env_btn(Environment::Staging))
                         .child(env_btn(Environment::Prod)),
                 )
-                .when(f.environment == Environment::Prod, |d| {
-                    d.child(small_text("Prod opens read-only, with manual commit."))
+                .when(f.environment == Environment::Prod && f.engine != Engine::Ssh, |d| {
+                    d.child(small_text(
+                        "Prod: the switches below can guard against a slip. Your choice.",
+                    ))
                 }),
         );
+        if f.engine != Engine::Ssh {
+            body = body.child(self.render_safety_switches(f, cx));
+        }
         // Last: most connections keep the default.
         if has_tls_settings(f.engine) {
             body = body.child(self.render_tls_fields(f, cx));
@@ -7468,6 +7527,7 @@ impl Workspace {
                         .child(
                             div()
                                 .id("conn-dialog-body")
+                                .debug_selector(|| "conn-dialog-body".into())
                                 .flex_1()
                                 .min_w_0()
                                 .overflow_y_scrollbar()
@@ -7482,6 +7542,75 @@ impl Workspace {
     /// The tab's connection: environment colour and name.
     /// Picking another one points this tab at it (refused while a
     /// transaction is open, like any switch).
+    /// Read-only, manual commit and confirm-by-name: one switch each, off
+    /// unless the user turns it on. One compact row; each switch's tooltip
+    /// says what it does. The switch and its word are one click target.
+    fn render_safety_switches(&self, f: &ConnectionForm, cx: &mut Context<Self>) -> Div {
+        type Flip = fn(&mut ConnectionForm);
+        let item = |id: &'static str, name: &'static str, about: &'static str, on: bool, flip: Flip| {
+            h_flex()
+                .id(id)
+                .debug_selector(move || id.to_string())
+                .gap_2()
+                .py(px(4.))
+                .px_2()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(|d| d.bg(colors::bg_elevated()))
+                .child(
+                    gpui_kit::component::switch::Switch::new(SharedString::from(format!("{id}-switch")))
+                        .checked(on)
+                        .tab_stop(false),
+                )
+                .child(div().text_size(px(ts::BODY)).child(name))
+                .tooltip(move |w, cx| crate::menu_state::Tip::new(about).build(w, cx))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(form) = &mut this.form {
+                        flip(form);
+                    }
+                    cx.notify();
+                }))
+        };
+        v_flex()
+            .gap_1()
+            .child(
+                div()
+                    .text_size(px(ts::SMALL))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(colors::text_soft())
+                    .child("Safety"),
+            )
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .ml(px(-8.))
+                    .child(item(
+                        "form-read-only",
+                        "Read-only",
+                        "Statements that change data or structure are not run.",
+                        f.read_only,
+                        |f| f.read_only = !f.read_only,
+                    ))
+                    .when(f.engine.has_transactions(), |d| {
+                        d.child(item(
+                            "form-manual-commit",
+                            "Manual commit",
+                            "Changes wait until you Commit. Off: each statement is saved at once.",
+                            f.manual_commit,
+                            |f| f.manual_commit = !f.manual_commit,
+                        ))
+                    })
+                    .child(item(
+                        "form-confirm-name",
+                        "Confirm by name",
+                        "DROP, TRUNCATE and DELETE without WHERE always ask first. On: you also type the connection name.",
+                        f.confirm_by_name,
+                        |f| f.confirm_by_name = !f.confirm_by_name,
+                    )),
+            )
+    }
+
     fn render_connection_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let cfg = self.active_config();
         let tip = cfg
@@ -9549,6 +9678,43 @@ impl Workspace {
                                     ),
                             )
                         })
+                        // The transaction is broken: say why and offer the way out.
+                        .when(e.code.as_deref() == Some(plain_errors::BROKEN_TX), |d| {
+                            d.child(
+                                h_flex()
+                                    .pt_1()
+                                    .gap_2()
+                                    .child(small_text(plain_errors::BROKEN_TX_PLAIN))
+                                    .child(
+                                        button("broken-tx-rollback")
+                                            .debug_selector(|| "broken-tx-rollback".into())
+                                            .small()
+                                            .primary()
+                                            .label("Roll back")
+                                            .tooltip(format!(
+                                                "Undo the open transaction ({}+Alt+Backspace)",
+                                                mod_key()
+                                            ))
+                                            .on_click(cx.listener(|this, _, w, cx| {
+                                                this.finish_transaction(false, w, cx)
+                                            })),
+                                    ),
+                            )
+                        })
+                        // A failure inside an open transaction undid only itself.
+                        .when(
+                            !stopped
+                                && self.doc.tx_open
+                                && e.code.as_deref() != Some(plain_errors::BROKEN_TX),
+                            |d| {
+                                let n = self.doc.tx_statements;
+                                d.child(div().debug_selector(|| "tx-kept".into()).child(small_text(format!(
+                                    "This statement changed nothing. Your {n} earlier change{} still wait{} for Commit.",
+                                    if n == 1 { "" } else { "s" },
+                                    if n == 1 { "s" } else { "" }
+                                ))))
+                            },
+                        )
                         // The user wants to fix it: take them to the spot.
                         .when_some(self.doc.error_at, |d, at| {
                             let text = self.doc.editor.read(cx).value().to_string();

@@ -2,6 +2,12 @@
 //! what to check. The raw text stays in Messages and on hover; this is the
 //! line a person reads first.
 
+/// PostgreSQL's "current transaction is aborted" (25P02): an earlier
+/// statement failed and the server ignores the rest until a rollback.
+pub const BROKEN_TX: &str = "25P02";
+pub const BROKEN_TX_PLAIN: &str =
+    "An earlier statement in this transaction failed, so PostgreSQL ignores everything until you roll back.";
+
 /// A plain reading of why a connection failed, or `None` when the text is
 /// not one we know (then the raw text is shown as it is).
 pub fn connect_problem(raw: &str) -> Option<&'static str> {

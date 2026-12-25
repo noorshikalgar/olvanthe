@@ -2893,11 +2893,43 @@ fn panel_sizes_survive_a_restart(cx: &mut TestAppContext) {
 /// Fails if it is not on screen (hidden things cannot be clicked).
 fn click(f: &mut Fixture, sel: &'static str) {
     f.cx.run_until_parked();
+    scroll_dialog_to(f, sel);
     let b =
         f.cx.debug_bounds(sel)
             .unwrap_or_else(|| panic!("{sel} is not on screen"));
     f.cx.simulate_click(b.center(), gpui::Modifiers::none());
     f.cx.run_until_parked();
+}
+
+/// The connection dialog scrolls inside: wheel it, as a person would,
+/// until `sel` sits between its header and its footer.
+fn scroll_dialog_to(f: &mut Fixture, sel: &'static str) {
+    for _ in 0..16 {
+        let (Some(head), Some(foot), Some(b)) = (
+            f.cx.debug_bounds("form-close"),
+            f.cx.debug_bounds("form-save"),
+            f.cx.debug_bounds(sel),
+        ) else {
+            return;
+        };
+        let (top, bottom) = (head.origin.y + head.size.height, foot.origin.y - gpui::px(8.));
+        let below = b.origin.y + b.size.height > bottom;
+        let above = b.origin.y < top;
+        // The footer's own buttons and the header need no scrolling.
+        if !(below || above) || b.origin.y >= foot.origin.y - gpui::px(2.) && sel.starts_with("form-")
+            && matches!(sel, "form-save" | "form-cancel" | "form-test" | "form-close")
+        {
+            return;
+        }
+        let dy = if below { -120. } else { 120. };
+        let at = gpui::point(b.origin.x + gpui::px(4.), top + gpui::px(40.));
+        f.cx.simulate_event(gpui::ScrollWheelEvent {
+            position: at,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(dy))),
+            ..Default::default()
+        });
+        f.cx.run_until_parked();
+    }
 }
 
 fn on_screen(f: &mut Fixture, sel: &'static str) -> bool {
@@ -4100,6 +4132,95 @@ fn commit_and_rollback_with_the_mouse(cx: &mut TestAppContext) {
     click(&mut f, "commit");
     wait(&mut f, "committed", |w| !w.doc.tx_open);
     assert_eq!(count_items(&f), 4);
+}
+
+/// Manual commit: the first write fails. The BEGIN it sent is rolled back
+/// at once, so no transaction sits there broken and unseen, and the next
+/// write starts cleanly.
+#[gpui::test]
+fn a_failed_first_write_leaves_no_transaction(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    click(&mut f, "commit-mode");
+    set_sql(&mut f, "insert into nope (name) values ('x')");
+    click(&mut f, "run");
+    wait(&mut f, "failed", |w| matches!(w.doc.run, RunState::Failed(_)));
+    assert!(f.ws.read_with(&f.cx, |w, _| !w.doc.tx_open));
+    assert!(!on_screen(&mut f, "rollback"), "nothing to roll back");
+
+    set_sql(&mut f, "insert into items (name) values ('y')");
+    click(&mut f, "run");
+    wait(&mut f, "insert in a new transaction", |w| finished(w) && w.doc.tx_open);
+    click(&mut f, "commit");
+    wait(&mut f, "committed", |w| !w.doc.tx_open);
+    assert_eq!(count_items(&f), 4);
+}
+
+/// A failure inside an open transaction undoes only itself: the earlier
+/// change still waits for Commit, and the panel says so.
+#[gpui::test]
+fn a_failure_in_a_transaction_keeps_the_earlier_work(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    click(&mut f, "commit-mode");
+    set_sql(&mut f, "insert into items (name) values ('x')");
+    click(&mut f, "run");
+    wait(&mut f, "insert in a transaction", |w| finished(w) && w.doc.tx_open);
+    set_sql(&mut f, "insert into nope (name) values ('y')");
+    click(&mut f, "run");
+    wait(&mut f, "failed", |w| matches!(w.doc.run, RunState::Failed(_)));
+    f.ws.read_with(&f.cx, |w, _| {
+        assert!(w.doc.tx_open, "the transaction stays open");
+        assert_eq!(w.doc.tx_statements, 1);
+    });
+    assert!(on_screen(&mut f, "tx-kept"));
+    click(&mut f, "commit");
+    wait(&mut f, "committed", |w| !w.doc.tx_open);
+    assert_eq!(count_items(&f), 4, "the first insert was kept");
+}
+
+/// Prod forces nothing: a new connection's safety switches start off and
+/// are saved as set. A connection saved before the switches shows what it
+/// did then (Prod: all on), and the user can turn them off.
+#[gpui::test]
+fn safety_switches_are_the_users_choice(cx: &mut TestAppContext) {
+    use olv_core::{CommitMode, Engine};
+    let mut f = setup(cx, Environment::Local);
+    f.cx.simulate_keystrokes("ctrl-n");
+    f.cx.run_until_parked();
+    click(&mut f, "env-Prod");
+    let switches = |f: &Fixture| {
+        f.ws.read_with(&f.cx, |w, _| {
+            let form = w.form.as_ref().unwrap();
+            (form.read_only, form.manual_commit, form.confirm_by_name)
+        })
+    };
+    assert_eq!(switches(&f), (false, false, false), "Prod turns nothing on");
+    click(&mut f, "form-manual-commit");
+    assert_eq!(switches(&f), (false, true, false));
+    click(&mut f, "eng-ch");
+    assert!(!on_screen(&mut f, "form-manual-commit"), "no transactions there");
+    assert!(on_screen(&mut f, "form-read-only"));
+    click(&mut f, "form-cancel");
+
+    let mut old = ConnectionConfig::new("old-prod", Engine::Postgres);
+    old.environment = Environment::Prod;
+    old.host = Some("db.corp".into());
+    let id = old.id;
+    f.ws.update(&mut f.cx, |w, _| w.store.upsert(old).unwrap());
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.edit_connection(id, window, cx)));
+    f.cx.run_until_parked();
+    assert_eq!(switches(&f), (true, true, true), "saved before: as it was");
+    click(&mut f, "form-read-only");
+    click(&mut f, "form-manual-commit");
+    click(&mut f, "form-confirm-name");
+    click(&mut f, "form-save");
+    f.cx.run_until_parked();
+    f.ws.read_with(&f.cx, |w, _| {
+        let c = w.store.get(id).expect("saved");
+        assert!(!c.is_read_only());
+        assert_eq!(c.commit_mode(), CommitMode::Auto);
+        assert!(!c.confirms_by_name());
+    });
 }
 
 /// Ctrl+Tab goes round the tabs; the all-tabs menu jumps to one.

@@ -84,15 +84,19 @@ impl Environment {
         }
     }
 
+    // The defaults below apply only to connections saved before the
+    // connection form had its own switches: the form now saves each one,
+    // all off unless the user turns them on. Nothing is forced by Prod.
+
     /// Prod opens read-only unless the connection says otherwise.
     pub fn default_read_only(self) -> bool {
         matches!(self, Environment::Prod)
     }
 
-    /// Staging and Prod use manual commit by default.
+    /// Prod uses manual commit by default; Staging, like the rest, auto.
     pub fn default_commit_mode(self) -> CommitMode {
         match self {
-            Environment::Staging | Environment::Prod => CommitMode::Manual,
+            Environment::Prod => CommitMode::Manual,
             _ => CommitMode::Auto,
         }
     }
@@ -290,6 +294,10 @@ pub struct ConnectionConfig {
     /// Overrides the environment's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_mode: Option<CommitMode>,
+    /// Dangerous statements ask for the connection's name to be typed.
+    /// Overrides the environment's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_by_name: Option<bool>,
     /// SQL run right after connecting, e.g. `SET search_path = app`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub init_sql: Option<String>,
@@ -324,6 +332,7 @@ impl ConnectionConfig {
             path: None,
             read_only: None,
             commit_mode: None,
+            confirm_by_name: None,
             init_sql: None,
             ssh_auth: None,
             via: None,
@@ -379,6 +388,12 @@ impl ConnectionConfig {
             .unwrap_or_else(|| self.environment.default_read_only())
     }
 
+    /// Dangerous statements ask for the name to be typed, not just a yes.
+    pub fn confirms_by_name(&self) -> bool {
+        self.confirm_by_name
+            .unwrap_or_else(|| self.environment.requires_typed_confirmation())
+    }
+
     /// Manual commit needs transactions; engines without them stay on auto.
     pub fn commit_mode(&self) -> CommitMode {
         if !self.engine.has_transactions() {
@@ -431,6 +446,23 @@ mod tests {
         c.commit_mode = Some(CommitMode::Manual);
         assert_eq!(c.commit_mode(), CommitMode::Auto);
         assert!(c.is_read_only(), "still read-only");
+    }
+
+    #[test]
+    fn staging_is_auto_commit_and_switches_win() {
+        let mut c = ConnectionConfig::new("stage", Engine::Postgres);
+        c.environment = Environment::Staging;
+        assert_eq!(c.commit_mode(), CommitMode::Auto);
+        assert!(!c.is_read_only());
+        assert!(!c.confirms_by_name());
+        // A Prod connection saved by the form with every switch off.
+        c.environment = Environment::Prod;
+        c.read_only = Some(false);
+        c.commit_mode = Some(CommitMode::Auto);
+        c.confirm_by_name = Some(false);
+        assert!(!c.is_read_only());
+        assert_eq!(c.commit_mode(), CommitMode::Auto);
+        assert!(!c.confirms_by_name());
     }
 
     #[test]

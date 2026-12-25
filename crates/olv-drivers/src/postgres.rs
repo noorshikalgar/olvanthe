@@ -495,6 +495,24 @@ impl Session for PgSession {
         self.simple("ROLLBACK").await
     }
 
+    // Like psql's ON_ERROR_ROLLBACK: a failed statement is undone back to
+    // here and the transaction stays usable. A paged cursor DECLAREd after
+    // the point survives RELEASE. Errors are let go: a statement that ended
+    // the transaction itself (COMMIT, ROLLBACK) took the point with it.
+    async fn statement_guard(&mut self) -> bool {
+        if self.close_paged().await.is_err() {
+            return false;
+        }
+        self.simple("SAVEPOINT olv_stmt").await.is_ok()
+    }
+
+    async fn statement_guard_end(&mut self, ok: bool) {
+        if !ok {
+            let _ = self.simple("ROLLBACK TO SAVEPOINT olv_stmt").await;
+        }
+        let _ = self.simple("RELEASE SAVEPOINT olv_stmt").await;
+    }
+
     /// Reads through a cursor: `DECLARE` then `FETCH`, so the server keeps
     /// the rest of the result and nothing is run twice. Outside a
     /// transaction it opens one (a cursor lives in one) and ends it with
@@ -1552,6 +1570,42 @@ mod tests {
         c.user = Some(user.into());
         c.database = Some(db.into());
         Some((c, pass))
+    }
+
+    /// In an open transaction a failed statement breaks it (25P02 after);
+    /// with the statement guard only that statement is undone and the
+    /// work before it stays, paged reads included.
+    #[tokio::test]
+    async fn the_statement_guard_keeps_a_transaction_usable() {
+        let Some((cfg, pass)) = config() else { return };
+        let mut s = PgSession::connect(&cfg, pass.as_deref()).await.unwrap();
+        let mut sink = CollectSink::default();
+        s.execute("create temp table olv_guard (id int)", &mut sink).await.unwrap();
+
+        // Unguarded: one failure spoils the rest.
+        s.begin().await.unwrap();
+        s.execute("insert into olv_guard values (1)", &mut sink).await.unwrap();
+        assert!(s.execute("insert into nope values (1)", &mut sink).await.is_err());
+        let e = s.execute("select 1", &mut sink).await.unwrap_err();
+        assert_eq!(e.code.as_deref(), Some("25P02"));
+        s.rollback().await.unwrap();
+
+        // Guarded: the failure undoes only itself.
+        s.begin().await.unwrap();
+        assert!(s.statement_guard().await);
+        let ok = s.execute("insert into olv_guard values (1)", &mut sink).await.is_ok();
+        s.statement_guard_end(ok).await;
+        assert!(s.statement_guard().await);
+        let ok = s.execute("insert into nope values (1)", &mut sink).await.is_ok();
+        s.statement_guard_end(ok).await;
+        assert!(!ok);
+        assert!(s.statement_guard().await);
+        let mut rows = CollectSink::default();
+        let r = s.execute_paged("select count(*) from olv_guard", 100, &mut rows).await;
+        s.statement_guard_end(r.is_ok()).await;
+        r.unwrap();
+        assert_eq!(rows.rows, vec![vec![Value::Int(1)]], "the first insert is still there");
+        s.commit().await.unwrap();
     }
 
     #[tokio::test]

@@ -196,10 +196,7 @@ impl AppHost {
                 config.environment.label()
             ),
         };
-        let expect = config
-            .environment
-            .requires_typed_confirmation()
-            .then(|| config.name.clone());
+        let expect = config.confirms_by_name().then(|| config.name.clone());
         let yes = self.ask(|reply| UiCall::Confirm {
             message,
             sql: sql.to_owned(),

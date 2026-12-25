@@ -201,6 +201,10 @@ pub fn apply_to_theme(theme: &mut Theme) {
     c.button_secondary_hover = bg_selected().into();
     c.button_secondary_foreground = text().into();
     c.muted = bg_panel().into();
+    // Switches: off is a mid-grey track (the kit's own was dark on dark and
+    // hard to see), the knob the page colour on and off alike.
+    c.switch = text_muted().into();
+    c.switch_thumb = bg_base().into();
     // Hover and keyboard highlight in menus and lists: one step lighter than
     // the menu (darker in Daylight), never the kit's own near-black.
     c.accent = bg_selected().into();
