@@ -58,6 +58,146 @@ const FETCH_CHUNK: usize = 10_000;
 const CONNECT_WAIT: Duration = Duration::from_secs(15);
 
 impl PgSession {
+    /// One read of table sizes and row estimates.
+    async fn read_stats(
+        &mut self,
+        only: Option<&TableRef>,
+    ) -> Result<Vec<(TableRef, TableStats)>, DriverError> {
+        // reltuples is the planner's estimate (-1 or 0 before the first
+        // ANALYZE on new servers); sizes come from the files on disk.
+        let schema = only.map(|t| t.schema.clone().unwrap_or_else(|| "public".into()));
+        let name = only.map(|t| t.name.clone());
+        let rows = self
+            .client
+            .query(
+                &format!(
+                    "select n.nspname::text, c.relname::text, c.reltuples::float8, \
+                       pg_table_size(c.oid)::int8, pg_indexes_size(c.oid)::int8, \
+                       c.relpages > 0 or c.reltuples > 0 \
+                     from pg_class c join pg_namespace n on n.oid = c.relnamespace \
+                     where c.relkind in ('r', 'p', 'm') {RELS} \
+                       and ($1::text is null or (n.nspname = $1 and c.relname = $2)) \
+                     order by 1, 2"
+                ),
+                &[&schema, &name],
+            )
+            .await
+            .map_err(|e| map_err(&e))?;
+        Ok(rows
+            .iter()
+            .map(|r| {
+                let tuples: f64 = r.get(2);
+                let analyzed: bool = r.get(5);
+                (
+                    TableRef {
+                        schema: Some(r.get(0)),
+                        name: r.get(1),
+                        kind: TableKind::Table,
+                    },
+                    TableStats {
+                        rows: (tuples >= 0. && (analyzed || tuples > 0.)).then_some(tuples as u64),
+                        // NULL when the table was dropped while we read.
+                        data_bytes: r.get::<_, Option<i64>>(3).map(|v| v as u64),
+                        index_bytes: r.get::<_, Option<i64>>(4).map(|v| v as u64),
+                    },
+                )
+            })
+            .collect())
+    }
+
+    /// One read of the whole model (tables, columns, indexes, foreign keys).
+    async fn read_model(&mut self) -> Result<Vec<(TableRef, TableDetail)>, DriverError> {
+        use std::collections::HashMap;
+        const USER: &str = "n.nspname not in ('pg_catalog', 'information_schema') \
+                            and n.nspname not like 'pg_toast%' and n.nspname not like 'pg_temp%'";
+        let tables = self.list_tables().await?;
+        let key = |s: String, t: String| (s, t);
+        let mut details: HashMap<(String, String), TableDetail> = HashMap::new();
+        let client = &self.client;
+        let q = |sql: String| async move { client.query(&sql, &[]).await.map_err(|e| map_err(&e)) };
+
+        for r in q(format!(
+            "select n.nspname::text, c.relname::text, a.attname::text, \
+               format_type(a.atttypid, a.atttypmod), not a.attnotnull, \
+               coalesce(a.attnum = any(pk.indkey), false) \
+             from pg_attribute a \
+             join pg_class c on c.oid = a.attrelid and c.relkind in ('r', 'p', 'v', 'm', 'f') \
+             join pg_namespace n on n.oid = c.relnamespace \
+             left join pg_index pk on pk.indrelid = c.oid and pk.indisprimary \
+             where {USER} and a.attnum > 0 and not a.attisdropped \
+             order by 1, 2, a.attnum"
+        ))
+        .await?
+        {
+            details
+                .entry(key(r.get(0), r.get(1)))
+                .or_default()
+                .columns
+                .push(ColumnInfo {
+                    name: r.get(2),
+                    data_type: text(&r, 3),
+                    nullable: r.get(4),
+                    default: None,
+                    primary_key: r.get(5),
+                    comment: None,
+                    extra: None,
+                });
+        }
+        for r in q(format!(
+            "select n.nspname::text, c.relname::text, ic.relname::text, i.indisunique, i.indisprimary, \
+               array(select pg_get_indexdef(i.indexrelid, k, true) \
+                     from generate_series(1, i.indnkeyatts) k) \
+             from pg_index i \
+             join pg_class c on c.oid = i.indrelid \
+             join pg_namespace n on n.oid = c.relnamespace \
+             join pg_class ic on ic.oid = i.indexrelid \
+             where {USER} \
+             order by 1, 2, i.indisprimary desc, ic.relname"
+        ))
+        .await?
+        {
+            details.entry(key(r.get(0), r.get(1))).or_default().indexes.push(IndexInfo {
+                name: r.get(2),
+                unique: r.get(3),
+                primary: r.get(4),
+                columns: texts(&r, 5),
+            });
+        }
+        for r in q(format!(
+            "select n.nspname::text, c.relname::text, con.conname::text, \
+               array(select a.attname::text from unnest(con.conkey) with ordinality u(n, o) \
+                     join pg_attribute a on a.attrelid = con.conrelid and a.attnum = u.n order by u.o), \
+               fn.nspname::text, fc.relname::text, \
+               array(select a.attname::text from unnest(con.confkey) with ordinality u(n, o) \
+                     join pg_attribute a on a.attrelid = con.confrelid and a.attnum = u.n order by u.o) \
+             from pg_constraint con \
+             join pg_class c on c.oid = con.conrelid \
+             join pg_namespace n on n.oid = c.relnamespace \
+             join pg_class fc on fc.oid = con.confrelid \
+             join pg_namespace fn on fn.oid = fc.relnamespace \
+             where con.contype = 'f' and {USER} \
+             order by 1, 2, con.conname"
+        ))
+        .await?
+        {
+            details.entry(key(r.get(0), r.get(1))).or_default().foreign_keys.push(ForeignKey {
+                name: r.get(2),
+                columns: texts(&r, 3),
+                ref_schema: Some(r.get(4)),
+                ref_table: r.get(5),
+                ref_columns: texts(&r, 6),
+            });
+        }
+        Ok(tables
+            .into_iter()
+            .map(|t| {
+                let k = (t.schema.clone().unwrap_or_default(), t.name.clone());
+                let d = details.remove(&k).unwrap_or_default();
+                (t, d)
+            })
+            .collect())
+    }
+
     pub async fn connect(
         config: &ConnectionConfig,
         password: Option<&str>,
@@ -682,45 +822,15 @@ impl Session for PgSession {
         &mut self,
         only: Option<&TableRef>,
     ) -> Result<Vec<(TableRef, TableStats)>, DriverError> {
-        // reltuples is the planner's estimate (-1 or 0 before the first
-        // ANALYZE on new servers); sizes come from the files on disk.
-        let schema = only.map(|t| t.schema.clone().unwrap_or_else(|| "public".into()));
-        let name = only.map(|t| t.name.clone());
-        let rows = self
-            .client
-            .query(
-                &format!(
-                    "select n.nspname::text, c.relname::text, c.reltuples::float8, \
-                       pg_table_size(c.oid)::int8, pg_indexes_size(c.oid)::int8, \
-                       c.relpages > 0 or c.reltuples > 0 \
-                     from pg_class c join pg_namespace n on n.oid = c.relnamespace \
-                     where c.relkind in ('r', 'p', 'm') {RELS} \
-                       and ($1::text is null or (n.nspname = $1 and c.relname = $2)) \
-                     order by 1, 2"
-                ),
-                &[&schema, &name],
-            )
-            .await
-            .map_err(|e| map_err(&e))?;
-        Ok(rows
-            .iter()
-            .map(|r| {
-                let tuples: f64 = r.get(2);
-                let analyzed: bool = r.get(5);
-                (
-                    TableRef {
-                        schema: Some(r.get(0)),
-                        name: r.get(1),
-                        kind: TableKind::Table,
-                    },
-                    TableStats {
-                        rows: (tuples >= 0. && (analyzed || tuples > 0.)).then_some(tuples as u64),
-                        data_bytes: Some(r.get::<_, i64>(3) as u64),
-                        index_bytes: Some(r.get::<_, i64>(4) as u64),
-                    },
-                )
-            })
-            .collect())
+        // Sizes open each table's files: one dropped mid-read fails the
+        // query (XX000). Read again, like the model.
+        let mut tries = 0;
+        loop {
+            match self.read_stats(only).await {
+                Err(e) if tries < 4 && vanished_mid_read(&e) => tries += 1,
+                done => return done,
+            }
+        }
     }
 
     async fn referencing(&mut self, table: &TableRef) -> Result<Vec<Incoming>, DriverError> {
@@ -754,106 +864,28 @@ impl Session for PgSession {
                 },
                 key: ForeignKey {
                     name: r.get(2),
-                    columns: r.get(3),
+                    columns: texts(r, 3),
                     ref_schema: Some(schema.clone()),
                     ref_table: table.name.clone(),
-                    ref_columns: r.get(4),
+                    ref_columns: texts(r, 4),
                 },
             })
             .collect())
     }
 
     async fn schema_model(&mut self) -> Result<Vec<(TableRef, TableDetail)>, DriverError> {
-        use std::collections::HashMap;
-        const USER: &str = "n.nspname not in ('pg_catalog', 'information_schema') \
-                            and n.nspname not like 'pg_toast%' and n.nspname not like 'pg_temp%'";
-        let tables = self.list_tables().await?;
-        let key = |s: String, t: String| (s, t);
-        let mut details: HashMap<(String, String), TableDetail> = HashMap::new();
-        let client = &self.client;
-        let q = |sql: String| async move { client.query(&sql, &[]).await.map_err(|e| map_err(&e)) };
-
-        for r in q(format!(
-            "select n.nspname::text, c.relname::text, a.attname::text, \
-               format_type(a.atttypid, a.atttypmod), not a.attnotnull, \
-               coalesce(a.attnum = any(pk.indkey), false) \
-             from pg_attribute a \
-             join pg_class c on c.oid = a.attrelid and c.relkind in ('r', 'p', 'v', 'm', 'f') \
-             join pg_namespace n on n.oid = c.relnamespace \
-             left join pg_index pk on pk.indrelid = c.oid and pk.indisprimary \
-             where {USER} and a.attnum > 0 and not a.attisdropped \
-             order by 1, 2, a.attnum"
-        ))
-        .await?
-        {
-            details
-                .entry(key(r.get(0), r.get(1)))
-                .or_default()
-                .columns
-                .push(ColumnInfo {
-                    name: r.get(2),
-                    data_type: r.get(3),
-                    nullable: r.get(4),
-                    default: None,
-                    primary_key: r.get(5),
-                    comment: None,
-                    extra: None,
-                });
+        // Catalog functions read the live catalog, not the query's snapshot:
+        // a table dropped mid-read can fail the query ("could not open
+        // relation", "cache lookup failed", both XX000). Read again.
+        let mut tries = 0;
+        loop {
+            match self.read_model().await {
+                Err(e) if tries < 4 && vanished_mid_read(&e) => tries += 1,
+                done => return done,
+            }
         }
-        for r in q(format!(
-            "select n.nspname::text, c.relname::text, ic.relname::text, i.indisunique, i.indisprimary, \
-               array(select pg_get_indexdef(i.indexrelid, k, true) \
-                     from generate_series(1, i.indnkeyatts) k) \
-             from pg_index i \
-             join pg_class c on c.oid = i.indrelid \
-             join pg_namespace n on n.oid = c.relnamespace \
-             join pg_class ic on ic.oid = i.indexrelid \
-             where {USER} \
-             order by 1, 2, i.indisprimary desc, ic.relname"
-        ))
-        .await?
-        {
-            details.entry(key(r.get(0), r.get(1))).or_default().indexes.push(IndexInfo {
-                name: r.get(2),
-                unique: r.get(3),
-                primary: r.get(4),
-                columns: r.get(5),
-            });
-        }
-        for r in q(format!(
-            "select n.nspname::text, c.relname::text, con.conname::text, \
-               array(select a.attname::text from unnest(con.conkey) with ordinality u(n, o) \
-                     join pg_attribute a on a.attrelid = con.conrelid and a.attnum = u.n order by u.o), \
-               fn.nspname::text, fc.relname::text, \
-               array(select a.attname::text from unnest(con.confkey) with ordinality u(n, o) \
-                     join pg_attribute a on a.attrelid = con.confrelid and a.attnum = u.n order by u.o) \
-             from pg_constraint con \
-             join pg_class c on c.oid = con.conrelid \
-             join pg_namespace n on n.oid = c.relnamespace \
-             join pg_class fc on fc.oid = con.confrelid \
-             join pg_namespace fn on fn.oid = fc.relnamespace \
-             where con.contype = 'f' and {USER} \
-             order by 1, 2, con.conname"
-        ))
-        .await?
-        {
-            details.entry(key(r.get(0), r.get(1))).or_default().foreign_keys.push(ForeignKey {
-                name: r.get(2),
-                columns: r.get(3),
-                ref_schema: Some(r.get(4)),
-                ref_table: r.get(5),
-                ref_columns: r.get(6),
-            });
-        }
-        Ok(tables
-            .into_iter()
-            .map(|t| {
-                let k = (t.schema.clone().unwrap_or_default(), t.name.clone());
-                let d = details.remove(&k).unwrap_or_default();
-                (t, d)
-            })
-            .collect())
     }
+
 
     async fn view_reads(&mut self) -> Result<Vec<(TableRef, TableRef)>, DriverError> {
         let rows = self
@@ -1009,7 +1041,7 @@ impl Session for PgSession {
                     .iter()
                     .map(|r| {
                         let name: String = r.get(0);
-                        let ty: String = r.get(1);
+                        let ty = text(r, 1);
                         let not_null: bool = r.get(2);
                         let default: Option<String> = r.get(3);
                         let identity: String = r.get(4);
@@ -1051,7 +1083,7 @@ impl Session for PgSession {
                     .collect();
                 for r in &cons {
                     let name: String = r.get(0);
-                    let def: String = r.get(1);
+                    let Some(def) = r.get::<_, Option<String>>(1) else { continue };
                     lines.push(format!("    CONSTRAINT {name} {def}"));
                 }
                 let part: Option<String> = h.get(2);
@@ -1075,7 +1107,9 @@ impl Session for PgSession {
         ))
         .await?
         {
-            out.push(r.get(0));
+            if let Some(def) = r.get::<_, Option<String>>(0) {
+                out.push(def);
+            }
         }
         if let Some(c) = h.get::<_, Option<String>>(7) {
             let what = if kind == "v" {
@@ -1110,7 +1144,7 @@ impl Session for PgSession {
         .await?
         {
             let name: String = r.get(0);
-            let def: String = r.get(1);
+            let Some(def) = r.get::<_, Option<String>>(1) else { continue };
             out.push(format!("ALTER TABLE {qname} ADD CONSTRAINT {name} {def}"));
         }
         Ok(join_statements(out))
@@ -1192,7 +1226,7 @@ impl Session for PgSession {
                     name: r.get(0),
                     // "CHECK ((amount > 0))" → "(amount > 0)"
                     expr: {
-                        let def: String = r.get(1);
+                        let def = text(r, 1);
                         def.strip_prefix("CHECK ").map(str::to_owned).unwrap_or(def)
                     },
                 })
@@ -1201,7 +1235,7 @@ impl Session for PgSession {
                 .iter()
                 .map(|r| ColumnInfo {
                     name: r.get(0),
-                    data_type: r.get(1),
+                    data_type: text(r, 1),
                     nullable: r.get(2),
                     default: r.get(3),
                     primary_key: r.get(4),
@@ -1215,17 +1249,17 @@ impl Session for PgSession {
                     name: r.get(0),
                     unique: r.get(1),
                     primary: r.get(2),
-                    columns: r.get(3),
+                    columns: texts(r, 3),
                 })
                 .collect(),
             foreign_keys: fks
                 .iter()
                 .map(|r| ForeignKey {
                     name: r.get(0),
-                    columns: r.get(1),
+                    columns: texts(r, 1),
                     ref_schema: Some(r.get(2)),
                     ref_table: r.get(3),
-                    ref_columns: r.get(4),
+                    ref_columns: texts(r, 4),
                 })
                 .collect(),
         })
@@ -1511,6 +1545,31 @@ mod pg_tls {
     }
 }
 
+/// A text[] column from the catalog. A table dropped while we read leaves
+/// NULLs (pg_get_indexdef, attname of a vanished column): they are skipped,
+/// never a panic.
+fn texts(r: &tokio_postgres::Row, i: usize) -> Vec<String> {
+    r.try_get::<_, Option<Vec<Option<String>>>>(i)
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// A text column a catalog function fills (format_type, pg_get_*): empty
+/// when the object went away mid-read.
+fn text(r: &tokio_postgres::Row, i: usize) -> String {
+    r.try_get::<_, Option<String>>(i).ok().flatten().unwrap_or_default()
+}
+
+/// The server lost an object between finding it and reading it.
+fn vanished_mid_read(e: &DriverError) -> bool {
+    e.code.as_deref() == Some("XX000")
+        && (e.message.contains("could not open relation") || e.message.contains("cache lookup failed"))
+}
+
 fn map_err(e: &tokio_postgres::Error) -> DriverError {
     let Some(db) = e.as_db_error() else {
         let text = e.to_string();
@@ -1606,6 +1665,60 @@ mod tests {
         r.unwrap();
         assert_eq!(rows.rows, vec![vec![Value::Int(1)]], "the first insert is still there");
         s.commit().await.unwrap();
+    }
+
+    /// Catalog NULLs (an object dropped mid-read) are skipped, not a panic.
+    #[tokio::test]
+    async fn catalog_nulls_are_skipped() {
+        let Some((cfg, pass)) = config() else { return };
+        let s = PgSession::connect(&cfg, pass.as_deref()).await.unwrap();
+        let r = s
+            .client
+            .query_one("select array['a', null, 'b']::text[], null::text[], null::text, 'x'::text", &[])
+            .await
+            .unwrap();
+        assert_eq!(super::texts(&r, 0), ["a", "b"]);
+        assert!(super::texts(&r, 1).is_empty());
+        assert_eq!(super::text(&r, 2), "");
+        assert_eq!(super::text(&r, 3), "x");
+    }
+
+    /// Another session creates and drops tables (with an index and a foreign
+    /// key) while the whole model is read again and again: every read works.
+    #[tokio::test]
+    async fn the_model_reads_while_tables_come_and_go() {
+        let Some((cfg, pass)) = config() else { return };
+        let mut s = PgSession::connect(&cfg, pass.as_deref()).await.unwrap();
+        let mut other = PgSession::connect(&cfg, pass.as_deref()).await.unwrap();
+        let mut sink = CollectSink::default();
+        for sql in [
+            "drop schema if exists olv_race cascade",
+            "create schema olv_race",
+            "create table olv_race.base (id int primary key)",
+        ] {
+            s.execute(sql, &mut sink).await.unwrap();
+        }
+        let churn = tokio::spawn(async move {
+            let mut sink = CollectSink::default();
+            for i in 0..150 {
+                let t = format!("olv_race.t{}", i % 5);
+                for sql in [
+                    format!("drop table if exists {t}"),
+                    format!("create table {t} (id int primary key, b int references olv_race.base(id))"),
+                    format!("create index on {t} (b, (id + 1))"),
+                ] {
+                    let _ = other.execute(&sql, &mut sink).await;
+                }
+            }
+        });
+        let mut reads = 0;
+        while !churn.is_finished() {
+            s.schema_model().await.expect("the model reads while tables change");
+            reads += 1;
+        }
+        churn.await.unwrap();
+        assert!(reads > 0);
+        s.execute("drop schema olv_race cascade", &mut sink).await.unwrap();
     }
 
     #[tokio::test]
