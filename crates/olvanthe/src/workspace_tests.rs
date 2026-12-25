@@ -1053,6 +1053,14 @@ fn checks_and_comments_show_in_the_explorer(cx: &mut TestAppContext) {
     wait(&mut f, "tree has it", move |w| {
         w.doc.tables.iter().any(|x| x.name == name)
     });
+    // Found the way a user finds it in a database with many schemas.
+    let ws = f.ws.clone();
+    let find = t.clone();
+    f.cx.update(|window, cx| {
+        ws.update(cx, |w, cx| {
+            w.schema_filter.update(cx, |s, cx| s.set_value(&find, window, cx))
+        })
+    });
     click(&mut f, Box::leak(format!("tbl-{t}").into_boxed_str()));
     let q = t.clone();
     wait(&mut f, "described", move |w| {
@@ -4221,6 +4229,60 @@ fn safety_switches_are_the_users_choice(cx: &mut TestAppContext) {
         assert_eq!(c.commit_mode(), CommitMode::Auto);
         assert!(!c.confirms_by_name());
     });
+}
+
+/// A database with thousands of tables: the tree builds only the rows on
+/// screen (it used to build every one on every frame, and lagged), and
+/// scrolling reaches the last table.
+#[gpui::test]
+fn a_huge_tree_builds_only_what_is_on_screen(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let conn = rusqlite::Connection::open(&f.db).unwrap();
+    let mut sql = String::from("begin;");
+    for i in 0..3000 {
+        sql.push_str(&format!("create table t_{i:04} (id integer);"));
+    }
+    sql.push_str("commit;");
+    conn.execute_batch(&sql).unwrap();
+    drop(conn);
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| ws.update(cx, |w, cx| w.refresh_tables(window, cx)));
+    wait(&mut f, "tables read", |w| w.doc.tables.len() > 3000);
+
+    let rows = |f: &mut Fixture| {
+        f.cx.run_until_parked();
+        (0..3000)
+            .filter(|i| {
+                let sel: &'static str = Box::leak(format!("tbl-t_{i:04}").into_boxed_str());
+                f.cx.debug_bounds(sel).is_some()
+            })
+            .count()
+    };
+    let built = rows(&mut f);
+    assert!(built > 5 && built < 120, "built {built} table rows of 3000");
+    assert!(on_screen(&mut f, "tbl-t_0000"));
+    assert!(!on_screen(&mut f, "tbl-t_2999"));
+
+    let list = f.cx.debug_bounds("schema-scroll").expect("the tree");
+    for _ in 0..40 {
+        f.cx.simulate_event(gpui::ScrollWheelEvent {
+            position: list.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-4000.))),
+            ..Default::default()
+        });
+        f.cx.run_until_parked();
+    }
+    assert!(on_screen(&mut f, "tbl-t_2999"), "the end is reachable");
+    assert!(!on_screen(&mut f, "tbl-t_0000"));
+
+    // A find from down there starts at the top of its matches.
+    let ws = f.ws.clone();
+    f.cx.update(|window, cx| {
+        ws.update(cx, |w, cx| {
+            w.schema_filter.update(cx, |s, cx| s.set_value("t_00", window, cx))
+        })
+    });
+    assert!(on_screen(&mut f, "tbl-t_0000"), "the first match is in sight");
 }
 
 /// Ctrl+Tab goes round the tabs; the all-tabs menu jumps to one.

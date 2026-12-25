@@ -467,6 +467,10 @@ pub struct Workspace {
     reveal: Option<Uuid>,
     /// Side tree rows flipped from their default open/closed state.
     pub(crate) side_toggled: std::collections::HashSet<String>,
+    /// The database tree's virtual list, and the shape its heights are for.
+    pub(crate) tree_list: ListState,
+    pub(crate) tree_list_shape: std::cell::Cell<u64>,
+    pub(crate) tree_list_query: std::cell::RefCell<String>,
     /// Databases the side lists but no tab uses: their tables, loaded once.
     pub(crate) side_browse: HashMap<Uuid, sidebar::Browse>,
     /// `session.toml`: restored at start, saved as the user works.
@@ -1060,6 +1064,9 @@ impl Workspace {
             tabs: vec![MainTab::Query(first)],
             reveal: None,
             side_toggled: Default::default(),
+            tree_list: ListState::new(0, ListAlignment::Top, px(280.)),
+            tree_list_shape: std::cell::Cell::new(0),
+            tree_list_query: Default::default(),
             side_browse: Default::default(),
             session_path: std::path::PathBuf::new(),
             macros_dir: std::path::PathBuf::new(),

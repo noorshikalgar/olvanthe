@@ -102,10 +102,80 @@ pub(crate) fn generate_sql(
 
 /// Every word of `query` appears somewhere in `text` (any order, any case).
 fn matches_words(text: &str, query: &str) -> bool {
+    if query.trim().is_empty() {
+        return true;
+    }
     let text = text.to_lowercase();
     query
         .split_whitespace()
         .all(|w| text.contains(&w.to_lowercase()))
+}
+
+/// One row of the database tree, or one table with what is open under it.
+/// Plain data: the tree is a virtual list that builds elements only for
+/// the items on screen, so 1,400 tables cost what 30 do.
+#[derive(Clone)]
+pub(super) enum TreeItem {
+    /// A connection's row.
+    Db { id: Uuid, open: bool, front: bool },
+    /// Under an open connection whose tables are not there: connecting,
+    /// failed, or not read yet.
+    DbStatus { id: Uuid },
+    /// Under an open connection that has no tables.
+    NoTables,
+    /// A schema folder.
+    Folder { key: String, label: String, open: bool },
+    /// Tables or Views under a schema (or the connection).
+    Group {
+        key: String,
+        sel: String,
+        level: usize,
+        open: bool,
+        view: bool,
+        count: usize,
+    },
+    /// A table of the front tab's database: the full row and its children.
+    Table { t: TableRef, level: usize },
+    /// A table of a database no front tab uses: its columns from the list.
+    BrowseTable { id: Uuid, t: TableRef, level: usize },
+    /// The find matched nothing.
+    NoMatch(String),
+    /// The find could not look in these databases (tables not read).
+    NotSearched(String),
+}
+
+impl TreeItem {
+    /// What decides the item's height, for knowing when the list's cached
+    /// heights went stale.
+    fn shape(&self, h: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        std::mem::discriminant(self).hash(h);
+        match self {
+            TreeItem::Db { id, open, .. } => (id, open).hash(h),
+            TreeItem::DbStatus { id } => id.hash(h),
+            TreeItem::Folder { key, open, .. } => (key, open).hash(h),
+            TreeItem::Group { key, open, .. } => (key, open).hash(h),
+            TreeItem::Table { t, .. } | TreeItem::BrowseTable { t, .. } => {
+                (&t.schema, &t.name).hash(h)
+            }
+            TreeItem::NoMatch(q) => q.hash(h),
+            TreeItem::NotSearched(n) => n.hash(h),
+            TreeItem::NoTables => {}
+        }
+    }
+}
+
+/// An order-free hash of a set, for the tree's shape.
+fn set_hash<'a, T: std::hash::Hash + 'a>(items: impl Iterator<Item = T>) -> u64 {
+    use std::hash::Hasher;
+    let (mut x, mut n) = (0u64, 0u64);
+    for i in items {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        i.hash(&mut h);
+        x ^= h.finish();
+        n += 1;
+    }
+    x ^ n.rotate_left(32)
 }
 
 impl Workspace {
@@ -1311,244 +1381,69 @@ impl Workspace {
         self.open_query_tab(Some(id), &sql, window, cx);
     }
 
-    fn render_db_tree(&self, cx: &mut Context<Self>) -> Div {
-        let mut tree = v_flex().pb_2().text_size(px(ts::BODY));
-        let dbs: Vec<&ConnectionConfig> = self
-            .store
-            .all()
-            .iter()
-            .filter(|c| c.engine != Engine::Ssh)
-            .collect();
-        // A workspace with no databases yet: say so and offer to add one.
-        if dbs.is_empty() {
-            return tree.child(
-                v_flex()
-                    .px_3()
-                    .py_2()
-                    .gap_3()
-                    .items_start()
-                    .child(small_text("No databases in this workspace yet."))
-                    .child(
-                        button("tree-new-conn")
-                            .debug_selector(|| "tree-new-conn".into())
-                            .small()
-                            .outline()
-                            .icon(icons::plus())
-                            .label("Add a database")
-                            .tooltip(format!("Add a database ({}+N)", mod_key()))
-                            .on_click(
-                                cx.listener(|this, _, w, cx| this.open_conn_form(None, w, cx)),
-                            ),
-                    ),
-            );
+    /// The tree when the workspace has no databases yet, else `None`.
+    fn render_tree_empty(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let dbs = self.store.all().iter().filter(|c| c.engine != Engine::Ssh).count();
+        if dbs > 0 {
+            return None;
         }
+        Some(
+            v_flex()
+                .px_3()
+                .py_2()
+                .gap_3()
+                .items_start()
+                .text_size(px(ts::BODY))
+                .child(small_text("No databases in this workspace yet."))
+                .child(
+                    button("tree-new-conn")
+                        .debug_selector(|| "tree-new-conn".into())
+                        .small()
+                        .outline()
+                        .icon(icons::plus())
+                        .label("Add a database")
+                        .tooltip(format!("Add a database ({}+N)", mod_key()))
+                        .on_click(cx.listener(|this, _, w, cx| this.open_conn_form(None, w, cx))),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// The tree as plain items, top to bottom. Cheap: no elements.
+    pub(super) fn tree_items(&self, cx: &App) -> Vec<TreeItem> {
+        let mut out = Vec::new();
         let query = self.schema_filter.read(cx).value().trim().to_string();
         let filtering = !query.is_empty();
         let mut shown = 0;
-        for c in dbs {
+        for c in self.store.all().iter().filter(|c| c.engine != Engine::Ssh) {
             let id = c.id;
-            let key = format!("d:{id}");
             let front = self.doc.active == Some(id);
-            let hits = self
-                .with_tables(id, |tables, _, _| {
-                    tables
-                        .iter()
-                        .filter(|t| matches_words(&t.name, &query))
-                        .count()
+            let hits = if filtering {
+                self.with_tables(id, |tables, _, _| {
+                    tables.iter().filter(|t| matches_words(&t.name, &query)).count()
                 })
-                .unwrap_or(0);
-            let name_hit = matches_words(&c.name, &query);
-            if filtering && !name_hit && hits == 0 {
+                .unwrap_or(0)
+            } else {
+                0
+            };
+            if filtering && !matches_words(&c.name, &query) && hits == 0 {
                 continue;
             }
             shown += 1;
-            let open = self.side_open(&key, front) || (filtering && hits > 0);
-            let state = self.db_state(id);
-            let name = c.name.clone();
-            let env = c.environment;
-            // Element ids by connection id: two databases may share a name.
-            let group: SharedString = format!("row-db-{id}").into();
-            // The row shows the connection's name; say which database it
-            // opens (on PostgreSQL the folders under it are its schemas).
-            let db_word = c
-                .database
-                .as_ref()
-                .filter(|d| !d.is_empty() && c.engine != Engine::Sqlite)
-                .map(|d| format!(" · database {d}"))
-                .unwrap_or_default();
-            let details_tip = match c.database.as_ref().filter(|d| !d.is_empty() && c.engine != Engine::Sqlite) {
-                Some(d) => format!("Details of database {d}: its tables, views and size"),
-                None => format!("Details of {}: its tables, views and size", c.name),
-            };
-            let tip = format!(
-                "{} · {} · {}{}{}",
-                c.name,
-                env.label(),
-                engine_short(c.engine),
-                db_word,
-                match &state {
-                    DbState::Connected => " · connected".to_string(),
-                    DbState::Failed(e) => format!("\nCan't connect: {e}"),
-                    _ => String::new(),
-                }
-            );
-            let status: AnyElement = match &state {
-                DbState::Connected => div()
-                    .size(px(8.))
-                    .rounded_full()
-                    .bg(colors::ok_text())
-                    .into_any_element(),
-                DbState::Loading => icons::spinner()
-                    .size(px(13.))
-                    .text_color(colors::text_muted())
-                    .into_any_element(),
-                DbState::Failed(_) => icons::warning()
-                    .size(px(13.))
-                    .text_color(colors::error_text())
-                    .into_any_element(),
-                DbState::Idle => div().into_any_element(),
-            };
-            let row = Self::tree_row(
-                format!("db-{id}").into(),
-                format!("db-{}", c.name),
-                0,
-                Some(open),
-                Some(icons::database()),
-                name.clone(),
-            )
-            // Where the folders under it are schemas (PostgreSQL, SQL
-            // Server), the one database the connection opens, muted after
-            // its name; cut first when the row is short.
-            .when_some(
-                c.database
-                    .clone()
-                    .filter(|d| {
-                        !d.is_empty()
-                            && *d != c.name
-                            && matches!(c.engine, Engine::Postgres | Engine::SqlServer)
-                    }),
-                |row, d| {
-                    row.child(
-                        div()
-                            .debug_selector({
-                                let n = c.name.clone();
-                                move || format!("db-name-{n}")
-                            })
-                            .min_w(px(24.))
-                            .truncate()
-                            .text_color(colors::text_muted())
-                            .child(format!("· {d}")),
-                    )
-                },
-            )
-            .child(super::env_word(env))
-            // The status, swapped for "New query" under the pointer.
-            .child(
-                div()
-                    .ml_auto()
-                    .pl_1()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .group_hover(group.clone(), |s| s.invisible())
-                    .child(status),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .right(px(4.))
-                    .invisible()
-                    .group_hover(group.clone(), |s| s.visible())
-                    .flex()
-                    .bg(colors::bg_selected())
-                    .child(
-                        button(SharedString::from(format!("db-details-{id}")))
-                            .debug_selector({
-                                let n = c.name.clone();
-                                move || format!("db-details-{n}")
-                            })
-                            .ghost()
-                            .xsmall()
-                            .icon(icons::open_tab())
-                            .tooltip(details_tip)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.open_database_details(id, window, cx);
-                            })),
-                    )
-                    .child(
-                        button(SharedString::from(format!("db-new-query-{id}")))
-                            .debug_selector({
-                                let n = c.name.clone();
-                                move || format!("db-new-query-{n}")
-                            })
-                            .ghost()
-                            .xsmall()
-                            .icon(icons::plus())
-                            .tooltip(format!("New query on {} ({})", c.name, env.label()))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.open_query_tab(Some(id), "", window, cx);
-                            })),
-                    ),
-            )
-            .relative()
-            .tooltip(move |window, cx| crate::menu_state::Tip::new(tip.clone()).build(window, cx))
-            .on_click(cx.listener(move |this, _, window, cx| this.toggle_db(id, front, window, cx)))
-            .context_menu(connection_menu(cx.entity().downgrade(), id, false));
-            tree = tree.child(row);
+            let open = self.side_open(&format!("d:{id}"), front) || (filtering && hits > 0);
+            out.push(TreeItem::Db { id, open, front });
             if !open {
                 continue;
             }
-            let body = self.with_tables(id, |tables, schema, is_front| {
-                self.render_db_body(id, tables, schema, is_front && front, &query, cx)
+            let read = self.with_tables(id, |tables, _, is_front| {
+                self.db_body_items(id, tables, is_front && front, &query, &mut out)
             });
-            tree = tree.child(match (body, &state) {
-                (Some(b), _) => b,
-                (None, DbState::Failed(e)) => h_flex()
-                    .h(px(28.))
-                    .pl(px(46.))
-                    .pr(px(6.))
-                    .gap(px(6.))
-                    .text_color(colors::error_text())
-                    .child(icons::warning().size(px(14.)))
-                    .child(div().flex_1().min_w_0().truncate().child(format!("Can't connect: {e}")))
-                    .child(
-                        button(SharedString::from(format!("db-retry-{id}")))
-                            .ghost()
-                            .xsmall()
-                            .icon(icons::reconnect())
-                            .tooltip("Try again")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.side_browse.remove(&id);
-                                this.browse_db(id, window, cx)
-                            })),
-                    )
-                    .into_any_element(),
-                (None, DbState::Loading) => div()
-                    .h(px(28.))
-                    .pl(px(46.))
-                    .flex()
-                    .items_center()
-                    .child(small_text("Connecting…"))
-                    .into_any_element(),
-                (None, _) => h_flex()
-                    .id(SharedString::from(format!("db-load-{id}")))
-                    .h(px(28.))
-                    .pl(px(46.))
-                    .gap_2()
-                    .cursor_pointer()
-                    .text_color(colors::text_muted())
-                    .hover(|d| d.bg(colors::bg_selected()).text_color(colors::text()))
-                    .child(small_text("Not loaded. Click to read its tables."))
-                    .on_click(cx.listener(move |this, _, window, cx| this.browse_db(id, window, cx)))
-                    .into_any_element(),
-            });
+            if read.is_none() {
+                out.push(TreeItem::DbStatus { id });
+            }
         }
         if shown == 0 {
-            tree = tree.child(div().px_3().py_2().child(small_text(format!(
-                "No database or table matches \u{201c}{query}\u{201d}."
-            ))));
+            out.push(TreeItem::NoMatch(query.clone()));
         }
         // The find only sees tables already read: say which databases it
         // could not look in, so a miss is not taken for "not there".
@@ -1561,108 +1456,359 @@ impl Workspace {
                 .map(|c| c.name.as_str())
                 .collect();
             if !unread.is_empty() {
-                tree = tree.child(
-                    div()
-                        .debug_selector(|| "tree-not-searched".into())
-                        .px_3()
-                        .py_2()
-                        .child(small_text(format!(
-                            "Not searched, tables not read yet: {}. Open one to search it.",
-                            unread.join(", ")
-                        ))),
-                );
+                out.push(TreeItem::NotSearched(unread.join(", ")));
             }
         }
-        tree
+        out
+    }
+
+    /// What changes an item's height, besides the items themselves: open
+    /// toggles and what has been read under open tables.
+    pub(super) fn tree_shape(&self, items: &[TreeItem]) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        items.len().hash(&mut h);
+        for i in items {
+            i.shape(&mut h);
+        }
+        set_hash(self.side_toggled.iter()).hash(&mut h);
+        set_hash(self.doc.groups_open.iter()).hash(&mut h);
+        set_hash(self.doc.open_tables.iter()).hash(&mut h);
+        set_hash(self.doc.expanded.iter().map(|(k, d)| {
+            let n = match d {
+                Detail::Ready(d) => (3 + d.columns.len(), d.indexes.len(), d.foreign_keys.len(), d.checks.len()),
+                Detail::Failed(_) => (2, 0, 0, 0),
+                Detail::Loading => (1, 0, 0, 0),
+            };
+            (k, n)
+        }))
+        .hash(&mut h);
+        h.finish()
+    }
+
+    /// The element for one item.
+    pub(super) fn render_tree_item(&self, item: &TreeItem, cx: &mut Context<Self>) -> AnyElement {
+        let el = match item {
+            TreeItem::Db { id, open, front } => match self.store.get(*id) {
+                Some(c) => self.render_db_row(c, *open, *front, cx),
+                None => div().into_any_element(),
+            },
+            TreeItem::DbStatus { id } => self.render_db_status(*id, cx),
+            TreeItem::NoTables => div()
+                .h(px(28.))
+                .pl(px(46.))
+                .flex()
+                .items_center()
+                .child(small_text("No tables yet."))
+                .into_any_element(),
+            TreeItem::Folder { key, label, open } => {
+                let k = key.clone();
+                Self::tree_row(key.clone().into(), key.clone(), 1, Some(*open), Some(icons::schema()), label.clone())
+                    .on_click(cx.listener(move |this, _, _, cx| this.flip_side(k.clone(), cx)))
+                    .into_any_element()
+            }
+            TreeItem::Group { key, sel, level, open, view, count } => {
+                let k = key.clone();
+                let icon = if *view { icons::view() } else { icons::table() };
+                let label = if *view { "Views" } else { "Tables" };
+                Self::tree_row(key.clone().into(), sel.clone(), *level, Some(*open), Some(icon), label.into())
+                    .child(Self::tree_count(*count))
+                    .on_click(cx.listener(move |this, _, _, cx| this.flip_side(k.clone(), cx)))
+                    .into_any_element()
+            }
+            TreeItem::Table { t, level } => self.render_table_row(t, *level, cx).into_any_element(),
+            TreeItem::BrowseTable { id, t, level } => self
+                .with_tables(*id, |_, schema, _| self.render_browse_table(*id, t, *level, schema, cx))
+                .unwrap_or_else(|| div().into_any_element()),
+            TreeItem::NoMatch(query) => div()
+                .px_3()
+                .py_2()
+                .child(small_text(format!("No database or table matches \u{201c}{query}\u{201d}.")))
+                .into_any_element(),
+            TreeItem::NotSearched(names) => div()
+                .debug_selector(|| "tree-not-searched".into())
+                .px_3()
+                .py_2()
+                .child(small_text(format!(
+                    "Not searched, tables not read yet: {names}. Open one to search it."
+                )))
+                .into_any_element(),
+        };
+        // Room for the scrollbar: counts and status dots stay clear of it.
+        div().pr(px(6.)).text_size(px(ts::BODY)).child(el).into_any_element()
+    }
+
+    /// A connection's row: name, database, environment, status; details and
+    /// new query under the pointer.
+    fn render_db_row(
+        &self,
+        c: &ConnectionConfig,
+        open: bool,
+        front: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = c.id;
+        let state = self.db_state(id);
+        let name = c.name.clone();
+        let env = c.environment;
+        // Element ids by connection id: two databases may share a name.
+        let group: SharedString = format!("row-db-{id}").into();
+        // The row shows the connection's name; say which database it
+        // opens (on PostgreSQL the folders under it are its schemas).
+        let db_word = c
+            .database
+            .as_ref()
+            .filter(|d| !d.is_empty() && c.engine != Engine::Sqlite)
+            .map(|d| format!(" · database {d}"))
+            .unwrap_or_default();
+        let details_tip = match c.database.as_ref().filter(|d| !d.is_empty() && c.engine != Engine::Sqlite) {
+            Some(d) => format!("Details of database {d}: its tables, views and size"),
+            None => format!("Details of {}: its tables, views and size", c.name),
+        };
+        let tip = format!(
+            "{} · {} · {}{}{}",
+            c.name,
+            env.label(),
+            engine_short(c.engine),
+            db_word,
+            match &state {
+                DbState::Connected => " · connected".to_string(),
+                DbState::Failed(e) => format!("\nCan't connect: {e}"),
+                _ => String::new(),
+            }
+        );
+        let status: AnyElement = match &state {
+            DbState::Connected => div()
+                .size(px(8.))
+                .rounded_full()
+                .bg(colors::ok_text())
+                .into_any_element(),
+            DbState::Loading => icons::spinner()
+                .size(px(13.))
+                .text_color(colors::text_muted())
+                .into_any_element(),
+            DbState::Failed(_) => icons::warning()
+                .size(px(13.))
+                .text_color(colors::error_text())
+                .into_any_element(),
+            DbState::Idle => div().into_any_element(),
+        };
+        let row = Self::tree_row(
+            format!("db-{id}").into(),
+            format!("db-{}", c.name),
+            0,
+            Some(open),
+            Some(icons::database()),
+            name.clone(),
+        )
+        // Where the folders under it are schemas (PostgreSQL, SQL
+        // Server), the one database the connection opens, muted after
+        // its name; cut first when the row is short.
+        .when_some(
+            c.database
+                .clone()
+                .filter(|d| {
+                    !d.is_empty()
+                        && *d != c.name
+                        && matches!(c.engine, Engine::Postgres | Engine::SqlServer)
+                }),
+            |row, d| {
+                row.child(
+                    div()
+                        .debug_selector({
+                            let n = c.name.clone();
+                            move || format!("db-name-{n}")
+                        })
+                        .min_w(px(24.))
+                        .truncate()
+                        .text_color(colors::text_muted())
+                        .child(format!("· {d}")),
+                )
+            },
+        )
+        .child(super::env_word(env))
+        // The status, swapped for "New query" under the pointer.
+        .child(
+            div()
+                .ml_auto()
+                .pl_1()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .group_hover(group.clone(), |s| s.invisible())
+                .child(status),
+        )
+        .child(
+            div()
+                .absolute()
+                .right(px(4.))
+                .invisible()
+                .group_hover(group.clone(), |s| s.visible())
+                .flex()
+                .bg(colors::bg_selected())
+                .child(
+                    button(SharedString::from(format!("db-details-{id}")))
+                        .debug_selector({
+                            let n = c.name.clone();
+                            move || format!("db-details-{n}")
+                        })
+                        .ghost()
+                        .xsmall()
+                        .icon(icons::open_tab())
+                        .tooltip(details_tip)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.open_database_details(id, window, cx);
+                        })),
+                )
+                .child(
+                    button(SharedString::from(format!("db-new-query-{id}")))
+                        .debug_selector({
+                            let n = c.name.clone();
+                            move || format!("db-new-query-{n}")
+                        })
+                        .ghost()
+                        .xsmall()
+                        .icon(icons::plus())
+                        .tooltip(format!("New query on {} ({})", c.name, env.label()))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.open_query_tab(Some(id), "", window, cx);
+                        })),
+                ),
+        )
+        .relative()
+        .tooltip(move |window, cx| crate::menu_state::Tip::new(tip.clone()).build(window, cx))
+        .on_click(cx.listener(move |this, _, window, cx| this.toggle_db(id, front, window, cx)))
+        .context_menu(connection_menu(cx.entity().downgrade(), id, false));
+        row.into_any_element()
+    }
+
+    /// Under an open connection whose tables are not there.
+    fn render_db_status(&self, id: Uuid, cx: &mut Context<Self>) -> AnyElement {
+        let state = self.db_state(id);
+        match (None::<AnyElement>, &state) {
+            (Some(b), _) => b,
+            (None, DbState::Failed(e)) => h_flex()
+                .h(px(28.))
+                .pl(px(46.))
+                .pr(px(6.))
+                .gap(px(6.))
+                .text_color(colors::error_text())
+                .child(icons::warning().size(px(14.)))
+                .child(div().flex_1().min_w_0().truncate().child(format!("Can't connect: {e}")))
+                .child(
+                    button(SharedString::from(format!("db-retry-{id}")))
+                        .ghost()
+                        .xsmall()
+                        .icon(icons::reconnect())
+                        .tooltip("Try again")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.side_browse.remove(&id);
+                            this.browse_db(id, window, cx)
+                        })),
+                )
+                .into_any_element(),
+            (None, DbState::Loading) => div()
+                .h(px(28.))
+                .pl(px(46.))
+                .flex()
+                .items_center()
+                .child(small_text("Connecting…"))
+                .into_any_element(),
+            (None, _) => h_flex()
+                .id(SharedString::from(format!("db-load-{id}")))
+                .h(px(28.))
+                .pl(px(46.))
+                .gap_2()
+                .cursor_pointer()
+                .text_color(colors::text_muted())
+                .hover(|d| d.bg(colors::bg_selected()).text_color(colors::text()))
+                .child(small_text("Not loaded. Click to read its tables."))
+                .on_click(cx.listener(move |this, _, window, cx| this.browse_db(id, window, cx)))
+                .into_any_element(),
+        }
     }
 
     /// Under an open database: schemas (when there is more than the one),
     /// then Tables and Views, then tables. The front tab's database keeps
-    /// the full rows (details, generate SQL, indexes, keys).
-    fn render_db_body(
+    /// the full rows (details, generate SQL, indexes, keys). Tables are
+    /// grouped by schema in one pass.
+    fn db_body_items(
         &self,
         id: Uuid,
         tables: &[TableRef],
-        schema: &olv_sql::complete::Schema,
         full: bool,
         query: &str,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let mut out = v_flex();
-        let mut schemas: Vec<Option<String>> = Vec::new();
+        out: &mut Vec<TreeItem>,
+    ) {
+        if tables.is_empty() {
+            out.push(TreeItem::NoTables);
+            return;
+        }
+        let mut order: Vec<Option<String>> = Vec::new();
+        let mut by_schema: std::collections::HashMap<Option<String>, (Vec<&TableRef>, Vec<&TableRef>)> =
+            std::collections::HashMap::new();
         for t in tables {
-            if !schemas.contains(&t.schema) {
-                schemas.push(t.schema.clone());
+            let e = by_schema.entry(t.schema.clone()).or_insert_with(|| {
+                order.push(t.schema.clone());
+                (Vec::new(), Vec::new())
+            });
+            if t.kind == TableKind::View {
+                e.1.push(t);
+            } else {
+                e.0.push(t);
             }
         }
-        if tables.is_empty() {
-            return out
-                .child(div().h(px(28.)).pl(px(46.)).flex().items_center().child(small_text("No tables yet.")))
-                .into_any_element();
-        }
-        let folders = schemas.len() > 1 || schemas.first().is_some_and(|s| s.is_some());
-        for sc in schemas {
+        let folders = order.len() > 1 || order.first().is_some_and(|s| s.is_some());
+        for sc in order {
+            let (tbls, views) = &by_schema[&sc];
+            // Finding: a schema with no match is left out, not shown empty.
+            if !query.is_empty()
+                && !tbls.iter().chain(views.iter()).any(|t| matches_words(&t.name, query))
+            {
+                continue;
+            }
             let mut level = 1;
             if folders {
                 let label = sc.clone().unwrap_or_else(|| "(default)".into());
                 let key = format!("s:{id}:{label}");
                 let open = self.side_open(&key, true) || !query.is_empty();
-                let k = key.clone();
-                out = out.child(
-                    Self::tree_row(key.clone().into(), key.clone(), 1, Some(open), Some(icons::schema()), label)
-                        .on_click(cx.listener(move |this, _, _, cx| this.flip_side(k.clone(), cx))),
-                );
+                out.push(TreeItem::Folder { key, label, open });
                 if !open {
                     continue;
                 }
                 level = 2;
             }
-            for (kind, label, gk, default) in [
-                (TableKind::Table, "Tables", "t", true),
-                (TableKind::View, "Views", "v", false),
-            ] {
-                let all: Vec<&TableRef> = tables
-                    .iter()
-                    .filter(|t| t.kind == kind && t.schema == sc)
-                    .collect();
+            for (all, view, gk, default) in [(tbls, false, "t", true), (views, true, "v", false)] {
                 if all.is_empty() {
                     continue;
                 }
-                let list: Vec<&TableRef> = all
-                    .iter()
-                    .copied()
-                    .filter(|t| matches_words(&t.name, query))
-                    .collect();
+                let list: Vec<&TableRef> = all.iter().copied().filter(|t| matches_words(&t.name, query)).collect();
                 if list.is_empty() {
                     continue;
                 }
                 let key = format!("{gk}:{id}:{}", sc.clone().unwrap_or_default());
                 let open = self.side_open(&key, default) || !query.is_empty();
-                let k = key.clone();
-                let icon = if kind == TableKind::View { icons::view() } else { icons::table() };
                 let sel = if level == 1 && full {
-                    if kind == TableKind::View { "grp-views" } else { "grp-tables" }.to_string()
+                    if view { "grp-views" } else { "grp-tables" }.to_string()
                 } else {
                     key.clone()
                 };
-                out = out.child(
-                    Self::tree_row(key.clone().into(), sel, level, Some(open), Some(icon), label.into())
-                        .child(Self::tree_count(if query.is_empty() { all.len() } else { list.len() }))
-                        .on_click(cx.listener(move |this, _, _, cx| this.flip_side(k.clone(), cx))),
-                );
+                let count = if query.is_empty() { all.len() } else { list.len() };
+                out.push(TreeItem::Group { key, sel, level, open, view, count });
                 if !open {
                     continue;
                 }
                 for t in list {
-                    out = out.child(if full {
-                        self.render_table_row(t, level + 1, cx).into_any_element()
+                    out.push(if full {
+                        TreeItem::Table { t: t.clone(), level: level + 1 }
                     } else {
-                        self.render_browse_table(id, t, level + 1, schema, cx)
+                        TreeItem::BrowseTable { id, t: t.clone(), level: level + 1 }
                     });
                 }
             }
         }
-        out.into_any_element()
     }
 
     /// A table on a database no front tab uses: its columns from the list.
@@ -1877,16 +2023,57 @@ impl Workspace {
                         )
                     }),
             )
+            .child(self.render_tree_list(cx))
+    }
+}
+
+impl Workspace {
+    /// The tree as a virtual list: only the items on screen are built. The
+    /// list keeps measured heights; they are dropped (scroll kept) when the
+    /// tree's shape changes.
+    fn render_tree_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(empty) = self.render_tree_empty(cx) {
+            return div().flex_1().min_h_0().child(empty).into_any_element();
+        }
+        let items = self.tree_items(cx);
+        let shape = self.tree_shape(&items);
+        let state = &self.tree_list;
+        // A new find starts at the top; other changes keep the place.
+        let query = self.schema_filter.read(cx).value().trim().to_string();
+        let new_find = *self.tree_list_query.borrow() != query;
+        if new_find || shape != self.tree_list_shape.get() || state.item_count() != items.len() {
+            let top = if new_find {
+                gpui::ListOffset::default()
+            } else {
+                state.logical_scroll_top()
+            };
+            state.reset_with_uniform_height(items.len(), px(28.));
+            state.scroll_to(gpui::ListOffset {
+                item_ix: top.item_ix.min(items.len().saturating_sub(1)),
+                offset_in_item: top.offset_in_item,
+            });
+            self.tree_list_shape.set(shape);
+            *self.tree_list_query.borrow_mut() = query;
+        }
+        let items = std::rc::Rc::new(items);
+        div()
+            .id("schema-scroll")
+            .debug_selector(|| "schema-scroll".into())
+            .relative()
+            .flex_1()
+            .min_h_0()
             .child(
-                div()
-                    .id("schema-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    // Room for the scrollbar: counts and status dots stay
-                    // clear of it.
-                    .child(div().pr(px(6.)).child(self.render_db_tree(cx))),
+                list(
+                    state.clone(),
+                    cx.processor(move |this: &mut Self, ix: usize, _, cx| match items.get(ix) {
+                        Some(item) => this.render_tree_item(item, cx),
+                        None => div().into_any_element(),
+                    }),
+                )
+                .size_full(),
             )
+            .child(gpui_kit::component::scroll::Scrollbar::vertical(state))
+            .into_any_element()
     }
 }
 

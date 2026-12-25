@@ -84,6 +84,8 @@ pub(crate) struct DetailsView {
     tables: Vec<TableRef>,
     /// Sort of the database's table list: column and descending.
     sort: (u8, bool),
+    /// The full Tables list is a virtual list: only rows on screen are built.
+    tables_scroll: UniformListScrollHandle,
     /// Bumped on every load: an answer for an older one is dropped.
     gen: u64,
     focus: FocusHandle,
@@ -130,6 +132,7 @@ impl DetailsView {
             data: None,
             tables,
             sort: (2, true),
+            tables_scroll: UniformListScrollHandle::new(),
             gen: 0,
             focus: cx.focus_handle(),
             edit: None,
@@ -1150,32 +1153,43 @@ impl DetailsView {
 
     /// Every table with rows and size; the header sorts.
     fn table_list(&self, limit: Option<usize>, cx: &mut Context<Self>) -> AnyElement {
-        let stats: Vec<(TableRef, TableStats)> = match &self.stats {
-            Load::Ready(l) => l.clone(),
-            _ => Vec::new(),
-        };
+        if self.tables.iter().all(|t| t.kind != TableKind::Table) {
+            return empty_state(icons::table(), "No tables here yet.".into(), None).into_any_element();
+        }
+        // Sizes by (schema, name), with name alone for engines that give
+        // no schema on one side: one lookup per table, not a scan.
+        let mut by_full: std::collections::HashMap<(Option<&str>, &str), &TableStats> =
+            std::collections::HashMap::new();
+        let mut by_name: std::collections::HashMap<&str, &TableStats> = std::collections::HashMap::new();
+        if let Load::Ready(l) = &self.stats {
+            for (r, st) in l {
+                by_full.entry((r.schema.as_deref(), r.name.as_str())).or_insert(st);
+                by_name.entry(r.name.as_str()).or_insert(st);
+            }
+        }
         let mut list: Vec<(TableRef, Option<TableStats>)> = self
             .tables
             .iter()
             .filter(|t| t.kind == TableKind::Table)
             .map(|t| {
-                let s = stats
-                    .iter()
-                    .find(|(r, _)| r.name == t.name && (r.schema.is_none() || t.schema.is_none() || r.schema == t.schema))
-                    .map(|(_, s)| s.clone());
+                let s = by_full
+                    .get(&(t.schema.as_deref(), t.name.as_str()))
+                    .or_else(|| by_full.get(&(None, t.name.as_str())))
+                    .or_else(|| t.schema.is_none().then(|| by_name.get(t.name.as_str())).flatten())
+                    .map(|s| (*s).clone());
                 (t.clone(), s)
             })
             .collect();
         let total = |s: &Option<TableStats>| s.as_ref().map_or(0, |s| s.data_bytes.unwrap_or(0) + s.index_bytes.unwrap_or(0));
         let (col, desc) = if limit.is_some() { (2, true) } else { self.sort };
-        list.sort_by(|a, b| {
-            let o = match col {
-                0 => a.0.name.to_lowercase().cmp(&b.0.name.to_lowercase()),
-                1 => a.1.as_ref().and_then(|s| s.rows).cmp(&b.1.as_ref().and_then(|s| s.rows)),
-                _ => total(&a.1).cmp(&total(&b.1)),
-            };
-            if desc { o.reverse() } else { o }
-        });
+        match col {
+            0 => list.sort_by_cached_key(|(t, _)| t.name.to_lowercase()),
+            1 => list.sort_by_key(|(_, s)| s.as_ref().and_then(|s| s.rows)),
+            _ => list.sort_by_key(|(_, s)| total(s)),
+        }
+        if desc {
+            list.reverse();
+        }
         if let Some(n) = limit {
             list.truncate(n);
         }
@@ -1189,6 +1203,8 @@ impl DetailsView {
                 .when(limit.is_none(), |d| {
                     d.cursor_pointer().hover(|s| s.text_color(colors::text())).on_click(cx.listener(move |this, _, _, cx| {
                         this.sort = if this.sort.0 == c { (c, !this.sort.1) } else { (c, c != 0) };
+                        // A new order starts at its top.
+                        this.tables_scroll.scroll_to_item(0, ScrollStrategy::Top);
                         cx.notify();
                     }))
                 })
@@ -1210,73 +1226,120 @@ impl DetailsView {
             .child(cell(0.3));
         // Several schemas can hold a table of the same name: then each name
         // carries its schema, so three "tickets" rows are told apart.
-        let schemas: std::collections::HashSet<&str> =
-            self.tables.iter().filter_map(|t| t.schema.as_deref()).collect();
-        let many_schemas = schemas.len() > 1;
-        let mut rows = v_flex().debug_selector(|| "details-tables".into());
-        for (i, (t, s)) in list.into_iter().enumerate() {
-            let name = t.name.clone();
-            let target = Target::Table(t.clone());
-            let size = total(&s);
-            rows = rows.child(
-                data_row()
-                    .child(
-                        cell(0.4).child(
-                            div()
-                                .id(("tbl", i))
-                                .debug_selector(move || format!("details-table-{name}"))
-                                .truncate()
-                                .font_family(crate::fonts::mono())
-                                .text_color(colors::focus())
-                                .cursor_pointer()
-                                .hover(|s| s.underline())
-                                .on_click(cx.listener(move |this, _, _, cx| this.go(target.clone(), cx)))
-                                .child(match t.schema.as_deref().filter(|_| many_schemas) {
-                                    Some(sc) => format!("{sc}.{}", t.name),
-                                    None => t.name.clone(),
-                                }),
-                        ),
-                    )
-                    .child(cell(0.15).justify_end().child(s.as_ref().and_then(|s| s.rows).map(count).unwrap_or_else(|| "—".into())))
-                    .child(cell(0.15).justify_end().child(if size > 0 { bytes(size) } else { "—".into() }))
-                    .child(
-                        cell(0.3).when(size > 0, |d| d.child(
-                            div()
-                                .w(px(140.))
-                                .h(px(6.))
-                                .rounded(px(3.))
-                                .bg(colors::bg_selected())
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .rounded(px(3.))
-                                        .bg(colors::text_muted())
-                                        .w(px(140. * size as f32 / max as f32)),
-                                ),
-                        )),
-                    ),
-            );
-        }
-        if self.tables.iter().all(|t| t.kind != TableKind::Table) {
-            return empty_state(icons::table(), "No tables here yet.".into(), None).into_any_element();
-        }
+        let many_schemas = {
+            let mut first: Option<&str> = None;
+            self.tables.iter().filter_map(|t| t.schema.as_deref()).any(|s| match first {
+                None => {
+                    first = Some(s);
+                    false
+                }
+                Some(f) => f != s,
+            })
+        };
         let note = match &self.stats {
             Load::Ready(l) if l.is_empty() => Some(format!("{} keeps no sizes per table.", self.place.engine.label())),
             Load::Failed(e) => Some(format!("Sizes not shown: {e}")),
             _ => None,
         };
-        let list = v_flex()
+        if limit.is_none() {
+            // The whole list: a virtual list with a visible bar.
+            let rows = std::rc::Rc::new(list);
+            let n = rows.len();
+            let body = uniform_list(
+                "details-tables-list",
+                n,
+                cx.processor(move |this: &mut Self, range: std::ops::Range<usize>, _, cx| {
+                    range
+                        .map(|i| {
+                            let (t, s) = &rows[i];
+                            this.table_row(i, t, s, max, many_schemas, cx)
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .track_scroll(&self.tables_scroll)
+            .size_full();
+            return v_flex()
+                .id("tables-list")
+                .size_full()
+                .child(head)
+                .child(
+                    div()
+                        .debug_selector(|| "details-tables".into())
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .child(body)
+                        .child(gpui_kit::component::scroll::Scrollbar::vertical(&self.tables_scroll)),
+                )
+                .when_some(note, |d, n| d.child(div().flex_shrink_0().px_4().py_2().child(small_text(n))))
+                .into_any_element();
+        }
+        // The overview's top ten scroll with the page.
+        let mut rows = v_flex().debug_selector(|| "details-tables".into());
+        for (i, (t, s)) in list.iter().enumerate() {
+            rows = rows.child(self.table_row(i, t, s, max, many_schemas, cx));
+        }
+        v_flex()
             .id("tables-list")
             .child(head)
             .child(rows)
-            .when_some(note, |d, n| d.child(div().px_4().py_2().child(small_text(n))));
-        // The whole list scrolls with a visible bar; the overview's top ten
-        // scroll with the page.
-        if limit.is_none() {
-            list.size_full().overflow_y_scrollbar().into_any_element()
-        } else {
-            list.into_any_element()
-        }
+            .when_some(note, |d, n| d.child(div().px_4().py_2().child(small_text(n))))
+            .into_any_element()
+    }
+
+    /// One row of the Tables list: name (a link), rows, size and its bar.
+    fn table_row(
+        &self,
+        i: usize,
+        t: &TableRef,
+        s: &Option<TableStats>,
+        max: u64,
+        many_schemas: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let name = t.name.clone();
+        let target = Target::Table(t.clone());
+        let size = s.as_ref().map_or(0, |s| s.data_bytes.unwrap_or(0) + s.index_bytes.unwrap_or(0));
+        // Full width: inside the virtual list a row does not stretch itself.
+        data_row()
+            .w_full()
+            .child(
+                cell(0.4).child(
+                    div()
+                        .id(("tbl", i))
+                        .debug_selector(move || format!("details-table-{name}"))
+                        .truncate()
+                        .font_family(crate::fonts::mono())
+                        .text_color(colors::focus())
+                        .cursor_pointer()
+                        .hover(|s| s.underline())
+                        .on_click(cx.listener(move |this, _, _, cx| this.go(target.clone(), cx)))
+                        .child(match t.schema.as_deref().filter(|_| many_schemas) {
+                            Some(sc) => format!("{sc}.{}", t.name),
+                            None => t.name.clone(),
+                        }),
+                ),
+            )
+            .child(cell(0.15).justify_end().child(s.as_ref().and_then(|s| s.rows).map(count).unwrap_or_else(|| "—".into())))
+            .child(cell(0.15).justify_end().child(if size > 0 { bytes(size) } else { "—".into() }))
+            .child(
+                cell(0.3).when(size > 0, |d| d.child(
+                    div()
+                        .w(px(140.))
+                        .h(px(6.))
+                        .rounded(px(3.))
+                        .bg(colors::bg_selected())
+                        .child(
+                            div()
+                                .h_full()
+                                .rounded(px(3.))
+                                .bg(colors::text_muted())
+                                .w(px(140. * size as f32 / max as f32)),
+                        ),
+                )),
+            )
+            .into_any_element()
     }
 
     fn object_list(&self, kind: TableKind, cx: &mut Context<Self>) -> AnyElement {
