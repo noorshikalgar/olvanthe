@@ -541,6 +541,7 @@ impl Session for SqliteSession {
                 default: (!r[3].is_null()).then(|| r[3].to_string()),
                 primary_key: key,
                 comment: None,
+                extra: None,
             });
         }
 

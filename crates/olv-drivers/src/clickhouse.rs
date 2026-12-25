@@ -753,6 +753,7 @@ impl Session for ChSession {
                     default,
                     primary_key: r[4].as_deref() == Some("1"),
                     comment: r[5].clone().filter(|c| !c.is_empty()),
+                    extra: None,
                 }
             })
             .collect();

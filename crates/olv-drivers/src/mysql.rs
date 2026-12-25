@@ -667,7 +667,7 @@ impl Session for MySqlSession {
         for r in self
             .bound(
                 "select column_name, column_type, is_nullable, column_default, column_key, \
-                        column_comment \
+                        column_comment, extra \
                  from information_schema.columns where table_schema = ? and table_name = ? \
                  order by ordinal_position",
                 key.clone(),
@@ -682,6 +682,7 @@ impl Session for MySqlSession {
                 default: r[3].clone().filter(|d| d != "NULL"),
                 primary_key: r[4].as_deref() == Some("PRI"),
                 comment: r[5].clone().filter(|c| !c.is_empty()),
+                extra: r[6].clone().filter(|e| !e.is_empty()),
             });
         }
 

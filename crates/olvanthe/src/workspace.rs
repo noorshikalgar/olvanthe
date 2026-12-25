@@ -204,6 +204,13 @@ pub(crate) struct ConfirmDialog {
     before: Option<FocusHandle>,
 }
 
+impl ConfirmDialog {
+    /// The message is SQL: shown as code, with Copy SQL.
+    fn shows_sql(&self) -> bool {
+        matches!(self.action, ConfirmAction::SaveEdits | ConfirmAction::ApplyAlter { .. })
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum ConfirmAction {
     DeleteConnection(Uuid),
@@ -215,6 +222,13 @@ pub(crate) enum ConfirmAction {
     SwitchToProd(Uuid),
     /// Save the grid's edits; the message is the SQL.
     SaveEdits,
+    /// Run a Details tab's ALTER statements; the message is the SQL, the
+    /// notes say what goes and how it runs.
+    ApplyAlter {
+        view: EntityId,
+        prod: bool,
+        notes: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -5470,6 +5484,16 @@ impl Workspace {
             ConfirmAction::DeleteWorkspace(id) => self.delete_workspace(&id, window, cx),
             ConfirmAction::SwitchToProd(id) => self.connect(id, window, cx),
             ConfirmAction::SaveEdits => self.run_save(window, cx),
+            ConfirmAction::ApplyAlter { view, .. } => {
+                let found = self.tabs.iter().find_map(|t| match t {
+                    MainTab::Details(v) if v.entity_id() == view => Some(v.clone()),
+                    _ => None,
+                });
+                if let Some(v) = found {
+                    let in_tx = self.session_in_transaction(&v.read(cx).shared_session());
+                    v.update(cx, |v, cx| v.run_alter(in_tx, window, cx));
+                }
+            }
         }
     }
 
@@ -5531,7 +5555,7 @@ impl Workspace {
         dialog_scrim("confirm-scrim").child(
             dialog_box(
                 "confirm-dialog",
-                if c.action == ConfirmAction::SaveEdits { 620. } else { 440. },
+                if c.shows_sql() { 640. } else { 440. },
             )
                 .key_context("ConfirmDialog")
                 .track_focus(&c.focus)
@@ -5555,21 +5579,29 @@ impl Workspace {
                 ))
                 .child(match c.action {
                     // The statements Save runs, as they will run.
-                    ConfirmAction::SaveEdits => div()
-                        .id("confirm-sql")
-                        .debug_selector(|| "confirm-sql".into())
+                    // The box carries margin and border and clips; inside it
+                    // long statements scroll sideways (the kit's scroll
+                    // wrapper drops margins, so they cannot sit on one div).
+                    ConfirmAction::SaveEdits | ConfirmAction::ApplyAlter { .. } => div()
                         .m_4()
-                        .p_3()
-                        .max_h(px(300.))
-                        .overflow_y_scrollbar()
                         .rounded(px(6.))
                         .border_1()
                         .border_color(colors::border())
                         .bg(colors::bg_base())
-                        .font_family(crate::fonts::mono())
-                        .text_size(px(ts::MONO))
-                        .text_color(colors::text())
-                        .children(c.message.lines().map(|l| div().child(l.to_string())))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("confirm-sql")
+                                .debug_selector(|| "confirm-sql".into())
+                                .w_full()
+                                .max_h(px(300.))
+                                .overflow_scrollbar()
+                                .p_3()
+                                .font_family(crate::fonts::mono())
+                                .text_size(px(ts::MONO))
+                                .text_color(colors::text())
+                                .children(c.message.lines().map(|l| div().whitespace_nowrap().child(l.to_string()))),
+                        )
                         .into_any_element(),
                     _ => div()
                         .p_4()
@@ -5578,9 +5610,57 @@ impl Workspace {
                         .child(c.message.clone())
                         .into_any_element(),
                 })
+                .when_some(
+                    match &c.action {
+                        ConfirmAction::ApplyAlter { notes, .. } => Some(notes.clone()),
+                        _ => None,
+                    },
+                    |d, notes| {
+                        d.child(
+                            v_flex()
+                                .debug_selector(|| "confirm-notes".into())
+                                .mx_4()
+                                .mb_3()
+                                .gap_1()
+                                .text_size(px(ts::SMALL))
+                                .text_color(colors::text_soft())
+                                .children(notes.into_iter().map(|n| {
+                                    let warn = n.starts_with("Dropping") || n.starts_with("A new type");
+                                    h_flex()
+                                        .items_start()
+                                        .gap_1p5()
+                                        .child(
+                                            div().pt(px(1.)).child(
+                                                if warn { icons::warning() } else { icons::info() }
+                                                    .size(px(13.))
+                                                    .text_color(if warn { colors::warn() } else { colors::text_muted() }),
+                                            ),
+                                        )
+                                        .child(div().flex_1().min_w_0().child(n))
+                                })),
+                        )
+                    },
+                )
                 .child(
                     dialog_footer()
                         .justify_end()
+                        .when(c.shows_sql(), |d| {
+                            let sql = c.message.clone();
+                            d.child(
+                                button("confirm-copy")
+                                    .debug_selector(|| "confirm-copy".into())
+                                    .small()
+                                    .ghost()
+                                    .icon(icons::copy())
+                                    .label("Copy SQL")
+                                    .tooltip("Copy the statements")
+                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(sql.clone()));
+                                        this.note("Copied the SQL", w, cx);
+                                    })),
+                            )
+                            .child(div().flex_1())
+                        })
                         .child(
                             button("confirm-no")
                                 .debug_selector(|| "confirm-no".into())
@@ -5596,6 +5676,7 @@ impl Workspace {
                                 .small()
                                 .map(|b| match c.action {
                                     ConfirmAction::SwitchWorkspace(_) => b.primary(),
+                                    ConfirmAction::ApplyAlter { prod: false, .. } => b.primary(),
                                     ConfirmAction::SaveEdits
                                         if !self.active_config().is_some_and(|c| {
                                             c.environment == Environment::Prod
@@ -8403,7 +8484,17 @@ impl Workspace {
     fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let closed = match self.tabs.get(ix) {
             None => return,
-            Some(MainTab::Details(_)) => None,
+            Some(MainTab::Details(v)) => {
+                let n = v.read(cx).unapplied();
+                if n > 0 {
+                    let title = v.read(cx).title();
+                    self.activate_tab(ix, window, cx);
+                    let s = if n == 1 { "change" } else { "changes" };
+                    self.note(format!("{title} stays open. Apply or discard its {n} structure {s} first."), window, cx);
+                    return;
+                }
+                None
+            }
             Some(MainTab::Macro(m)) => {
                 let m = m.clone();
                 if m.read(cx).running() {

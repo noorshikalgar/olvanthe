@@ -885,6 +885,7 @@ impl Session for MsSqlSession {
                 default: r[3].clone(),
                 primary_key: r[4].as_deref() == Some("1"),
                 comment: r[5].clone(),
+                extra: None,
             })
             .collect();
 

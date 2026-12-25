@@ -4484,6 +4484,7 @@ fn generated_statements_name_every_column() {
         default: None,
         primary_key: pk,
         comment: None,
+        extra: None,
     };
     let cols = [col("id", "INTEGER", true), col("Label", "text", false)];
     let q = |n: &str| olv_sql::quote_ident(n, olv_sql::QuoteStyle::Double);
@@ -7645,4 +7646,166 @@ fn er_diagram_opens_selects_focuses_and_closes(cx: &mut TestAppContext) {
     click(&mut f, "dm-card-open");
     assert!(f.ws.read_with(&f.cx, |w, _| w.diagram.is_none()));
     wait_drawn(&mut f, "details-columns");
+}
+
+// ---- Change structure (ALTER from Details) ---------------------------------------------
+
+/// Opens the Details tab of `table` (made by `sql`) and switches on
+/// Change structure.
+fn change_structure_of(f: &mut Fixture, sql: &str, table: &str) -> Entity<super::details_tab::DetailsView> {
+    rusqlite::Connection::open(&f.db).unwrap().execute_batch(sql).unwrap();
+    f.ws.update_in(&mut f.cx, |w, window, cx| w.refresh_tables(window, cx));
+    let name = table.to_string();
+    wait(f, "the new table", move |w| w.doc.tables.iter().any(|t| t.name == name));
+    let t = f.ws.read_with(&f.cx, |w, _| w.doc.tables.iter().find(|t| t.name == table).cloned().unwrap());
+    f.ws.update_in(&mut f.cx, |w, window, cx| {
+        w.open_details(super::details_tab::Target::Table(t), window, cx)
+    });
+    wait_drawn(f, "details-columns");
+    // The quiet way in: the footer says the view is read-only.
+    assert!(on_screen(f, "footer-change"));
+    click(f, "details-change");
+    assert!(on_screen(f, "struct-add"));
+    assert!(!on_screen(f, "details-change"), "the button hides while changing");
+    f.ws.read_with(&f.cx, |w, _| front_details(w).unwrap())
+}
+
+fn table_columns(f: &Fixture, table: &str) -> Vec<String> {
+    let c = rusqlite::Connection::open(&f.db).unwrap();
+    let mut st = c.prepare(&format!("select name from pragma_table_info('{table}')")).unwrap();
+    st.query_map([], |r| r.get::<_, String>(0)).unwrap().map(Result::unwrap).collect()
+}
+
+/// Kiran renames a column, drops one and adds one, by clicking cells in
+/// the Columns table; a dropped column shows the ALTER first; Apply runs
+/// it and the table reads again. SQLite cannot change a type in place:
+/// that cell does not open. Closing the tab with changes waiting is held.
+#[gpui::test]
+fn change_structure_renames_adds_and_drops(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    let v = change_structure_of(
+        &mut f,
+        "create table orders (id integer primary key, amount real, note text);
+         insert into orders values (1, 9.5, 'x');",
+        "orders",
+    );
+
+    // A locked cell says why on hover and does not open.
+    click(&mut f, "struct-type-amount");
+    assert!(!on_screen(&mut f, "struct-input-1"));
+
+    // Rename: click, type, Enter.
+    click(&mut f, "struct-name-amount");
+    wait_drawn(&mut f, "struct-input-1");
+    f.cx.simulate_input("total");
+    f.cx.simulate_keystrokes("enter");
+    assert!(on_screen(&mut f, "struct-name-total"));
+    assert_eq!(v.read_with(&f.cx, |v, _| v.unapplied()), 1);
+
+    // Esc leaves a cell as it was.
+    click(&mut f, "struct-name-note");
+    f.cx.simulate_input("oops");
+    f.cx.simulate_keystrokes("escape");
+    assert!(on_screen(&mut f, "struct-name-note"));
+    assert_eq!(v.read_with(&f.cx, |v, _| v.unapplied()), 1);
+
+    // Drop note; keep it; drop it again.
+    click(&mut f, "struct-drop-note");
+    assert_eq!(v.read_with(&f.cx, |v, _| v.unapplied()), 2);
+    click(&mut f, "struct-drop-note");
+    assert_eq!(v.read_with(&f.cx, |v, _| v.unapplied()), 1);
+    click(&mut f, "struct-drop-note");
+
+    // A new column: its name opens for typing; Tab goes on to its type.
+    click(&mut f, "struct-add");
+    wait_drawn(&mut f, "struct-input-3");
+    f.cx.simulate_input("gift_wrap");
+    f.cx.simulate_keystrokes("tab");
+    f.cx.simulate_input("INTEGER");
+    f.cx.simulate_keystrokes("enter");
+    assert!(on_screen(&mut f, "struct-type-gift_wrap"));
+    assert_eq!(v.read_with(&f.cx, |v, _| v.unapplied()), 3);
+    assert!(on_screen(&mut f, "struct-count"));
+
+    // Closing the tab now would lose them: it stays.
+    let (ix, n) = f.ws.read_with(&f.cx, |w, _| (w.active_tab, w.tabs.len()));
+    f.cx.update(|window, cx| f.ws.update(cx, |w, cx| w.close_tab(ix, window, cx)));
+    assert_eq!(f.ws.read_with(&f.cx, |w, _| w.tabs.len()), n);
+
+    // A drop shows the SQL before it runs.
+    click(&mut f, "struct-apply");
+    wait_drawn(&mut f, "confirm-sql");
+    let (msg, notes) = f.ws.read_with(&f.cx, |w, _| {
+        let c = w.confirm.as_ref().unwrap();
+        let notes = match &c.action {
+            super::ConfirmAction::ApplyAlter { notes, .. } => notes.clone(),
+            _ => panic!("an ALTER dialog"),
+        };
+        (c.message.clone(), notes)
+    });
+    assert_eq!(
+        msg,
+        "ALTER TABLE orders DROP COLUMN note;\n\
+         ALTER TABLE orders RENAME COLUMN amount TO total;\n\
+         ALTER TABLE orders ADD COLUMN gift_wrap INTEGER"
+            .to_string()
+            + ";"
+    );
+    assert_eq!(notes[0], "Dropping note deletes its data in every row.");
+    assert!(on_screen(&mut f, "confirm-copy"));
+    click(&mut f, "confirm-yes");
+    wait_drawn(&mut f, "details-change");
+    assert_eq!(table_columns(&f, "orders"), ["id", "total", "gift_wrap"]);
+    assert_eq!(v.read_with(&f.cx, |v, _| v.unapplied()), 0);
+    // The read-only table shows the new shape.
+    wait_drawn(&mut f, "details-columns");
+    assert!(!on_screen(&mut f, "struct-add"));
+}
+
+/// On Prod, Apply always shows the ALTER first, the button red. A mistake
+/// the app can see is named before anything runs; one the server finds
+/// leaves the table as it was and the edits in place.
+#[gpui::test]
+fn change_structure_on_prod_previews_and_keeps_edits_on_error(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Prod);
+    let v = change_structure_of(&mut f, "create table tags (id integer primary key, label text); insert into tags values (1, 'a');", "tags");
+
+    // Two columns with one name: said at once, nothing runs.
+    click(&mut f, "struct-name-label");
+    f.cx.simulate_input("ID");
+    f.cx.simulate_keystrokes("enter");
+    click(&mut f, "struct-preview");
+    wait_drawn(&mut f, "struct-error");
+    assert!(f.ws.read_with(&f.cx, |w, _| w.confirm.is_none()));
+    click(&mut f, "struct-name-ID");
+    f.cx.simulate_input("label");
+    f.cx.simulate_keystrokes("enter");
+    assert_eq!(v.read_with(&f.cx, |v, _| v.unapplied()), 0);
+
+    // SQLite refuses a new column with a default that is not a constant
+    // (on a table with rows).
+    click(&mut f, "struct-add");
+    f.cx.simulate_input("seen");
+    f.cx.simulate_keystrokes("tab");
+    f.cx.simulate_input("INTEGER");
+    f.cx.simulate_keystrokes("tab");
+    f.cx.simulate_input("(random())");
+    f.cx.simulate_keystrokes("enter");
+    click(&mut f, "struct-apply");
+    wait_drawn(&mut f, "confirm-sql");
+    f.ws.read_with(&f.cx, |w, _| {
+        let c = w.confirm.as_ref().unwrap();
+        assert_eq!(c.title, "Apply 1 change to tags on Prod?");
+        assert_eq!(c.yes, "Apply on Prod");
+        assert!(matches!(c.action, super::ConfirmAction::ApplyAlter { prod: true, .. }));
+    });
+    click(&mut f, "confirm-yes");
+    wait_drawn(&mut f, "struct-error");
+    assert_eq!(table_columns(&f, "tags"), ["id", "label"]);
+    assert_eq!(v.read_with(&f.cx, |v, _| v.unapplied()), 1, "the edits are still here");
+    assert!(on_screen(&mut f, "struct-add"));
+
+    // Discard ends it.
+    click(&mut f, "struct-discard");
+    assert!(on_screen(&mut f, "details-change"));
 }

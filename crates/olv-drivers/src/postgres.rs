@@ -779,6 +779,7 @@ impl Session for PgSession {
                     default: None,
                     primary_key: r.get(5),
                     comment: None,
+                    extra: None,
                 });
         }
         for r in q(format!(
@@ -1187,6 +1188,7 @@ impl Session for PgSession {
                     default: r.get(3),
                     primary_key: r.get(4),
                     comment: r.get(5),
+                    extra: None,
                 })
                 .collect(),
             indexes: indexes

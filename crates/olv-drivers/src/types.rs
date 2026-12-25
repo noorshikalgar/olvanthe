@@ -206,7 +206,7 @@ pub struct CheckInfo {
     pub expr: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ColumnInfo {
     pub name: String,
     pub data_type: String,
@@ -215,6 +215,10 @@ pub struct ColumnInfo {
     pub default: Option<String>,
     pub primary_key: bool,
     pub comment: Option<String>,
+    /// MySQL's `EXTRA`: `auto_increment`, `on update CURRENT_TIMESTAMP`,
+    /// `DEFAULT_GENERATED`, `VIRTUAL GENERATED`. A MODIFY COLUMN must say it
+    /// again or the server drops it. `None` on the other engines.
+    pub extra: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1401,6 +1401,7 @@ mod tests {
                     default: None,
                     primary_key: i == 0,
                     comment: None,
+                    extra: None,
                 })
                 .collect(),
             indexes: vec![IndexInfo { name: "pk".into(), columns: vec![cols[0].into()], unique: true, primary: true }],

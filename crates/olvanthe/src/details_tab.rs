@@ -1,7 +1,7 @@
 //! The Details tab (L9, layout A of docs/design/details/mockup.html): one
 //! table or one database, shown properly. A header with the facts that
-//! matter, then one sub-tab at a time. Read-only: changing structure comes
-//! later, through a preview of the ALTER.
+//! matter, then one sub-tab at a time. Read-only, except Change structure
+//! (details_alter.rs): columns change through a preview of the ALTER.
 //!
 //! It borrows the session of the SQL tab it was opened from (the same
 //! connection, no second login); its reads wait while that tab runs a
@@ -19,11 +19,14 @@ use olv_drivers::{
 use olv_sql::QuoteStyle;
 use uuid::Uuid;
 
-use super::{button, env_word, small_text, ConnState, Level, MainTab, SharedSession, Workspace};
+use super::{button, env_word, small_text, ButtonOff as _, ConnState, Level, MainTab, SharedSession, Workspace};
 use crate::colors;
 use crate::colors::type_scale as ts;
 use crate::icons;
 use crate::io;
+
+#[path = "details_alter.rs"]
+mod details_alter;
 
 /// What a Details tab shows.
 #[derive(Clone, Debug, PartialEq)]
@@ -60,6 +63,8 @@ pub(crate) struct Place {
     pub(crate) engine: Engine,
     /// The database (or schema) the connection is in, for the path.
     pub(crate) database: Option<String>,
+    /// The connection is marked read-only: no Change structure.
+    pub(crate) read_only: bool,
 }
 
 pub(crate) struct DetailsView {
@@ -82,6 +87,14 @@ pub(crate) struct DetailsView {
     /// Bumped on every load: an answer for an older one is dropped.
     gen: u64,
     focus: FocusHandle,
+    /// Change structure: the columns as the user wants them.
+    edit: Option<crate::alter::StructEdit>,
+    /// The cell being typed in.
+    cell: Option<details_alter::StructCell>,
+    /// Apply is running.
+    applying: bool,
+    /// Why Apply stopped, or what to fix first.
+    alter_error: Option<String>,
 }
 
 impl Focusable for DetailsView {
@@ -119,6 +132,10 @@ impl DetailsView {
             sort: (2, true),
             gen: 0,
             focus: cx.focus_handle(),
+            edit: None,
+            cell: None,
+            applying: false,
+            alter_error: None,
         };
         v.load(cx);
         v
@@ -290,7 +307,7 @@ impl DetailsView {
 
     /// Opens another object in this same tab; Back returns.
     pub(crate) fn go(&mut self, target: Target, cx: &mut Context<Self>) {
-        if target == self.target {
+        if target == self.target || self.held(cx) {
             return;
         }
         let old = std::mem::replace(&mut self.target, target);
@@ -304,6 +321,9 @@ impl DetailsView {
     }
 
     fn go_back(&mut self, cx: &mut Context<Self>) {
+        if self.held(cx) {
+            return;
+        }
         if let Some(t) = self.back.pop() {
             self.target = t;
             self.sub = match self.target {
@@ -313,6 +333,20 @@ impl DetailsView {
             self.load(cx);
             self.tell_workspace(cx);
         }
+    }
+
+    /// Structure changes wait: leaving this table would lose them. With
+    /// none, Change structure just ends.
+    fn held(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.unapplied() > 0 {
+            self.alter_error = Some("Apply or discard the structure changes first: leaving this table would lose them.".into());
+            cx.notify();
+            return true;
+        }
+        self.edit = None;
+        self.cell = None;
+        self.alter_error = None;
+        false
     }
 
     /// The tab's title changed: the bar redraws.
@@ -488,6 +522,21 @@ impl DetailsView {
             Target::Database => ("Database", self.title()),
         };
         let mut buttons = h_flex().gap_1();
+        let is_table = matches!(&self.target, Target::Table(t) if t.kind == TableKind::Table);
+        if is_table && self.edit.is_none() {
+            let locked = self.structure_locked();
+            buttons = buttons.child(
+                button("details-change")
+                    .debug_selector(|| "details-change".into())
+                    .ghost()
+                    .small()
+                    .icon(icons::edit())
+                    .label("Change structure")
+                    .off(locked.is_some())
+                    .tooltip(locked.unwrap_or("Change columns, types, nulls, defaults: the ALTER shows first"))
+                    .on_click(cx.listener(|this, _, _, cx| this.start_structure(cx))),
+            );
+        }
         if let Target::Table(t) = &self.target {
             let sql = self.first_rows_sql(t);
             buttons = buttons.child(
@@ -523,7 +572,12 @@ impl DetailsView {
                 .small()
                 .icon(icons::reconnect())
                 .label("Refresh")
-                .tooltip("Read it again from the server")
+                .off(self.edit.is_some())
+                .tooltip(if self.edit.is_some() {
+                    "Apply or discard the structure changes first"
+                } else {
+                    "Read it again from the server"
+                })
                 .on_click(cx.listener(|this, _, _, cx| this.load(cx))),
         );
         let facts = self.facts();
@@ -641,6 +695,7 @@ impl DetailsView {
                 Load::Ready(d) => d,
             };
             return match self.sub {
+                Sub::Columns if self.edit.is_some() => self.edit_columns(detail, cx),
                 Sub::Columns => self.columns(&t, detail, cx),
                 Sub::Indexes => indexes(detail),
                 Sub::Checks => checks(detail),
@@ -675,7 +730,7 @@ impl DetailsView {
     }
 
     fn columns(&self, t: &TableRef, d: &TableDetail, cx: &mut Context<Self>) -> AnyElement {
-        let head = header_row(&[("#", 40.), ("Name", 0.24), ("Type", 0.18), ("Null", 92.), ("Default", 0.2), ("Key", 0.18), ("Comment", 0.2)]);
+        let head = header_row(&COLUMN_WIDTHS);
         let mut rows = v_flex().debug_selector(|| "details-columns".into());
         for (i, c) in d.columns.iter().enumerate() {
             let fk = d.foreign_keys.iter().find(|k| k.columns.iter().any(|x| x == &c.name));
@@ -724,17 +779,18 @@ impl DetailsView {
             rows = rows.child(
                 data_row()
                     .child(cell(40.).text_color(colors::text_muted()).child((i + 1).to_string()))
-                    .child(cell(0.24).font_family(crate::fonts::mono()).child(c.name.clone()))
-                    .child(cell(0.18).font_family(crate::fonts::mono()).child(c.data_type.clone()))
+                    .child(cell(0.24).font_family(crate::fonts::mono()).child(cut(("col-name", i), c.name.clone())))
+                    .child(cell(0.18).font_family(crate::fonts::mono()).child(cut(("col-type", i), c.data_type.clone())))
                     .child(cell(92.).child(null))
                     .child(
                         cell(0.2)
                             .font_family(crate::fonts::mono())
                             .when(c.default.is_none(), |d| d.text_color(colors::text_muted()))
-                            .child(c.default.clone().unwrap_or_else(|| "—".into())),
+                            .child(cut(("col-default", i), c.default.clone().unwrap_or_else(|| "—".into()))),
                     )
-                    .child(cell(0.18).child(key))
-                    .child(cell(0.2).text_color(colors::text_soft()).child(c.comment.clone().unwrap_or_default())),
+                    .child(cell(0.14).child(key))
+                    .child(cell(0.2).text_color(colors::text_soft()).child(cut(("col-comment", i), c.comment.clone().unwrap_or_default())))
+                    .child(cell(44.)),
             );
         }
         table_frame(head, rows)
@@ -1273,6 +1329,8 @@ impl Render for DetailsView {
             .text_size(px(ts::BODY))
             .child(self.header(cx))
             .child(div().flex_1().min_h_0().child(body))
+            .children(self.alter_error_bar(cx))
+            .children(self.footer(cx))
     }
 }
 
@@ -1286,6 +1344,32 @@ fn cell(w: f32) -> Div {
     } else {
         d.w(px(w)).flex_shrink_0()
     }
+}
+
+/// The Columns table, read-only and while its structure changes: the last
+/// column holds the drop button then, so both have it.
+const COLUMN_WIDTHS: [(&str, f32); 8] = [
+    ("#", 40.),
+    ("Name", 0.24),
+    ("Type", 0.18),
+    ("Null", 92.),
+    ("Default", 0.2),
+    ("Key", 0.14),
+    ("Comment", 0.2),
+    ("", 44.),
+];
+
+/// Text cut with … when the cell is too narrow, whole in a tooltip.
+fn cut(id: (&'static str, usize), text: String) -> Stateful<Div> {
+    let tip = text.clone();
+    div()
+        .id(id)
+        .min_w_0()
+        .truncate()
+        .when(text.chars().count() > 18, |d| {
+            d.tooltip(move |w, cx| crate::menu_state::Tip::new(tip.clone()).build(w, cx))
+        })
+        .child(text)
 }
 
 fn header_row(cols: &[(&'static str, f32)]) -> Div {
@@ -1302,14 +1386,19 @@ fn header_row(cols: &[(&'static str, f32)]) -> Div {
         .children(cols.iter().map(|(l, w)| cell(*w).child(*l)))
 }
 
-fn data_row() -> Div {
+/// A table row with no hover: for rows whose background says something
+/// (new, dropped) that hover must not hide. GPUI allows one hover style.
+fn row_base() -> Div {
     h_flex()
         .pl_1()
         .h(px(32.))
         .flex_shrink_0()
         .border_b_1()
         .border_color(colors::border())
-        .hover(|s| s.bg(colors::bg_panel()))
+}
+
+fn data_row() -> Div {
+    row_base().hover(|s| s.bg(colors::bg_panel()))
 }
 
 fn table_frame(head: Div, rows: Div) -> AnyElement {
@@ -1498,6 +1587,7 @@ impl Workspace {
                 .and_then(|n| n.current.clone())
                 .or_else(|| config.database.clone())
                 .filter(|_| config.engine != Engine::Sqlite),
+            read_only: config.is_read_only(),
         };
         let tables = self.doc.tables.clone();
         let ws = cx.entity().downgrade();
@@ -1505,6 +1595,24 @@ impl Workspace {
         let at = (self.active_tab + 1).min(self.tabs.len());
         self.tabs.insert(at, MainTab::Details(view));
         self.activate_tab(at, window, cx);
+    }
+
+    /// Whether a SQL tab on `session` has a transaction open: an ALTER from
+    /// Details must not run inside the user's own transaction.
+    pub(crate) fn session_in_transaction(&self, session: &SharedSession) -> bool {
+        std::iter::once(&self.doc).chain(self.parked.iter()).any(|d| {
+            d.tx_open
+                && matches!(&d.conn, ConnState::Connected { session: s, .. } if std::sync::Arc::ptr_eq(s, session))
+        })
+    }
+
+    /// After an ALTER: the tree and completion read the tables again when
+    /// the front SQL tab is on the same session.
+    pub(crate) fn refresh_tree_after_alter(&mut self, session: &SharedSession, window: &mut Window, cx: &mut Context<Self>) {
+        let same = matches!(&self.doc.conn, ConnState::Connected { session: s, .. } if std::sync::Arc::ptr_eq(s, session));
+        if same {
+            self.refresh_tables(window, cx);
+        }
     }
 
     /// Ctrl+I: the Details tab of the table picked in the tree.

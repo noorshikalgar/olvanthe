@@ -57,6 +57,8 @@ actions!(
         PaletteDown,
         PaletteRun,
         PaletteClose,
+        StructCellNext,
+        StructCellPrev,
         ConnDialogClose,
         ConnDialogSubmit,
         ToggleDetails,
@@ -201,6 +203,10 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("escape", PaletteClose, Some("SchemaFilter > Input")),
         KeyBinding::new("escape", PaletteClose, Some("Peek")),
+        // A Details cell being changed: Esc cancels, Tab walks on.
+        KeyBinding::new("escape", PaletteClose, Some("StructCell > Input")),
+        KeyBinding::new("tab", StructCellNext, Some("StructCell > Input")),
+        KeyBinding::new("shift-tab", StructCellPrev, Some("StructCell > Input")),
     ]);
 
     for ctx in [
