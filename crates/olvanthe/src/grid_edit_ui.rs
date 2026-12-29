@@ -470,6 +470,9 @@ impl Workspace {
             }
             for (i, p) in stmts.iter().enumerate() {
                 let mut sink = CollectSink::default();
+                // Inside the user's own transaction, a statement that fails
+                // its check is undone alone where the engine can (PostgreSQL).
+                let guarded = in_tx && s.statement_guard().await;
                 let res = s.execute(&p.sql, &mut sink).await;
                 let fail = match res {
                     Err(e) => Some(e.message),
@@ -477,8 +480,24 @@ impl Workspace {
                         "this row was changed or deleted by someone else since it was loaded"
                             .to_string(),
                     ),
+                    // A change meant for one row that touched more is undone:
+                    // the key did not find one row after all.
+                    Ok(sum) if p.one_row && sum.rows_affected.is_some_and(|n| n > 1) => {
+                        let n = sum.rows_affected.unwrap_or_default();
+                        Some(if in_tx && !guarded {
+                            format!(
+                                "it changed {n} rows, not one, inside your open transaction: \
+                                 Roll back to undo it"
+                            )
+                        } else {
+                            format!("it would change {n} rows, not one, so nothing was saved")
+                        })
+                    }
                     Ok(_) => None,
                 };
+                if guarded {
+                    s.statement_guard_end(fail.is_none()).await;
+                }
                 if let Some(why) = fail {
                     if own_tx {
                         let _ = s.rollback().await;

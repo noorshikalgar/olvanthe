@@ -6,6 +6,20 @@
 //! [`CancelHandle`] from any thread.
 
 #[cfg(test)]
+mod pentest_util {
+    /// What Run does on a read-only connection (workspace.rs): split the
+    /// script, refuse all of it if any statement is not a read, else send
+    /// each. `None` = refused before anything reached the server.
+    pub(crate) fn app_would_send(script: &str) -> Option<Vec<String>> {
+        let stmts: Vec<String> = olv_sql::split(script).iter().map(|s| s.text(script).to_owned()).collect();
+        if stmts.iter().any(|s| !olv_sql::is_read_only(s)) {
+            None
+        } else {
+            Some(stmts)
+        }
+    }
+}
+#[cfg(test)]
 mod ddl_check;
 #[cfg(test)]
 mod describe_check;

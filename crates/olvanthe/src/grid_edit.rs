@@ -262,9 +262,21 @@ impl EditState {
 
 pub fn quote_style(engine: Engine) -> QuoteStyle {
     match engine {
-        Engine::Mysql | Engine::ClickHouse => QuoteStyle::Backtick,
+        Engine::Mysql => QuoteStyle::Backtick,
+        Engine::ClickHouse => QuoteStyle::ClickHouse,
         Engine::SqlServer => QuoteStyle::Bracket,
         _ => QuoteStyle::Double,
+    }
+}
+
+/// How `engine` writes text (see `olv_sql::quote_string`).
+pub fn string_style(engine: Engine) -> olv_sql::StringStyle {
+    use olv_sql::StringStyle;
+    match engine {
+        Engine::Postgres => StringStyle::Postgres,
+        Engine::Mysql | Engine::ClickHouse => StringStyle::Backslash,
+        Engine::SqlServer => StringStyle::National,
+        _ => StringStyle::Standard,
     }
 }
 
@@ -279,21 +291,12 @@ pub fn literal(engine: Engine, v: &Value) -> Result<String, String> {
         Value::Int(i) => i.to_string(),
         Value::Float(f) if f.is_finite() => format!("{f:?}"),
         Value::Float(_) => return Err("infinity and NaN cannot be saved as a number".into()),
-        Value::Text(s) => {
-            let mut body = s.replace('\'', "''");
-            if engine == Engine::Mysql {
-                // MySQL's default mode reads backslashes as escapes.
-                body = body.replace('\\', "\\\\").replace("''", "\\'");
-            }
-            match engine {
-                Engine::SqlServer => format!("N'{body}'"),
-                _ => format!("'{body}'"),
-            }
-        }
+        Value::Text(s) => olv_sql::quote_string(s, string_style(engine)),
         Value::Bytes(b) => {
             let hex: String = b.iter().map(|x| format!("{x:02X}")).collect();
             match engine {
-                Engine::Postgres => format!("'\\x{hex}'::bytea"),
+                // Not '\x…': read as an escape when standard_conforming_strings is off.
+                Engine::Postgres => format!("decode('{hex}', 'hex')"),
                 Engine::SqlServer => format!("0x{hex}"),
                 _ => format!("X'{hex}'"),
             }
@@ -410,9 +413,15 @@ mod tests {
         let t = Value::Text("it's".into());
         assert_eq!(literal(Engine::Postgres, &t).unwrap(), "'it''s'");
         assert_eq!(literal(Engine::SqlServer, &t).unwrap(), "N'it''s'");
-        assert_eq!(literal(Engine::Mysql, &t).unwrap(), "'it\\'s'");
+        // Never `\'`: with NO_BACKSLASH_ESCAPES that ends the string.
+        assert_eq!(literal(Engine::Mysql, &t).unwrap(), "'it''s'");
+        let attack = Value::Text("', email = 0x70776e6564 -- ".into());
+        assert_eq!(
+            literal(Engine::Mysql, &attack).unwrap(),
+            "''', email = 0x70776e6564 -- '"
+        );
         let b = Value::Bytes(vec![0xAB, 0x01]);
-        assert_eq!(literal(Engine::Postgres, &b).unwrap(), "'\\xAB01'::bytea");
+        assert_eq!(literal(Engine::Postgres, &b).unwrap(), "decode('AB01', 'hex')");
         assert_eq!(literal(Engine::Sqlite, &b).unwrap(), "X'AB01'");
         assert_eq!(literal(Engine::SqlServer, &Value::Bool(true)).unwrap(), "1");
         assert_eq!(literal(Engine::Postgres, &Value::Float(1.5)).unwrap(), "1.5");

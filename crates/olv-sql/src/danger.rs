@@ -153,6 +153,54 @@ const WRITES: &[&str] = &[
     "openrowset",
     "opendatasource",
     "lock",
+    // T-SQL: switch a trigger, Service Broker reads that take messages off
+    // a queue, and conversations.
+    "disable",
+    "enable",
+    "receive",
+    "send",
+    "conversation",
+    "dialog",
+];
+
+/// Server functions that change something although they are called from a
+/// SELECT. Matched by the last part of the name (`pg_catalog.set_config`).
+/// The server's read-only mode stops few of them: `set_config` turns that
+/// mode off, `dblink` writes through a new connection of its own, and the
+/// rest end sessions, reload settings or write server files.
+const SIDE_EFFECTS: &[&str] = &[
+    "set_config",
+    "dblink",
+    "dblink_exec",
+    "dblink_send_query",
+    "dblink_connect",
+    "dblink_connect_u",
+    "pg_terminate_backend",
+    "pg_cancel_backend",
+    "pg_reload_conf",
+    "pg_rotate_logfile",
+    "pg_switch_wal",
+    "pg_create_restore_point",
+    "pg_promote",
+    "pg_create_physical_replication_slot",
+    "pg_create_logical_replication_slot",
+    "pg_drop_replication_slot",
+    "pg_logical_emit_message",
+    "pg_stat_reset",
+    "pg_stat_reset_shared",
+    "pg_stat_reset_single_table_counters",
+    "pg_file_write",
+    "pg_file_rename",
+    "pg_file_unlink",
+    "lo_import",
+    "lo_export",
+    "lo_unlink",
+    "lo_create",
+    "lo_creat",
+    "lo_put",
+    "lo_from_bytea",
+    "lo_truncate",
+    "lowrite",
 ];
 
 /// True when the statement only reads: `SELECT`, `WITH … SELECT`, `SHOW`,
@@ -167,6 +215,11 @@ pub fn is_read_only(statement: &str) -> bool {
         .iter()
         .any(|(w, quoted)| !quoted && WRITES.contains(&w.as_str()))
     {
+        return false;
+    }
+    if all.iter().any(|(w, quoted)| {
+        !quoted && SIDE_EFFECTS.contains(&w.rsplit('.').next().unwrap_or(w))
+    }) {
         return false;
     }
     let words: Vec<String> = all.into_iter().map(|(w, _)| w).collect();
@@ -189,13 +242,24 @@ pub fn is_read_only(statement: &str) -> bool {
 /// Lower-cased words outside strings and comments, each marked `true` when
 /// it was a quoted name (`"x"`, `` `x` ``, `[x]`, quotes removed): a column
 /// called `[delete]` is not a DELETE.
+///
+/// MySQL and MariaDB run what is inside `/*! … */`, `/*!50000 … */` and
+/// `/*M! … */`, so those are read as code here, not as comments (for other
+/// engines that only makes the checks stricter).
 fn words(s: &str) -> Vec<(String, bool)> {
     let b = s.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
+    let mut in_exec = false;
     while i < b.len() {
         let c = b[i];
-        if c == b'-' && b.get(i + 1) == Some(&b'-') {
+        if c == b'/' && b.get(i + 1) == Some(&b'*') && exec_marker(&b[i + 2..]).is_some() {
+            i += 2 + exec_marker(&b[i + 2..]).unwrap_or(0);
+            in_exec = true;
+        } else if in_exec && c == b'*' && b.get(i + 1) == Some(&b'/') {
+            in_exec = false;
+            i += 2;
+        } else if c == b'-' && b.get(i + 1) == Some(&b'-') {
             while i < b.len() && b[i] != b'\n' {
                 i += 1;
             }
@@ -231,6 +295,17 @@ fn words(s: &str) -> Vec<(String, bool)> {
         }
     }
     out
+}
+
+/// Length of `!`, `!50000` or `M!100100` at the start of a block comment's
+/// body: the comments MySQL and MariaDB run.
+fn exec_marker(b: &[u8]) -> Option<usize> {
+    let bang = match b {
+        [b'!', ..] => 1,
+        [b'M', b'!', ..] => 2,
+        _ => return None,
+    };
+    Some(bang + b[bang..].iter().take_while(|c| c.is_ascii_digit()).count())
 }
 
 #[cfg(test)]
@@ -362,5 +437,46 @@ mod tests {
             kind("with old as (select id from t) delete from t"),
             Some(DangerKind::DeleteWithoutWhere)
         );
+    }
+
+    /// Security review 2026-12-29: MySQL runs `/*! … */`, so a write hidden
+    /// in one is a write, and asks first like any other.
+    #[test]
+    fn mysql_executable_comments_are_code() {
+        for sql in [
+            "/*!DELETE FROM t WHERE 1 OR*/ (select 1)",
+            "/*!50000 DELETE FROM t WHERE 1 OR */ (select 1)",
+            "/*M!100100 DELETE FROM t WHERE 1 OR */ (select 1)",
+            "/*!SET SESSION transaction_read_only = */ (select 0)",
+        ] {
+            assert!(!is_read_only(sql), "{sql}");
+        }
+        assert_eq!(kind("/*!DROP TABLE t*/"), Some(DangerKind::Drop));
+        assert_eq!(kind("/*!50000 TRUNCATE t */"), Some(DangerKind::Truncate));
+        // Plain comments and optimizer hints stay comments.
+        assert!(is_read_only("select /* delete */ 1"));
+        assert!(is_read_only("select /*+ MAX_EXECUTION_TIME(10) */ 1"));
+        assert!(is_read_only("select 1 /*!50000 , 2 */"));
+    }
+
+    /// Functions that change the server from inside a SELECT.
+    #[test]
+    fn side_effect_functions_are_not_reads() {
+        for sql in [
+            "select set_config('default_transaction_read_only', 'off', false)",
+            "select pg_catalog.set_config('x', 'y', false)",
+            "select * from dblink('dbname=x', 'delete from t') as r(n int)",
+            "select dblink_exec('delete from t')",
+            "select pg_terminate_backend(pid) from pg_stat_activity",
+            "select pg_reload_conf()",
+            "select lo_unlink(1)",
+            "select 1 receive top(1) * from q",
+            "select 1 disable trigger t on x",
+        ] {
+            assert!(!is_read_only(sql), "{sql}");
+        }
+        // A column or a quoted name with such a name is still a read.
+        assert!(is_read_only(r#"select "set_config" from settings"#));
+        assert!(is_read_only("select current_setting('work_mem')"));
     }
 }

@@ -70,15 +70,25 @@ pub struct Workspaces {
     file: File,
 }
 
+/// A workspace id is one plain folder name: letters, digits, `-` and `_`.
+fn safe_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
 impl Workspaces {
     /// Reads `workspaces.toml` under the data folder. A missing or broken
     /// file means "only the default workspace": the app must always start.
     pub fn load(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
-        let file = fs::read_to_string(root.join("workspaces.toml"))
+        let mut file: File = fs::read_to_string(root.join("workspaces.toml"))
             .ok()
             .and_then(|t| toml::from_str(&t).ok())
             .unwrap_or_default();
+        // An id names a folder that Delete removes with everything in it: an
+        // edited file must not point it at `../..` (security review 2026-12-29).
+        file.list.retain(|w| safe_id(&w.id));
         Self { root, file }
     }
 
@@ -114,6 +124,7 @@ impl Workspaces {
     }
 
     /// The folder holding a workspace's connections, session and history.
+    /// Ids are made here (UUIDs); `load` drops any other kind.
     pub fn dir(&self, id: &str) -> PathBuf {
         if id == DEFAULT_WORKSPACE {
             self.root.clone()
@@ -194,6 +205,9 @@ impl Workspaces {
             .position(|w| w.id == id)
             .ok_or(WorkspaceError::Unknown)?;
         let dir = self.dir(id);
+        if !safe_id(id) {
+            return Err(WorkspaceError::Unknown);
+        }
         if dir.exists() {
             fs::remove_dir_all(&dir).map_err(|e| WorkspaceError::Io(e.to_string()))?;
         }
@@ -235,6 +249,24 @@ mod tests {
         assert!(all[0].is_default());
         assert_eq!(ws.current().name, "Default workspace");
         assert_eq!(ws.dir(DEFAULT_WORKSPACE), dir.path());
+    }
+
+    #[test]
+    fn an_edited_file_cannot_point_delete_outside() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = dir.path().join("keep");
+        fs::create_dir_all(&outside).unwrap();
+        let root = dir.path().join("cfg");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("workspaces.toml"),
+            "[[workspace]]\nid = \"../keep\"\nname = \"Bad\"\n",
+        )
+        .unwrap();
+        let mut ws = Workspaces::load(&root);
+        assert_eq!(ws.all().len(), 1, "the odd id is dropped");
+        assert_eq!(ws.remove("../keep"), Err(WorkspaceError::Unknown));
+        assert!(outside.is_dir());
     }
 
     #[test]

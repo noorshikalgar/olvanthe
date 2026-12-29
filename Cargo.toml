@@ -55,3 +55,5 @@ opt-level = 2
 # SQL Server cancel fix, see vendor/tiberius/OLVANTHE-PATCH.md.
 [patch.crates-io]
 tiberius = { path = "vendor/tiberius" }
+# One statement per query string, see vendor/mysql_async/OLVANTHE-PATCH.md.
+mysql_async = { path = "vendor/mysql_async" }

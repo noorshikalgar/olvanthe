@@ -240,6 +240,15 @@ fn file_name(p: &std::path::Path) -> String {
 
 fn engine(run: Rc<RefCell<Runner>>) -> Engine {
     let mut e = Engine::new();
+    // Security review 2026-12-29: a shared macro must not take the app down
+    // or reach outside itself. Stop ends loops; these end runaway memory
+    // (a string doubled in a loop is gigabytes before anyone presses Stop),
+    // and `import "file"` may not load other scripts from disk.
+    e.set_max_string_size(64 << 20)
+        .set_max_array_size(5_000_000)
+        .set_max_map_size(1_000_000)
+        .set_max_call_levels(128)
+        .set_module_resolver(rhai::module_resolvers::DummyModuleResolver::new());
     let stop = run.borrow().stop.clone();
     e.on_progress(move |_| stop.stopped().then_some(Dynamic::UNIT));
     let emit = run.borrow().emit.clone();
@@ -744,6 +753,17 @@ mod tests {
         let calls = host.calls.lock().unwrap().clone();
         assert!(calls.contains(&"notify 2 rows".to_string()));
         assert!(calls.contains(&"tab check 2".to_string()));
+    }
+
+    /// Security review 2026-12-29: a runaway macro fails, it does not eat
+    /// the machine's memory, and it cannot load scripts from disk.
+    #[test]
+    fn a_runaway_or_importing_macro_fails() {
+        let host = Arc::new(Fake::default());
+        let (out, _) = go(r#"let s = "x"; loop { s += s; }"#, host.clone());
+        assert!(matches!(out, Outcome::Failed { .. }), "{out:?}");
+        let (out, _) = go(r#"import "other" as o;"#, host);
+        assert!(matches!(out, Outcome::Failed { .. }), "{out:?}");
     }
 
     #[test]

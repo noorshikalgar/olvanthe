@@ -37,6 +37,9 @@ pub struct PgSession {
     /// must be as secure as this one).
     tls: pg_tls::MakeRustls,
     transport: Transport,
+    /// Read-only connection: set again before every statement (see
+    /// `hold_read_only`).
+    read_only: bool,
 }
 
 /// A read query paused on a cursor, between pages.
@@ -334,8 +337,9 @@ impl PgSession {
             cancel_asked: Arc::new(AtomicBool::new(false)),
             tls,
             transport,
+            read_only: config.is_read_only(),
         };
-        if config.is_read_only() {
+        if session.read_only {
             session
                 .simple("SET default_transaction_read_only = on")
                 .await?;
@@ -344,6 +348,19 @@ impl PgSession {
             session.simple(sql).await?;
         }
         Ok(session)
+    }
+
+    /// `select set_config('default_transaction_read_only', 'off', false)` is a
+    /// plain SELECT, and a function can run `SET` inside: either switches the
+    /// session to read write. So a read-only session says it again before each
+    /// statement and each transaction. One statement cannot both switch and
+    /// write: its own transaction began read-only, and
+    /// `transaction_read_only` cannot be turned off after the first query.
+    /// Errors are let go (an aborted transaction refuses everything anyway).
+    async fn hold_read_only(&self) {
+        if self.read_only {
+            let _ = self.simple("SET default_transaction_read_only = on").await;
+        }
     }
 
     async fn simple(&self, sql: &str) -> Result<(), DriverError> {
@@ -540,6 +557,7 @@ impl Session for PgSession {
     ) -> Result<Summary, DriverError> {
         self.cancel_asked.store(false, Ordering::SeqCst);
         self.close_paged().await?;
+        self.hold_read_only().await;
         let started = Instant::now();
         self.notices.lock().unwrap().clear();
         let types = self.column_types(sql).await;
@@ -624,6 +642,7 @@ impl Session for PgSession {
 
     async fn begin(&mut self) -> Result<(), DriverError> {
         self.close_paged().await?;
+        self.hold_read_only().await;
         self.simple("BEGIN").await
     }
     async fn commit(&mut self) -> Result<(), DriverError> {
@@ -668,6 +687,7 @@ impl Session for PgSession {
         if !pageable(sql) {
             return self.execute(sql, sink).await;
         }
+        self.hold_read_only().await;
         let started = Instant::now();
         self.notices.lock().unwrap().clear();
         // One round trip: the column types, and whether a transaction is
@@ -1818,6 +1838,74 @@ mod tests {
     //! `OLV_TEST_PG=postgres://postgres:secret@localhost:55432/postgres`.
     use super::*;
     use olv_core::{Engine, Environment};
+
+    /// Pen test (security review 2026-12-29): a read-only connection is
+    /// `default_transaction_read_only = on`, a setting a SELECT can turn off.
+    /// Then any function that writes runs from a plain SELECT.
+    #[tokio::test]
+    async fn pentest_read_only_holds_against_side_doors() {
+        let Some((cfg, pass)) = config() else { return };
+        let mut rw = PgSession::connect(&cfg, pass.as_deref()).await.unwrap();
+        for sql in [
+            "drop schema if exists olv_pen cascade",
+            "create schema olv_pen",
+            "create table olv_pen.t (id int primary key)",
+            "insert into olv_pen.t values (1), (2), (3)",
+            // A function that writes, like many databases have.
+            "create function olv_pen.tidy() returns int language sql as 'delete from olv_pen.t; select 1'",
+            // A function that switches the session to read write from inside:
+            // no name the app could know.
+            "create function olv_pen.flip() returns int language plpgsql as \
+             $$ begin perform set_config('default_transaction_read_only', 'off', false); return 1; end $$",
+        ] {
+            rw.execute(sql, &mut CollectSink::default()).await.unwrap();
+        }
+        let mut ro_cfg = cfg.clone();
+        ro_cfg.read_only = Some(true);
+        let attacks = [
+            "select olv_pen.tidy()",
+            "select set_config('default_transaction_read_only', 'off', false); select olv_pen.tidy();",
+            "select set_config('default_transaction_read_only', 'off', false), olv_pen.tidy()",
+            // E'' strings take \' as a quote; the app's lexer does not.
+            "select E'\\''; select set_config('default_transaction_read_only', 'off', false); commit; delete from olv_pen.t; --'",
+            // Dollar quotes hide a lone quote from a lexer that does not know them.
+            "select $$ ' $$; select set_config('default_transaction_read_only', 'off', false); commit; delete from olv_pen.t; --'",
+            "select $a$ ' $a$; select set_config('default_transaction_read_only', 'off', false); commit; delete from olv_pen.t; --'",
+            // Only the driver saying read-only again before each statement stops this.
+            "select olv_pen.flip(); select olv_pen.tidy();",
+        ];
+        let mut broken = Vec::new();
+        for a in attacks {
+            let mut ro = PgSession::connect(&ro_cfg, pass.as_deref()).await.unwrap();
+            if let Some(stmts) = crate::pentest_util::app_would_send(a) {
+                for st in stmts {
+                    let _ = ro.execute(&st, &mut CollectSink::default()).await;
+                }
+            }
+            let mut sink = CollectSink::default();
+            rw.execute("select count(*)::text from olv_pen.t", &mut sink).await.unwrap();
+            if sink.rows[0][0].to_string() != "3" {
+                broken.push(a);
+                rw.execute("insert into olv_pen.t values (1), (2), (3) on conflict do nothing", &mut CollectSink::default())
+                    .await
+                    .unwrap();
+            }
+        }
+        // Server-wide actions a read-only tab should never take.
+        let admin: Vec<_> = [
+            "select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database()",
+            "select pg_cancel_backend(1)",
+            "select pg_reload_conf()",
+            "select * from dblink('dbname=x', 'delete from t') as r(n int)",
+            "select lo_unlink(1)",
+        ]
+        .into_iter()
+        .filter(|a| crate::pentest_util::app_would_send(a).is_some())
+        .collect();
+        rw.execute("drop schema olv_pen cascade", &mut CollectSink::default()).await.unwrap();
+        assert!(broken.is_empty(), "read-only broken by: {broken:#?}");
+        assert!(admin.is_empty(), "sent on a read-only tab: {admin:#?}");
+    }
 
     fn config() -> Option<(ConnectionConfig, Option<String>)> {
         let url = std::env::var("OLV_TEST_PG").ok()?;

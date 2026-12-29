@@ -466,7 +466,7 @@ impl Workspace {
                 (olv_sql::QuoteStyle::Backtick, c.database.clone())
             }
             Some(c) if c.engine == Engine::SqlServer => (olv_sql::QuoteStyle::Bracket, None),
-            Some(c) if c.engine == Engine::ClickHouse => (olv_sql::QuoteStyle::Backtick, None),
+            Some(c) if c.engine == Engine::ClickHouse => (olv_sql::QuoteStyle::ClickHouse, None),
             _ => (olv_sql::QuoteStyle::Double, None),
         }
     }
@@ -2151,7 +2151,8 @@ enum DbState {
 /// How an engine quotes names.
 fn quote_for(engine: Option<Engine>) -> olv_sql::QuoteStyle {
     match engine {
-        Some(Engine::Mysql) | Some(Engine::ClickHouse) => olv_sql::QuoteStyle::Backtick,
+        Some(Engine::Mysql) => olv_sql::QuoteStyle::Backtick,
+        Some(Engine::ClickHouse) => olv_sql::QuoteStyle::ClickHouse,
         Some(Engine::SqlServer) => olv_sql::QuoteStyle::Bracket,
         _ => olv_sql::QuoteStyle::Double,
     }

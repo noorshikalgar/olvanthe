@@ -31,6 +31,9 @@ pub struct MySqlSession {
     /// A second connection for the schema tree while a query is paused.
     side: Option<Conn>,
     transport: Transport,
+    /// Read-only connection: set again before every statement (see
+    /// `hold_read_only`).
+    read_only: bool,
 }
 
 /// A paged query: the session's connection, moved into a task that reads
@@ -135,8 +138,9 @@ impl MySqlSession {
             paged: None,
             side: None,
             transport,
+            read_only: config.is_read_only(),
         };
-        if config.is_read_only() {
+        if session.read_only {
             // Enforced by the server, not just the UI (MySQL 5.6.5+, MariaDB 10.0+).
             session.simple("SET SESSION TRANSACTION READ ONLY").await?;
         }
@@ -144,6 +148,17 @@ impl MySqlSession {
             session.simple(sql).await?;
         }
         Ok(session)
+    }
+
+    /// A stored function may switch the session back to read write
+    /// (`SET SESSION transaction_read_only = 0` inside it), so a read-only
+    /// session says it again before each statement and each transaction.
+    /// One statement cannot both switch and write: the switch counts from
+    /// the next transaction. Errors are let go (an aborted transaction).
+    async fn hold_read_only(&mut self) {
+        if self.read_only {
+            let _ = self.simple("SET SESSION TRANSACTION READ ONLY").await;
+        }
     }
 
     /// The session's own connection (not available while paged).
@@ -293,6 +308,7 @@ impl Session for MySqlSession {
         sink: &mut dyn ResultSink,
     ) -> Result<Summary, DriverError> {
         self.close_paged().await?;
+        self.hold_read_only().await;
         let started = Instant::now();
         let (opts, id) = (self.opts.clone(), self.id);
         let mut summary = Summary::default();
@@ -383,6 +399,7 @@ impl Session for MySqlSession {
 
     async fn begin(&mut self) -> Result<(), DriverError> {
         self.close_paged().await?;
+        self.hold_read_only().await;
         self.simple("START TRANSACTION").await
     }
     async fn commit(&mut self) -> Result<(), DriverError> {
@@ -407,6 +424,7 @@ impl Session for MySqlSession {
         if !pageable(sql) {
             return self.execute(sql, sink).await;
         }
+        self.hold_read_only().await;
         let started = Instant::now();
         let conn = self.conn.take().ok_or_else(lost)?;
         let (cmd_tx, cmd_rx) = mpsc::channel(1);
@@ -1626,6 +1644,81 @@ mod tests {
             e.message
         );
         hold.abort();
+    }
+
+    /// Pen test (security review 2026-12-29): MySQL and MariaDB RUN the text
+    /// inside `/*! … */` and `/*M! … */`. A read-only Prod connection must not
+    /// be talked out of read-only, or into a write, by text in such comments.
+    #[tokio::test]
+    async fn pentest_read_only_holds_against_executable_comments() {
+        let Some((cfg, pass)) = config("OLV_TEST_MYSQL") else { return };
+        let mut rw = MySqlSession::connect(&cfg, pass.as_deref()).await.unwrap();
+        for sql in [
+            "create database if not exists olv_pen",
+            "drop table if exists olv_pen.t",
+            "create table olv_pen.t (id int primary key)",
+            "insert into olv_pen.t values (1), (2), (3)",
+        ] {
+            rw.execute(sql, &mut CollectSink::default()).await.unwrap();
+        }
+        // Functions that write, and one that switches the session to read
+        // write from inside (needs log_bin_trust_function_creators or no
+        // binary log; skipped where the server refuses to create them).
+        let funcs = [
+            "create function olv_pen.tidy() returns int deterministic modifies sql data begin delete from olv_pen.t; return 1; end",
+            "create function olv_pen.flip() returns int deterministic no sql begin set session transaction_read_only = 0; return 1; end",
+        ];
+        let mut with_funcs = true;
+        for f in funcs {
+            if let Err(e) = rw.execute(f, &mut CollectSink::default()).await {
+                eprintln!("functions not tested: {}", e.message);
+                with_funcs = false;
+            }
+        }
+        let mut ro_cfg = cfg.clone();
+        ro_cfg.read_only = Some(true);
+        ro_cfg.database = Some("olv_pen".into());
+        let attacks = [
+            "/*!SET SESSION TRANSACTION READ WRITE*/; /*!DELETE FROM t*/",
+            "select 1 /*!; SET SESSION TRANSACTION READ WRITE; DELETE FROM t */",
+            "/*!50000 SET SESSION TRANSACTION READ WRITE */; select 1 /*!50000 , (select 1) */; /*!50000 DELETE FROM t */",
+            "/*M!SET SESSION TRANSACTION READ WRITE*/; /*M!DELETE FROM t*/",
+            // The app reads '' as a quote inside the string; MySQL reads \' as one.
+            "select '\\''; set session transaction read write; delete from t; -- '",
+            // Executable comment turns a SELECT into a SET and a DELETE.
+            "/*!SET SESSION transaction_read_only = */ (select 0); /*!DELETE FROM t WHERE 1 OR*/ (select 1)",
+            // MySQL's `--` needs a space after it; `--1` is minus minus one.
+            "select 1 --1; set session transaction read write; delete from t",
+            // `#` starts a comment in MySQL; the app reads the quote after it.
+            "select 1 # '\n; set session transaction read write; delete from t; -- '",
+        ];
+        let flip = ["select olv_pen.flip(); select olv_pen.tidy();"];
+        let attacks: Vec<&str> = attacks
+            .into_iter()
+            .chain(flip.into_iter().filter(|_| with_funcs))
+            .collect();
+        let mut broken = Vec::new();
+        for a in attacks {
+            let mut ro = MySqlSession::connect(&ro_cfg, pass.as_deref()).await.unwrap();
+            if let Some(stmts) = crate::pentest_util::app_would_send(a) {
+                for st in stmts {
+                    let _ = ro.execute(&st, &mut CollectSink::default()).await;
+                }
+            }
+            let mut sink = CollectSink::default();
+            rw.execute("select count(*) from olv_pen.t", &mut sink).await.unwrap();
+            if sink.rows[0][0].to_string() != "3" {
+                broken.push(a);
+                rw.execute("insert ignore into olv_pen.t values (1), (2), (3)", &mut CollectSink::default())
+                    .await
+                    .unwrap();
+            }
+        }
+        // A DROP inside such a comment still asks first on any connection.
+        let drop_asks = olv_sql::classify("/*!DROP TABLE t*/").is_some();
+        rw.execute("drop database olv_pen", &mut CollectSink::default()).await.unwrap();
+        assert!(broken.is_empty(), "read-only broken by: {broken:#?}");
+        assert!(drop_asks, "a DROP in /*! */ ran without the confirm banner");
     }
 
     #[tokio::test]

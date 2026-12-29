@@ -290,7 +290,8 @@ pub fn save_rows(
 
 fn quote_style(d: Dialect) -> QuoteStyle {
     match d {
-        Dialect::MySql | Dialect::ClickHouse => QuoteStyle::Backtick,
+        Dialect::MySql => QuoteStyle::Backtick,
+        Dialect::ClickHouse => QuoteStyle::ClickHouse,
         Dialect::SqlServer => QuoteStyle::Bracket,
         Dialect::Postgres | Dialect::Sqlite => QuoteStyle::Double,
     }
@@ -414,20 +415,19 @@ fn sql_literal(v: &Value, d: Dialect) -> String {
         Value::Float(f) if f.is_finite() => f.to_string(),
         Value::Float(_) => "NULL".into(),
         Value::Text(s) => {
-            let mut s = s.replace('\'', "''");
-            if matches!(d, Dialect::MySql | Dialect::ClickHouse) {
-                // Both read backslash as an escape inside quotes.
-                s = s.replace('\\', "\\\\");
-            }
-            if d == Dialect::SqlServer {
+            use olv_sql::StringStyle;
+            let style = match d {
+                Dialect::Postgres => StringStyle::Postgres,
+                Dialect::MySql | Dialect::ClickHouse => StringStyle::Backslash,
                 // N'…' keeps characters outside the column's code page.
-                format!("N'{s}'")
-            } else {
-                format!("'{s}'")
-            }
+                Dialect::SqlServer => StringStyle::National,
+                _ => StringStyle::Standard,
+            };
+            olv_sql::quote_string(s, style)
         }
         Value::Bytes(b) => match d {
-            Dialect::Postgres => format!("'\\x{}'::bytea", hex(b)),
+            // Not '\x…': read as an escape when standard_conforming_strings is off.
+            Dialect::Postgres => format!("decode('{}', 'hex')", hex(b)),
             Dialect::MySql | Dialect::Sqlite => format!("X'{}'", hex(b)),
             Dialect::SqlServer => format!("0x{}", hex(b)),
             Dialect::ClickHouse => format!("unhex('{}')", hex(b)),
@@ -547,7 +547,7 @@ mod tests {
             pg.lines().next().unwrap(),
             "INSERT INTO public.\"Order Items\" (id, name, raw) VALUES (1, 'plain', NULL);"
         );
-        assert!(pg.contains("'it''s \"quoted\", ok\nnext', '\\x00ff'::bytea);"));
+        assert!(pg.contains("'it''s \"quoted\", ok\nnext', decode('00ff', 'hex'));"));
 
         let my = run(Format::Sql {
             table: "t".into(),

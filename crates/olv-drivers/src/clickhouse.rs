@@ -1486,7 +1486,7 @@ fn ch_lambda_args(create: &str) -> String {
 }
 
 fn quote(name: &str) -> String {
-    olv_sql::quote_ident(name, olv_sql::QuoteStyle::Backtick)
+    olv_sql::quote_ident(name, olv_sql::QuoteStyle::ClickHouse)
 }
 
 /// The schemes to try, in order (true: HTTPS). Only Off is plain anywhere;
@@ -2150,6 +2150,9 @@ mod tests {
         assert!(e.hint.unwrap().contains("read-only"));
         let e = run(&mut s, "set readonly = 0").await.err().unwrap();
         assert_eq!(e.code.as_deref(), Some("164"));
+        // Pen test 2026-12-29: nor in a query's own SETTINGS clause.
+        let e = run(&mut s, "select 1 settings readonly = 0").await.err();
+        assert_eq!(e.and_then(|e| e.code).as_deref(), Some("164"), "SETTINGS readonly = 0 was taken");
     }
 
     #[tokio::test]

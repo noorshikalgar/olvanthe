@@ -204,7 +204,8 @@ impl DetailsView {
 
     fn quote(&self) -> QuoteStyle {
         match self.place.engine {
-            Engine::Mysql | Engine::ClickHouse => QuoteStyle::Backtick,
+            Engine::Mysql => QuoteStyle::Backtick,
+            Engine::ClickHouse => QuoteStyle::ClickHouse,
             Engine::SqlServer => QuoteStyle::Bracket,
             _ => QuoteStyle::Double,
         }

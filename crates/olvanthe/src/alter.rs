@@ -79,7 +79,8 @@ impl StructEdit {
 
     fn style(&self) -> QuoteStyle {
         match self.engine {
-            Engine::Mysql | Engine::ClickHouse => QuoteStyle::Backtick,
+            Engine::Mysql => QuoteStyle::Backtick,
+            Engine::ClickHouse => QuoteStyle::ClickHouse,
             Engine::SqlServer => QuoteStyle::Bracket,
             _ => QuoteStyle::Double,
         }
@@ -101,12 +102,7 @@ impl StructEdit {
 
     /// A string literal for this engine.
     fn lit(&self, s: &str) -> String {
-        let body = s.replace('\'', "''");
-        match self.engine {
-            Engine::Mysql | Engine::ClickHouse => format!("'{}'", body.replace('\\', "\\\\")),
-            Engine::SqlServer => format!("N'{body}'"),
-            _ => format!("'{body}'"),
-        }
+        olv_sql::quote_string(s, crate::grid_edit::string_style(self.engine))
     }
 
     /// A new column at the end, named for the user to change.

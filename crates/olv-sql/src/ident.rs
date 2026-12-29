@@ -5,10 +5,14 @@
 /// How an engine quotes names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuoteStyle {
-    /// `"name"`: PostgreSQL, SQLite, ClickHouse, standard SQL.
+    /// `"name"`: PostgreSQL, SQLite, standard SQL.
     Double,
     /// `` `name` ``: MySQL and MariaDB.
     Backtick,
+    /// `` `name` `` with backslash escapes: ClickHouse. A backslash in a
+    /// ClickHouse name escapes the next character, so a name ending in `\`
+    /// would swallow the closing quote and let the SQL after it through.
+    ClickHouse,
     /// `[name]`: SQL Server.
     Bracket,
 }
@@ -41,13 +45,67 @@ pub fn quote_ident(name: &str, style: QuoteStyle) -> String {
     match style {
         QuoteStyle::Double => format!("\"{}\"", name.replace('"', "\"\"")),
         QuoteStyle::Backtick => format!("`{}`", name.replace('`', "``")),
+        QuoteStyle::ClickHouse => {
+            format!("`{}`", name.replace('\\', r"\\").replace('`', r"\`"))
+        }
         QuoteStyle::Bracket => format!("[{}]", name.replace(']', "]]")),
+    }
+}
+
+/// How an engine writes a text value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StringStyle {
+    /// `'…'`, quotes doubled: SQLite, standard SQL.
+    Standard,
+    /// PostgreSQL: `'…'`, or `E'…'` when the text holds a backslash.
+    Postgres,
+    /// MySQL, MariaDB and ClickHouse: `'…'`, quotes and backslashes doubled.
+    Backslash,
+    /// SQL Server: `N'…'`, quotes doubled.
+    National,
+}
+
+/// `s` as a string literal that ends where it should whatever the server's
+/// settings (security review 2026-12-29):
+///
+/// - MySQL's `NO_BACKSLASH_ESCAPES` makes `\` plain text, so a quote is never
+///   written as `\'`: with that mode on, `\'` ENDS the string and the rest of
+///   the value runs as SQL. Doubling both `'` and `\` keeps the end in place
+///   whether backslash escapes are on or off.
+/// - PostgreSQL with `standard_conforming_strings = off` reads `\` in `'…'`
+///   as an escape; `E'…'` always does, so text with a backslash goes in
+///   `E'…'` with the backslashes doubled.
+pub fn quote_string(s: &str, style: StringStyle) -> String {
+    let quotes = s.replace('\'', "''");
+    match style {
+        StringStyle::Standard => format!("'{quotes}'"),
+        StringStyle::National => format!("N'{quotes}'"),
+        StringStyle::Backslash => format!("'{}'", quotes.replace('\\', r"\\")),
+        StringStyle::Postgres if s.contains('\\') => {
+            format!("E'{}'", quotes.replace('\\', r"\\"))
+        }
+        StringStyle::Postgres => format!("'{quotes}'"),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strings_end_where_they_should() {
+        assert_eq!(quote_string("o'neil", StringStyle::Standard), "'o''neil'");
+        assert_eq!(quote_string("o'neil", StringStyle::National), "N'o''neil'");
+        // The value that rewrote every row (MySQL, NO_BACKSLASH_ESCAPES).
+        let attack = "', email = 0x70776e6564 -- ";
+        assert_eq!(
+            quote_string(attack, StringStyle::Backslash),
+            "''', email = 0x70776e6564 -- '"
+        );
+        assert_eq!(quote_string(r"a\'b", StringStyle::Backslash), r"'a\\''b'");
+        assert_eq!(quote_string(r"a\'b", StringStyle::Postgres), r"E'a\\''b'");
+        assert_eq!(quote_string("plain", StringStyle::Postgres), "'plain'");
+    }
 
     #[test]
     fn plain_names_stay_bare() {
@@ -87,6 +145,10 @@ mod tests {
             "\"x\"\"; drop table y; --\""
         );
         assert_eq!(quote_ident("a`b", QuoteStyle::Backtick), "`a``b`");
+        // Security review 2026-12-29: in ClickHouse a trailing backslash
+        // would escape the closing quote.
+        assert_eq!(quote_ident(r"x\", QuoteStyle::ClickHouse), r"`x\\`");
+        assert_eq!(quote_ident("a`b", QuoteStyle::ClickHouse), r"`a\`b`");
         assert_eq!(quote_ident("a]b", QuoteStyle::Bracket), "[a]]b]");
     }
 }
