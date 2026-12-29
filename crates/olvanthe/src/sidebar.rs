@@ -1337,7 +1337,13 @@ impl Workspace {
             let _ = this.update(cx, |this, cx| {
                 let b = match result {
                     Ok((tables, columns)) => Browse::Ready {
-                        schema: super::build_schema(&tables, columns),
+                        schema: super::build_schema(
+                            &tables,
+                            columns,
+                            this.store.get(id).map_or(Default::default(), |c| {
+                                crate::grid_edit::quote_style(c.engine)
+                            }),
+                        ),
                         tables,
                     },
                     Err(e) => Browse::Failed(e.message),

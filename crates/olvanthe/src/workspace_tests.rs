@@ -2231,6 +2231,184 @@ fn typing_suggests_columns_of_the_query_table(cx: &mut TestAppContext) {
     });
 }
 
+/// Autocomplete the way a person uses it: these drive the real editor with
+/// keys. (The test harness also delivers Enter as a typed newline; the real
+/// window does not, so values are compared with trailing space trimmed.)
+mod autocomplete_by_hand {
+    use super::*;
+    use gpui_kit::component::input::EditorState as InputState;
+
+    fn ready(cx: &mut TestAppContext, sql: &str) -> (Fixture, Entity<InputState>) {
+        let mut f = setup(cx, Environment::Local);
+        wait(&mut f, "schema loaded", |w| {
+            !w.doc.schema.borrow().tables.is_empty()
+        });
+        set_sql(&mut f, sql);
+        let editor = f.ws.read_with(&f.cx, |w, _| w.doc.editor.clone());
+        let end = sql.len();
+        f.cx.update(|_, cx| editor.update(cx, |e, cx| e.set_selected_range(end..end, cx)));
+        (f, editor)
+    }
+
+    fn menu(f: &mut Fixture, editor: &Entity<InputState>) -> (bool, Vec<String>) {
+        f.cx.run_until_parked();
+        f.cx.read(|cx| {
+            let m = editor.read(cx).completion_menu_state();
+            (m.open, m.items.iter().map(|i| i.label.clone()).collect())
+        })
+    }
+
+    /// Enter as the real window sends it: the action only. (Simulated
+    /// keystrokes also type a newline first, which the window does not.)
+    fn enter(f: &mut Fixture) {
+        f.cx.dispatch_action(gpui_kit::component::input::Enter {
+            secondary: false,
+            shift: false,
+        });
+        f.cx.run_until_parked();
+    }
+
+    fn text(f: &mut Fixture, editor: &Entity<InputState>) -> String {
+        f.cx.read(|cx| editor.read(cx).value().to_string().trim_end().to_string())
+    }
+
+    /// Ctrl+Space opens the menu where typing alone would not.
+    #[gpui::test]
+    fn ctrl_space_asks_for_suggestions(cx: &mut TestAppContext) {
+        let (mut f, ed) = ready(cx, "select * from items where ");
+        assert!(!menu(&mut f, &ed).0, "nothing typed yet, nothing open");
+        f.cx.simulate_keystrokes("ctrl-space");
+        let (open, items) = menu(&mut f, &ed);
+        assert!(open, "Ctrl+Space opens it");
+        assert_eq!(items[..2], ["id", "name"]);
+    }
+
+    /// Esc closes the menu and leaves the text as typed.
+    #[gpui::test]
+    fn escape_closes_and_keeps_the_text(cx: &mut TestAppContext) {
+        let (mut f, ed) = ready(cx, "select * from items where ");
+        f.cx.simulate_input("na");
+        assert!(menu(&mut f, &ed).0);
+        f.cx.simulate_keystrokes("escape");
+        assert!(!menu(&mut f, &ed).0, "Esc closes it");
+        assert_eq!(text(&mut f, &ed), "select * from items where na");
+    }
+
+    /// Down moves the pick; Enter takes the highlighted one.
+    #[gpui::test]
+    fn arrows_choose_and_enter_takes_it(cx: &mut TestAppContext) {
+        let (mut f, ed) = ready(cx, "select * from items where ");
+        f.cx.simulate_keystrokes("ctrl-space");
+        let (_, items) = menu(&mut f, &ed);
+        f.cx.simulate_keystrokes("down");
+        enter(&mut f);
+        f.cx.run_until_parked();
+        assert_eq!(
+            text(&mut f, &ed),
+            format!("select * from items where {}", items[1])
+        );
+    }
+
+    /// Backspace narrows or widens the list; deleting the whole word
+    /// leaves no stale menu behind.
+    #[gpui::test]
+    fn backspace_keeps_the_menu_honest(cx: &mut TestAppContext) {
+        let (mut f, ed) = ready(cx, "select * from items where ");
+        f.cx.simulate_input("nam");
+        assert_eq!(menu(&mut f, &ed).1[0], "name");
+        f.cx.simulate_keystrokes("backspace backspace backspace");
+        let (open, items) = menu(&mut f, &ed);
+        assert!(
+            !open || !items.iter().any(|i| i == "name") || items[0] != "name",
+            "after deleting the word the old 'name' pick must not be the one Enter takes: {items:?}"
+        );
+        enter(&mut f);
+        f.cx.run_until_parked();
+        assert_eq!(text(&mut f, &ed), "select * from items where");
+    }
+
+    /// Typing an alias and pressing Enter starts a new line; no keyword
+    /// sneaks in (before the fix: `items i` + Enter wrote `items in`).
+    #[gpui::test]
+    fn an_alias_then_enter_is_just_a_new_line(cx: &mut TestAppContext) {
+        let (mut f, ed) = ready(cx, "select * from items ");
+        f.cx.simulate_input("i");
+        assert!(!menu(&mut f, &ed).0, "no menu while typing a new name");
+        enter(&mut f);
+        f.cx.run_until_parked();
+        assert_eq!(text(&mut f, &ed), "select * from items i");
+        // And the alias then works.
+        f.cx.simulate_input("where i.");
+        let (open, items) = menu(&mut f, &ed);
+        assert!(open);
+        assert_eq!(items, ["id", "name"]);
+    }
+
+    /// Accepting with the caret inside a word replaces the whole word.
+    #[gpui::test]
+    fn picking_inside_a_word_replaces_it(cx: &mut TestAppContext) {
+        let (mut f, ed) = ready(cx, "select nme from items");
+        // Caret after "n", then type "a": "na|me".
+        f.cx.update(|_, cx| ed.update(cx, |e, cx| e.set_selected_range(8..8, cx)));
+        f.cx.simulate_input("a");
+        let (open, items) = menu(&mut f, &ed);
+        assert!(open, "{items:?}");
+        assert_eq!(items[0], "name");
+        enter(&mut f);
+        f.cx.run_until_parked();
+        assert_eq!(text(&mut f, &ed), "select name from items");
+    }
+
+    /// Pasting a whole statement does not pop a menu over it.
+    #[gpui::test]
+    fn paste_opens_nothing(cx: &mut TestAppContext) {
+        let (mut f, ed) = ready(cx, "");
+        f.cx.update(|_, cx| {
+            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+                "select * from items where name".into(),
+            ))
+        });
+        f.cx.simulate_keystrokes("ctrl-v");
+        let (open, items) = menu(&mut f, &ed);
+        assert!(!open, "paste must not open suggestions: {items:?}");
+    }
+
+    /// Moving the caret away (arrow keys, a click elsewhere) closes the menu,
+    /// so Enter afterwards is a plain new line.
+    #[gpui::test]
+    fn moving_away_closes_the_menu(cx: &mut TestAppContext) {
+        let (mut f, ed) = ready(cx, "select * from items where ");
+        f.cx.simulate_input("na");
+        assert!(menu(&mut f, &ed).0);
+        f.cx.simulate_keystrokes("home");
+        assert!(
+            !menu(&mut f, &ed).0,
+            "Home moved the caret away; the menu must close"
+        );
+        f.cx.simulate_keystrokes("end");
+        f.cx.simulate_input("m");
+        assert!(menu(&mut f, &ed).0);
+        f.cx.simulate_keystrokes("left");
+        let (open, _) = menu(&mut f, &ed);
+        assert!(!open, "Left moved off the word end; the menu must close");
+    }
+
+    /// Typing in a string or a comment never opens it.
+    #[gpui::test]
+    fn quiet_in_strings(cx: &mut TestAppContext) {
+        let (mut f, ed) = ready(cx, "select * from items where name = '");
+        f.cx.simulate_input("na");
+        assert!(!menu(&mut f, &ed).0);
+    }
+
+    #[gpui::test]
+    fn quiet_in_comments(cx: &mut TestAppContext) {
+        let (mut f, ed) = ready(cx, "-- ");
+        f.cx.simulate_input("select na");
+        assert!(!menu(&mut f, &ed).0);
+    }
+}
+
 /// Bottom left of the status bar: how many databases are connected; a
 /// click opens the Databases side.
 #[gpui::test]

@@ -93,6 +93,10 @@ tokens! {
     bg_panel    => 0x2E3035, 0xF7F7F8, 0x101010;
     bg_elevated => 0x383A40, 0xFEFEFE, 0x161616;
     bg_selected => 0x3B3D44, 0xE7E7EA, 0x242424;
+    // Menus and popovers. Their keyboard and hover highlight is bg_selected,
+    // which cannot get lighter without failing 5:1 for grey text on it, so
+    // dark menus sit one step darker to keep the highlight visible.
+    bg_menu     => 0x2B2D31, 0xFEFEFE, 0x101010;
     border      => 0x45474E, 0xD9D9DC, 0x2A2A2A;
     text        => 0xE6E7EA, 0x1C1C1E, 0xC1C1C1;
     text_muted  => 0xB0B3BA, 0x5B5C62, 0x969696;
@@ -175,7 +179,7 @@ pub fn apply_to_theme(theme: &mut Theme) {
     // theme too, so nothing stays on the kit's own black or white.
     c.foreground = text().into();
     c.muted_foreground = text_muted().into();
-    c.popover = bg_elevated().into();
+    c.popover = bg_menu().into();
     c.popover_foreground = text().into();
     c.input = border().into();
     c.list = bg_base().into();
@@ -327,6 +331,20 @@ mod tests {
             }
         }
         assert!(failures.is_empty(), "below 5:1:\n{}", failures.join("\n"));
+    }
+
+    /// The row Enter will take in a menu must be visible: the highlight
+    /// stands out from the menu by at least 1.2:1, in every theme.
+    #[test]
+    fn menu_highlight_is_visible() {
+        for (theme, name) in NAMES.iter().enumerate() {
+            let r = contrast(token("bg_selected", theme), token("bg_menu", theme));
+            assert!(r >= 1.2, "{name} highlight on bg_menu: {r:.2}");
+            for fg in ["text", "text_soft", "text_muted"] {
+                let r = contrast(token(fg, theme), token("bg_menu", theme));
+                assert!(r >= 5.0, "{name} {fg} on bg_menu: {r:.2}");
+            }
+        }
     }
 
     /// Borders and marks that carry meaning: at least 3:1 against the base.

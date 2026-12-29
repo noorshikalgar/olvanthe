@@ -3,9 +3,10 @@
 //! table called `x"; drop table y; --` a name and never SQL.
 
 /// How an engine quotes names.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum QuoteStyle {
     /// `"name"`: PostgreSQL, SQLite, standard SQL.
+    #[default]
     Double,
     /// `` `name` ``: MySQL and MariaDB.
     Backtick,

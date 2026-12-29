@@ -168,6 +168,12 @@ pub fn bind_keys(cx: &mut App) {
     // The danger guard: Enter and Esc, also while typing the name (the
     // name field's own Enter binding is deeper, so ours names it too).
     cx.bind_keys([
+        // Suggestions on demand, also where typing does not open them.
+        KeyBinding::new(
+            "ctrl-space",
+            gpui_kit::component::input::ShowCompletions,
+            Some("Input"),
+        ),
         KeyBinding::new("enter", ConfirmDanger, Some("DangerGuard")),
         KeyBinding::new("escape", CancelDanger, Some("DangerGuard")),
         KeyBinding::new("alt-enter", PreviewAffectedRows, Some("DangerGuard")),

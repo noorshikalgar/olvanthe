@@ -33,9 +33,33 @@ fn position(text: &str, offset: usize) -> Position {
     Position::new(line, col)
 }
 
+/// Long type names in their short, well-known form, so the table name
+/// beside them still fits in the menu.
+fn short_type(detail: &str) -> String {
+    const SHORT: &[(&str, &str)] = &[
+        ("timestamp with time zone", "timestamptz"),
+        ("timestamp without time zone", "timestamp"),
+        ("time with time zone", "timetz"),
+        ("time without time zone", "time"),
+        ("character varying", "varchar"),
+        ("double precision", "float8"),
+        ("character", "char"),
+    ];
+    let mut out = detail.to_string();
+    for (long, short) in SHORT {
+        if out.starts_with(long) {
+            out = format!("{short}{}", &out[long.len()..]);
+            break;
+        }
+    }
+    out
+}
+
 /// The muted words beside a suggestion: "table · public", "int4 · orders",
 /// "function"; none for keywords.
 fn shown_detail(k: Kind, detail: &str) -> Option<String> {
+    let detail = short_type(detail);
+    let detail = detail.as_str();
     let what = match k {
         Kind::Table => Some("table"),
         Kind::View => Some("view"),
@@ -79,7 +103,10 @@ pub fn items(text: &str, offset: usize, schema: &Schema) -> Vec<CompletionItem> 
                 detail: None,
                 description: Some(s.detail.clone()),
             }),
-            text_edit: Some(CompletionTextEdit::Edit(TextEdit::new(range, s.label))),
+            // Matched against what the user typed, so "Order Date" is found
+            // by "ord" even though it inserts "\"Order Date\"".
+            filter_text: Some(s.label.clone()),
+            text_edit: Some(CompletionTextEdit::Edit(TextEdit::new(range, s.insert))),
             ..Default::default()
         })
         .collect()
@@ -111,7 +138,17 @@ impl CompletionProvider for SqlCompletions {
 
 #[cfg(test)]
 mod tests {
-    use super::items;
+    use super::{items, short_type};
+
+    #[test]
+    fn long_types_are_shortened() {
+        assert_eq!(
+            short_type("timestamp with time zone · customers"),
+            "timestamptz · customers"
+        );
+        assert_eq!(short_type("character varying(20) · t"), "varchar(20) · t");
+        assert_eq!(short_type("bigint · orders"), "bigint · orders");
+    }
     use olv_sql::complete::{Column, Schema, Table};
 
     #[test]
@@ -125,6 +162,7 @@ mod tests {
                 }],
                 ..Default::default()
             }],
+            ..Default::default()
         };
         let text = "select o.st from orders o";
         let got = items(text, 11, &schema);

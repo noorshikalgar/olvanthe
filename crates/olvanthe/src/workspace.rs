@@ -606,6 +606,7 @@ async fn load_schema(
 fn build_schema(
     tables: &[TableRef],
     columns: Vec<olv_drivers::ColumnRef>,
+    quote: olv_sql::QuoteStyle,
 ) -> olv_sql::complete::Schema {
     use olv_sql::complete::{Column, Schema, Table};
     let mut out: Vec<Table> = tables
@@ -628,7 +629,7 @@ fn build_schema(
             });
         }
     }
-    Schema { tables: out }
+    Schema { tables: out, quote }
 }
 
 /// What a plain Run executes.
@@ -1605,7 +1606,10 @@ impl Workspace {
                             transport,
                         )) => {
                             this.doc.namespaces = ns;
-                            *this.doc.schema.borrow_mut() = build_schema(&tables, columns);
+                            let quote = this.active_config().map_or(Default::default(), |c| {
+                            crate::grid_edit::quote_style(c.engine)
+                        });
+                        *this.doc.schema.borrow_mut() = build_schema(&tables, columns, quote);
                             this.doc.tables = tables;
                             this.doc.conn = ConnState::Connected {
                                 session: Arc::new(AsyncMutex::new(session)),
@@ -1687,7 +1691,10 @@ impl Workspace {
                         } else if ns.is_some() {
                             this.doc.namespaces = ns;
                         }
-                        *this.doc.schema.borrow_mut() = build_schema(&tables, columns);
+                        let quote = this.active_config().map_or(Default::default(), |c| {
+                            crate::grid_edit::quote_style(c.engine)
+                        });
+                        *this.doc.schema.borrow_mut() = build_schema(&tables, columns, quote);
                         this.doc.tables = tables;
                         // Open tables stay open and show their new shape.
                         let open: Vec<TableKey> = this.doc.expanded.keys().cloned().collect();
