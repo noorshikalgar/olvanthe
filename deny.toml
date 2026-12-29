@@ -13,8 +13,10 @@ unmaintained = "workspace"
 yanked = "deny"
 
 [licenses]
-# Permissive only, plus MPL-2.0 (file-level, used unmodified). No GPL/LGPL:
-# crates that offer them also offer a permissive choice, which deny picks.
+# Olvanthe itself is GPL-3.0-or-later (LICENSE); every licence below may be
+# combined into it. Dependencies stay permissive, plus MPL-2.0 (file-level,
+# used unmodified). Crates that also offer GPL/LGPL offer a permissive choice,
+# which deny picks. Our own crates are private and skipped (licenses.private).
 allow = [
     "0BSD",
     "Apache-2.0",
@@ -24,6 +26,8 @@ allow = [
     "BSD-3-Clause",
     "BSL-1.0",
     "CC0-1.0",
+    # webpki-roots: Mozilla's list of trusted CAs, a permissive data licence.
+    "CDLA-Permissive-2.0",
     "ISC",
     "MIT",
     "MIT-0",
