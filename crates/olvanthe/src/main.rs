@@ -4,6 +4,7 @@
 
 mod actions;
 mod alter;
+mod brand;
 mod cli;
 mod colors;
 mod completion;
@@ -35,7 +36,7 @@ fn main() {
         .and_then(|dir| Settings::load(&dir.join("settings.toml")))
         .unwrap_or_default();
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::AllAssets)
+        .with_assets(brand::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
             fonts::load(cx);

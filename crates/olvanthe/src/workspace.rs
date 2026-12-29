@@ -6533,13 +6533,7 @@ impl Workspace {
                 .pr_2()
                 .gap_2()
                 .text_size(px(ts::BODY))
-                .child(
-                    div()
-                        .size(px(12.))
-                        .rounded_full()
-                        .border_2()
-                        .border_color(colors::accent()),
-                )
+                .child(crate::brand::mark(16.))
                 .child(div().font_weight(FontWeight::SEMIBOLD).child("Olvanthe"))
                 // Every control here blocks the mouse: under it lies the
                 // title bar's drag area, and on Windows a real click that
