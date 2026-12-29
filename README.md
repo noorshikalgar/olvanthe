@@ -1,14 +1,49 @@
-# Olvanthe
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/logo-dark.svg">
+    <img src=".github/logo-light.svg" width="112" height="112" alt="Olvanthe logo: a ring with a blue arc and dot">
+  </picture>
+</p>
 
-A database client and an SSH terminal in one fast, native window. Written in Rust and drawn on the GPU
-with [GPUI](https://www.gpui.rs/) through [GPUI Kit](https://gpui-kit.com).
+<h1 align="center">Olvanthe</h1>
 
-![Olvanthe: a query on a Dev database with its results](.github/screenshot.webp)
+<p align="center">
+  <b>A database client and an SSH terminal in one fast, native window.</b><br>
+  Written in Rust, drawn on the GPU. Careful with production by design.
+</p>
 
-**Status: preview.** Windows 10 and 11 (64-bit) first; macOS and Linux are coming. Builds are not
-code-signed yet, so Windows SmartScreen warns on first start.
+<p align="center">
+  <a href="https://github.com/noorshikalgar/olvanthe/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/noorshikalgar/olvanthe?include_prereleases&label=release&color=2B59C3"></a>
+  <img alt="Windows 10 and 11" src="https://img.shields.io/badge/Windows-10%20%7C%2011-2B59C3">
+  <img alt="macOS and Linux coming soon" src="https://img.shields.io/badge/macOS%20%26%20Linux-coming%20soon-6e7781">
+  <a href="LICENSE"><img alt="Licence GPL-3.0-or-later" src="https://img.shields.io/badge/licence-GPL--3.0-2B59C3"></a>
+  <img alt="Built with Claude" src="https://img.shields.io/badge/built%20with-Claude-D97757">
+</p>
+
+<p align="center">
+  <a href="https://noorshikalgar.github.io/olvanthe/"><b>Website</b></a> ·
+  <a href="https://github.com/noorshikalgar/olvanthe/releases/latest"><b>Download</b></a> ·
+  <a href="#what-it-does">Features</a> ·
+  <a href="#build-it">Build from source</a> ·
+  <a href="#disclaimer">Disclaimer</a>
+</p>
+
+<p align="center">
+  <img src=".github/demo.gif" width="900" alt="A 50-second tour: a query runs, autocomplete picks a column through its alias, the ER diagram of 205 tables, a tab switched to Prod turns red and refuses a DELETE, split view, and the Light theme from the command palette">
+</p>
+
+## Download
+
+Get **Olvanthe-Setup.exe** from the [latest release](https://github.com/noorshikalgar/olvanthe/releases/latest)
+(Windows 10 and 11, 64-bit). Setup installs for your user only, no administrator needed, and the uninstaller
+is in Windows Settings → Apps.
+
+**Not signed yet.** Windows SmartScreen warns the first time: choose *More info*, then *Run anyway*,
+after checking the file's SHA-256 against the one on the release page. macOS and Linux builds are coming.
 
 ## What it does
+
+![Olvanthe: a query on a Dev database with its results](.github/screenshot.webp)
 
 **Databases:** PostgreSQL, MySQL, MariaDB, SQL Server, SQLite and ClickHouse.
 
