@@ -6828,10 +6828,14 @@ fn a_key_passphrase_goes_to_the_keychain(cx: &mut TestAppContext) {
     let path = |p: &std::path::Path| p.to_string_lossy().into_owned();
     let (mut pg, password) = match &lab_url {
         Some(url) => pg_config(url),
-        None => (
-            ConnectionConfig::new("certs", olv_core::Engine::Postgres),
-            String::new(),
-        ),
+        None => {
+            // No lab: a complete address, so the form can save it.
+            let mut c = ConnectionConfig::new("certs", olv_core::Engine::Postgres);
+            c.host = Some("127.0.0.1".into());
+            c.port = Some(5432);
+            c.database = Some("postgres".into());
+            (c, String::new())
+        }
     };
     pg.user = Some("certuser".into());
     pg.tls = Some(olv_core::TlsSettings {
