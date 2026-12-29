@@ -7923,16 +7923,28 @@ impl Workspace {
             .when(prod, |d| d.bg(colors::prod_tint()))
             .child(chip)
             .when(cfg.is_some_and(|c| c.is_read_only()), |d| {
+                // In a narrow split pane this is the part that gives way:
+                // the word shortens, the lock and the tooltip stay.
                 d.child(
                     h_flex()
+                        .id("read-only-tag")
+                        .debug_selector(|| "read-only-tag".into())
+                        .min_w(px(18.))
+                        .overflow_hidden()
                         .gap_1()
                         .pl_1()
                         .text_color(colors::text_muted())
-                        .child(icons::lock().size(px(12.)))
-                        .child(small_text("Read-only")),
+                        .child(icons::lock().size(px(12.)).flex_shrink_0())
+                        .child(div().min_w_0().truncate().child(small_text("Read-only")))
+                        .tooltip(|window, cx| {
+                            crate::menu_state::Tip::new(
+                                "Read-only: statements that change data are not run".to_string(),
+                            )
+                            .build(window, cx)
+                        }),
                 )
             })
-            .child(div().w(px(1.)).h(px(18.)).mx_1().bg(colors::border()))
+            .child(div().w(px(1.)).h(px(18.)).mx_1().flex_shrink_0().bg(colors::border()))
             .when(!running, |d| {
                 let label = match self.doc.target {
                     Some((RunTarget::Selection, _)) => {
@@ -7948,6 +7960,7 @@ impl Workspace {
                         .id("run")
                         .debug_selector(|| "run".into())
                         .size(px(28.))
+                        .flex_shrink_0()
                         .flex()
                         .items_center()
                         .justify_center()

@@ -7348,6 +7348,34 @@ fn split(f: &mut Fixture) {
     f.cx.simulate_keystrokes("ctrl-1 ctrl-\\");
 }
 
+/// A narrow split pane on a read-only Prod database: the address bar had the
+/// Run button drawn over the "Read-only" word. The word gives way now.
+#[gpui::test]
+fn narrow_pane_run_never_covers_read_only(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Prod);
+    f.ws.update(&mut f.cx, |w, _| {
+        let mut c = w.store.all()[0].clone();
+        c.read_only = Some(true);
+        w.store.upsert(c).unwrap();
+    });
+    for width in [1440., 1100., 900.] {
+        f.cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(800.)));
+        if f.ws.read_with(&f.cx, |w, _| w.split.is_none()) {
+            split(&mut f);
+        }
+        f.cx.run_until_parked();
+        let tag = f.cx.debug_bounds("read-only-tag").expect("read-only shown");
+        let run = f.cx.debug_bounds("run").expect("run shown");
+        assert!(
+            tag.right() <= run.left(),
+            "at {width}px the tag ends at {:?}, Run starts at {:?}",
+            tag.right(),
+            run.left()
+        );
+        assert_eq!(run.size.width, gpui::px(28.), "Run keeps its size at {width}px");
+    }
+}
+
 /// Many tabs, then split: right away each pane shows its own "N tabs" list
 /// when its tabs do not fit, without a click first.
 #[gpui::test]

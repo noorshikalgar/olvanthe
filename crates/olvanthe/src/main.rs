@@ -46,7 +46,12 @@ fn main() {
 
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::centered(size(px(1440.), px(900.)), cx)),
-                titlebar: Some(gpui_kit::component::TitleBar::title_bar_options()),
+                // The kit leaves the title empty: Alt+Tab, the taskbar and
+                // screen readers then had no name for the window.
+                titlebar: Some(gpui::TitlebarOptions {
+                    title: Some("Olvanthe".into()),
+                    ..gpui_kit::component::TitleBar::title_bar_options()
+                }),
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, |window, cx| {

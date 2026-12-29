@@ -73,6 +73,17 @@ fn shown_detail(k: Kind, detail: &str) -> Option<String> {
     }
 }
 
+/// The kit sizes the menu by laying out its widest row on its own, in the
+/// window's UI font, then draws the rows in the editor's monospace font,
+/// which is wider: the end of the widest row was cut ("bigint · o"). A few
+/// figure spaces after the detail give the menu that room; when the cut
+/// happens, it falls on them. Every row gets the same number, sized for the
+/// widest, so the details still line up on the right.
+fn with_room(detail: Option<String>, widest: usize) -> Option<String> {
+    let d = detail.unwrap_or_default();
+    Some(format!("{d}{}", "\u{2007}".repeat(widest / 5 + 1)))
+}
+
 fn kind(k: Kind) -> CompletionItemKind {
     match k {
         Kind::Keyword => CompletionItemKind::KEYWORD,
@@ -91,6 +102,12 @@ pub fn items(text: &str, offset: usize, schema: &Schema) -> Vec<CompletionItem> 
         position(text, c.replace.start),
         position(text, c.replace.end),
     );
+    let widest = c
+        .items
+        .iter()
+        .map(|s| s.label.chars().count() + shown_detail(s.kind, &s.detail).map_or(0, |d| d.chars().count()))
+        .max()
+        .unwrap_or(0);
     c.items
         .into_iter()
         .map(|s| CompletionItem {
@@ -98,7 +115,7 @@ pub fn items(text: &str, offset: usize, schema: &Schema) -> Vec<CompletionItem> 
             kind: Some(kind(s.kind)),
             // The menu draws `detail` (muted, on the right): what the word
             // is, so "orders" (a table) and "order by" do not look alike.
-            detail: shown_detail(s.kind, &s.detail),
+            detail: with_room(shown_detail(s.kind, &s.detail), widest),
             label_details: (!s.detail.is_empty()).then(|| CompletionItemLabelDetails {
                 detail: None,
                 description: Some(s.detail.clone()),
