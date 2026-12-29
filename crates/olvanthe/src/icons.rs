@@ -120,6 +120,8 @@ icons! {
     index_order => "arrow-down-wide-narrow",
     move_tables => "move",
     leave_focus => "locate-off",
+    function => "square-function",
+    roles => "users",
 }
 
 #[cfg(test)]

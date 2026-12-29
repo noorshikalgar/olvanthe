@@ -25,9 +25,11 @@ use tokio::sync::{mpsc, watch};
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
 use crate::Transport;
+use crate::types::sentence_case;
 use crate::{
     pageable, CancelHandle, Capabilities, CheckInfo, Column, ColumnInfo, ColumnRef, DriverError,
     ErrorKind, ForeignKey, Incoming, IndexInfo, NamespaceKind, Namespaces, ResultSink, Role,
+    RoleInfo, Routine, RoutineKind, TriggerInfo,
     Session, Summary, TableDetail, TableKind, TableRef, TableStats, Value,
 };
 
@@ -991,6 +993,140 @@ impl Session for MsSqlSession {
         })
     }
 
+    async fn routines(&mut self) -> Result<Option<Vec<Routine>>, DriverError> {
+        let rows = self
+            .rows(
+                "select s.name, o.name, o.type, cast(o.object_id as nvarchar(20)), \
+                   isnull((select string_agg(p.name + ' ' + type_name(p.user_type_id), ', ') \
+                             within group (order by p.parameter_id) \
+                           from sys.parameters p where p.object_id = o.object_id and p.parameter_id > 0), ''), \
+                   isnull((select type_name(p.user_type_id) from sys.parameters p \
+                           where p.object_id = o.object_id and p.parameter_id = 0), \
+                          case when o.type in ('IF', 'TF', 'FT') then 'table' else '' end), \
+                   user_name(objectproperty(o.object_id, 'OwnerId')) \
+                 from sys.objects o join sys.schemas s on s.schema_id = o.schema_id \
+                 where o.type in ('FN', 'IF', 'TF', 'P', 'PC', 'FS', 'FT', 'AF') and o.is_ms_shipped = 0 \
+                 order by s.name, o.name",
+                &[],
+            )
+            .await?;
+        Ok(Some(
+            rows.into_iter()
+                .map(|r| {
+                    let t = |i: usize| r.get(i).cloned().flatten().unwrap_or_default();
+                    let ty = t(2).trim().to_owned();
+                    Routine {
+                        schema: r[0].clone(),
+                        name: t(1),
+                        args: t(4),
+                        returns: t(5),
+                        kind: match ty.as_str() {
+                            "P" | "PC" => RoutineKind::Procedure,
+                            "AF" => RoutineKind::Aggregate,
+                            _ => RoutineKind::Function,
+                        },
+                        language: if matches!(ty.as_str(), "PC" | "FS" | "FT" | "AF") { "CLR" } else { "T-SQL" }
+                            .into(),
+                        key: t(3),
+                        extension: false,
+                        volatility: None,
+                        security_definer: false,
+                        owner: r.get(6).cloned().flatten(),
+                    }
+                })
+                .collect(),
+        ))
+    }
+
+    async fn routine_source(&mut self, routine: &Routine) -> Result<Option<String>, DriverError> {
+        let row = self
+            .rows(
+                "select object_definition(cast(@P1 as int)), object_name(cast(@P1 as int))",
+                &[routine.key.as_str()],
+            )
+            .await?
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        match (row.first().cloned().flatten(), row.get(1).cloned().flatten()) {
+            (Some(text), _) => Ok(Some(text.trim().to_owned())),
+            // There, but this login may not see its text (VIEW DEFINITION).
+            (None, Some(_)) => Ok(None),
+            (None, None) => Err(DriverError::query(format!("{} is not there any more.", routine.signature()))),
+        }
+    }
+
+    async fn triggers(&mut self, table: &TableRef) -> Result<Option<Vec<TriggerInfo>>, DriverError> {
+        let schema = table.schema.clone().unwrap_or_else(|| "dbo".into());
+        let rows = self
+            .rows(
+                "select t.name, cast(t.is_instead_of_trigger as int), cast(t.is_disabled as int), \
+                   isnull((select string_agg(e.type_desc, ', ') from sys.trigger_events e \
+                           where e.object_id = t.object_id), ''), \
+                   object_definition(t.object_id) \
+                 from sys.triggers t \
+                 where t.parent_id = object_id(quotename(@P1) + '.' + quotename(@P2)) \
+                 order by t.name",
+                &[schema.as_str(), table.name.as_str()],
+            )
+            .await?;
+        Ok(Some(
+            rows.into_iter()
+                .map(|r| {
+                    let t = |i: usize| r.get(i).cloned().flatten().unwrap_or_default();
+                    TriggerInfo {
+                        name: t(0),
+                        timing: if t(1) == "1" { "Instead of" } else { "After" }.into(),
+                        events: t(3).split(", ").map(sentence_case).collect::<Vec<_>>().join(", "),
+                        level: "Statement".into(),
+                        calls: None,
+                        enabled: t(2) != "1",
+                        source: t(4).trim().to_owned(),
+                    }
+                })
+                .collect(),
+        ))
+    }
+
+    /// Logins and server roles: who can reach this server. A login without
+    /// VIEW ANY DEFINITION sees itself and the fixed roles only.
+    async fn roles(&mut self) -> Result<Option<Vec<RoleInfo>>, DriverError> {
+        let rows = self
+            .rows(
+                "select p.name, p.type, cast(isnull(p.is_disabled, 0) as int), \
+                   cast(isnull(is_srvrolemember('sysadmin', p.name), 0) as int), \
+                   cast(isnull(is_srvrolemember('dbcreator', p.name), 0) as int), \
+                   cast(isnull(is_srvrolemember('securityadmin', p.name), 0) as int), \
+                   isnull((select string_agg(r.name, char(31)) from sys.server_role_members m \
+                           join sys.server_principals r on r.principal_id = m.role_principal_id \
+                           where m.member_principal_id = p.principal_id), '') \
+                 from sys.server_principals p \
+                 where p.type in ('S', 'U', 'G', 'R', 'E', 'X') and p.name not like '##%' \
+                   and p.name not like 'NT %' and p.name <> 'public' \
+                 order by p.name",
+                &[],
+            )
+            .await?;
+        Ok(Some(
+            rows.into_iter()
+                .map(|r| {
+                    let t = |i: usize| r.get(i).cloned().flatten().unwrap_or_default();
+                    let role = t(1).trim() == "R";
+                    RoleInfo {
+                        name: t(0),
+                        can_login: !role && t(2) != "1",
+                        superuser: t(3) == "1",
+                        create_db: t(4) == "1",
+                        create_role: t(5) == "1",
+                        member_of: t(6).split('\u{1f}').filter(|s| !s.is_empty()).map(str::to_owned).collect(),
+                        conn_limit: None,
+                        valid_until: None,
+                    }
+                })
+                .collect(),
+        ))
+    }
+
     async fn whoami(&mut self) -> Result<Option<Role>, DriverError> {
         let row = self
             .rows("select suser_sname(), is_srvrolemember('sysadmin')", &[])
@@ -1646,6 +1782,52 @@ mod tests {
         c.user = Some(user.into());
         c.database = (!db.is_empty()).then(|| db.into());
         Some((c, pass))
+    }
+
+    #[tokio::test]
+    async fn routines_triggers_and_roles() {
+        let Some(mut s) = session().await else { return };
+        let mut sink = CollectSink::default();
+        for sql in [
+            "drop table if exists dbo.olv_orders",
+            "drop function if exists dbo.olv_tax",
+            "drop procedure if exists dbo.olv_close",
+            "create table dbo.olv_orders (id int primary key, status nvarchar(20))",
+            "create function dbo.olv_tax(@amount decimal(10,2)) returns decimal(10,2) as begin return @amount * 1.18 end",
+            "create procedure dbo.olv_close @m int as select @m",
+            "create trigger dbo.olv_audit on dbo.olv_orders after insert, update as begin set nocount on end",
+            "disable trigger dbo.olv_audit on dbo.olv_orders",
+        ] {
+            s.execute(sql, &mut sink).await.unwrap();
+        }
+        let list = s.routines().await.unwrap().unwrap();
+        let tax = list.iter().find(|r| r.name == "olv_tax").expect("olv_tax listed");
+        assert_eq!(tax.signature(), "olv_tax(@amount decimal)");
+        assert_eq!(tax.returns, "decimal");
+        assert_eq!(tax.language, "T-SQL");
+        let close = list.iter().find(|r| r.name == "olv_close").unwrap();
+        assert_eq!(close.kind, RoutineKind::Procedure);
+        let src = s.routine_source(tax).await.unwrap().unwrap();
+        assert!(src.contains("@amount * 1.18"), "{src}");
+        let t = TableRef { schema: Some("dbo".into()), name: "olv_orders".into(), kind: TableKind::Table };
+        let trig = s.triggers(&t).await.unwrap().unwrap();
+        assert_eq!(trig.len(), 1);
+        assert_eq!(trig[0].timing, "After");
+        assert_eq!(trig[0].level, "Statement");
+        assert!(trig[0].events.contains("Insert") && trig[0].events.contains("Update"), "{}", trig[0].events);
+        assert!(!trig[0].enabled);
+        let roles = s.roles().await.unwrap().unwrap();
+        let me = s.whoami().await.unwrap().unwrap().name;
+        let mine = roles.iter().find(|r| r.name == me).expect("me listed");
+        assert!(mine.can_login);
+        assert!(roles.iter().any(|r| r.name == "sysadmin" && !r.can_login));
+        let tax = tax.clone();
+        s.execute("drop function dbo.olv_tax", &mut sink).await.unwrap();
+        let e = s.routine_source(&tax).await.unwrap_err();
+        assert!(e.message.contains("not there any more"), "{}", e.message);
+        for sql in ["drop table dbo.olv_orders", "drop procedure dbo.olv_close"] {
+            s.execute(sql, &mut sink).await.unwrap();
+        }
     }
 
     async fn session() -> Option<MsSqlSession> {

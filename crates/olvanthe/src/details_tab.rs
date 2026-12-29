@@ -9,12 +9,14 @@
 
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::button::ButtonVariants as _;
+use gpui_kit::component::input::InputState;
 use gpui_kit::component::{h_flex, v_flex, Icon, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 use olv_core::{Engine, Environment};
 use olv_drivers::{
-    CollectSink, Column, DriverError, Incoming, TableDetail, TableKind, TableRef, TableStats, Value,
+    CollectSink, Column, DriverError, Incoming, RoleInfo, Routine, TableDetail, TableKind, TableRef, TableStats,
+    TriggerInfo, Value,
 };
 use olv_sql::QuoteStyle;
 use uuid::Uuid;
@@ -27,12 +29,16 @@ use crate::io;
 
 #[path = "details_alter.rs"]
 mod details_alter;
+#[path = "details_objects.rs"]
+mod details_objects;
 
 /// What a Details tab shows.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Target {
     Table(TableRef),
     Database,
+    /// One function or procedure: its own page (DB-7, option B).
+    Routine(Routine),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,6 +52,11 @@ pub(crate) enum Sub {
     Overview,
     Tables,
     Views,
+    Triggers,
+    Functions,
+    Roles,
+    /// A routine's page has one view: its source.
+    Source,
 }
 
 enum Load<T> {
@@ -65,6 +76,11 @@ pub(crate) struct Place {
     pub(crate) database: Option<String>,
     /// The connection is marked read-only: no Change structure.
     pub(crate) read_only: bool,
+    /// What the server says it is ("PostgreSQL 16.16"), top right of a
+    /// database's page. Empty: the engine's name.
+    pub(crate) version: String,
+    /// The role this session runs as: marked You among the roles.
+    pub(crate) me: Option<String>,
 }
 
 pub(crate) struct DetailsView {
@@ -72,8 +88,8 @@ pub(crate) struct DetailsView {
     pub(crate) target: Target,
     session: SharedSession,
     ws: WeakEntity<Workspace>,
-    /// Where Back goes.
-    back: Vec<Target>,
+    /// Where Back goes, and the sub-tab it was on.
+    back: Vec<(Target, Sub)>,
     pub(crate) sub: Sub,
     detail: Load<TableDetail>,
     stats: Load<Vec<(TableRef, TableStats)>>,
@@ -97,6 +113,21 @@ pub(crate) struct DetailsView {
     applying: bool,
     /// Why Apply stopped, or what to fix first.
     alter_error: Option<String>,
+    /// The database's functions and roles: read once, kept while the tab
+    /// goes to a function and Back (Refresh reads them again).
+    routines: Option<Load<Option<Vec<Routine>>>>,
+    roles: Option<Load<Option<Vec<RoleInfo>>>>,
+    /// The table's triggers (`None` inside: the engine has none).
+    triggers: Load<Option<Vec<TriggerInfo>>>,
+    /// The routine's source (`None` inside: this login may not read it)
+    /// and the triggers that call it.
+    source: Load<Option<String>>,
+    callers: Load<Vec<(TableRef, String)>>,
+    /// Filter of the Functions list (made at first draw: it needs a window).
+    pub(crate) fn_filter: Option<Entity<InputState>>,
+    /// Show functions that extensions made (PostGIS…).
+    show_ext: bool,
+    fn_scroll: UniformListScrollHandle,
 }
 
 impl Focusable for DetailsView {
@@ -114,10 +145,7 @@ impl DetailsView {
         ws: WeakEntity<Workspace>,
         cx: &mut Context<Self>,
     ) -> Self {
-        let sub = match target {
-            Target::Table(_) => Sub::Columns,
-            Target::Database => Sub::Overview,
-        };
+        let sub = first_sub(&target);
         let mut v = Self {
             place,
             target,
@@ -139,6 +167,14 @@ impl DetailsView {
             cell: None,
             applying: false,
             alter_error: None,
+            routines: None,
+            roles: None,
+            triggers: Load::Loading,
+            source: Load::Loading,
+            callers: Load::Loading,
+            fn_filter: None,
+            show_ext: false,
+            fn_scroll: UniformListScrollHandle::new(),
         };
         v.load(cx);
         v
@@ -153,6 +189,7 @@ impl DetailsView {
                 .database
                 .clone()
                 .unwrap_or_else(|| self.place.conn_name.clone()),
+            Target::Routine(r) => format!("{}()", r.name),
         }
     }
 
@@ -161,6 +198,7 @@ impl DetailsView {
             Target::Table(t) if t.kind == TableKind::View => icons::view(),
             Target::Table(_) => icons::table(),
             Target::Database => icons::database(),
+            Target::Routine(_) => icons::function(),
         }
     }
 
@@ -205,6 +243,14 @@ impl DetailsView {
         self.incoming = Load::Loading;
         self.ddl = None;
         self.data = None;
+        self.triggers = Load::Loading;
+        self.source = Load::Loading;
+        self.callers = Load::Loading;
+        match self.target.clone() {
+            Target::Routine(r) => return self.load_routine(r, gen, cx),
+            Target::Table(t) => self.load_triggers(t, gen, cx),
+            Target::Database => self.load_objects(cx),
+        }
         let session = self.session.clone();
         let target = self.target.clone();
         let pending = io::spawn(async move {
@@ -216,7 +262,7 @@ impl DetailsView {
                     let incoming = s.referencing(t).await;
                     (Some(detail), stats, Some(incoming))
                 }
-                Target::Database => (None, s.table_stats(None).await, None),
+                _ => (None, s.table_stats(None).await, None),
             }
         });
         cx.spawn(async move |this, cx| {
@@ -314,11 +360,8 @@ impl DetailsView {
             return;
         }
         let old = std::mem::replace(&mut self.target, target);
-        self.back.push(old);
-        self.sub = match self.target {
-            Target::Table(_) => Sub::Columns,
-            Target::Database => Sub::Overview,
-        };
+        self.back.push((old, self.sub));
+        self.sub = first_sub(&self.target);
         self.load(cx);
         self.tell_workspace(cx);
     }
@@ -327,12 +370,9 @@ impl DetailsView {
         if self.held(cx) {
             return;
         }
-        if let Some(t) = self.back.pop() {
+        if let Some((t, sub)) = self.back.pop() {
             self.target = t;
-            self.sub = match self.target {
-                Target::Table(_) => Sub::Columns,
-                Target::Database => Sub::Overview,
-            };
+            self.sub = sub;
             self.load(cx);
             self.tell_workspace(cx);
         }
@@ -412,7 +452,7 @@ impl DetailsView {
                     .on_click(cx.listener(|this, _, _, cx| this.go_back(cx))),
             );
         }
-        let on_table = matches!(self.target, Target::Table(_));
+        let on_table = !matches!(self.target, Target::Database);
         row = row.child(crumb("crumb-conn", self.place.conn_name.clone(), None, cx));
         if let Some(db) = &self.place.database {
             row = row.child(sep()).child(crumb(
@@ -422,11 +462,16 @@ impl DetailsView {
                 cx,
             ));
         }
-        if let Target::Table(t) = &self.target {
-            if let Some(s) = t.schema.as_ref().filter(|s| Some(*s) != self.place.database.as_ref()) {
-                row = row.child(sep()).child(crumb("crumb-schema", s.clone(), None, cx));
+        let schema_of = match &self.target {
+            Target::Table(t) => Some((t.schema.clone(), t.name.clone())),
+            Target::Routine(r) => Some((r.schema.clone(), r.signature())),
+            Target::Database => None,
+        };
+        if let Some((schema, name)) = schema_of {
+            if let Some(s) = schema.filter(|s| Some(s) != self.place.database.as_ref()) {
+                row = row.child(sep()).child(crumb("crumb-schema", s, None, cx));
             }
-            row = row.child(sep()).child(crumb("crumb-table", t.name.clone(), None, cx));
+            row = row.child(sep()).child(crumb("crumb-table", name, None, cx));
         }
         row
     }
@@ -454,26 +499,11 @@ impl DetailsView {
                         }
                     }
                 }
-                if let Load::Ready(d) = &self.detail {
-                    out.push((d.columns.len().to_string(), word(d.columns.len(), "column")));
-                }
             }
-            Target::Database => {
-                out.push((self.place.engine.label().to_string(), String::new()));
-                let n = self.tables.iter().filter(|t| t.kind == TableKind::Table).count();
-                out.push((n.to_string(), word(n, "table")));
-                let v = self.tables.len() - n;
-                out.push((v.to_string(), word(v, "view")));
-                if let Load::Ready(list) = &self.stats {
-                    let total: u64 = list
-                        .iter()
-                        .map(|(_, s)| s.data_bytes.unwrap_or(0) + s.index_bytes.unwrap_or(0))
-                        .sum();
-                    if total > 0 {
-                        out.push((bytes(total), "on disk".into()));
-                    }
-                }
-            }
+            // Counts live on the sub-tabs and the size in the Overview:
+            // a database's page repeats none of them here. A routine's facts
+            // have their own row.
+            Target::Database | Target::Routine(_) => {}
         }
         out
     }
@@ -505,6 +535,13 @@ impl DetailsView {
                 if t.kind == TableKind::View {
                     v.retain(|(s, ..)| *s != Sub::Indexes);
                 }
+                // Triggers: a tab only on tables that have some, after Checks.
+                if let Load::Ready(Some(list)) = &self.triggers {
+                    if !list.is_empty() {
+                        let at = v.iter().position(|(s, ..)| *s == Sub::Ddl).unwrap_or(v.len());
+                        v.insert(at, (Sub::Triggers, "Triggers", Some(list.len())));
+                    }
+                }
                 v
             }
             Target::Database => {
@@ -513,8 +550,14 @@ impl DetailsView {
                     (Sub::Overview, "Overview", None),
                     (Sub::Tables, "Tables", Some(n)),
                     (Sub::Views, "Views", Some(self.tables.len() - n)),
+                    (Sub::Functions, "Functions", self.routine_count()),
+                    (Sub::Roles, "Roles", match &self.roles {
+                        Some(Load::Ready(Some(r))) => Some(r.len()),
+                        _ => None,
+                    }),
                 ]
             }
+            Target::Routine(_) => Vec::new(),
         }
     }
 
@@ -523,7 +566,9 @@ impl DetailsView {
             Target::Table(t) if t.kind == TableKind::View => ("View", t.name.clone()),
             Target::Table(t) => ("Table", t.name.clone()),
             Target::Database => ("Database", self.title()),
+            Target::Routine(r) => (r.kind.label(), r.signature()),
         };
+        let is_routine = matches!(self.target, Target::Routine(_));
         let mut buttons = h_flex().gap_1();
         let is_table = matches!(&self.target, Target::Table(t) if t.kind == TableKind::Table);
         if is_table && self.edit.is_none() {
@@ -568,6 +613,9 @@ impl DetailsView {
                     })),
             );
         }
+        if let Target::Routine(_) = &self.target {
+            buttons = self.routine_buttons(buttons, cx);
+        }
         buttons = buttons.child(
             button("details-refresh")
                 .debug_selector(|| "details-refresh".into())
@@ -581,10 +629,11 @@ impl DetailsView {
                 } else {
                     "Read it again from the server"
                 })
-                .on_click(cx.listener(|this, _, _, cx| this.load(cx))),
+                .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
         );
         let facts = self.facts();
-        let loading = matches!(self.stats, Load::Loading) && facts.is_empty();
+        let is_db = self.target == Target::Database;
+        let loading = matches!(self.target, Target::Table(_)) && matches!(self.stats, Load::Loading) && facts.is_empty();
         let comment = match &self.detail {
             Load::Ready(d) => d.comment.clone(),
             _ => None,
@@ -598,7 +647,27 @@ impl DetailsView {
             .gap_1p5()
             .border_b_1()
             .border_color(colors::border())
-            .child(self.path(cx))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(self.path(cx))
+                    .child(div().flex_1())
+                    .when(is_db, |d| {
+                        let what = if self.place.version.is_empty() {
+                            self.place.engine.label().to_string()
+                        } else {
+                            self.place.version.clone()
+                        };
+                        d.child(
+                            div()
+                                .debug_selector(|| "details-version".into())
+                                .flex_shrink_0()
+                                .text_size(px(ts::SMALL))
+                                .text_color(colors::text_muted())
+                                .child(what),
+                        )
+                    }),
+            )
             .child(
                 h_flex()
                     .gap_2()
@@ -610,6 +679,7 @@ impl DetailsView {
                             .truncate()
                             .text_size(px(ts::TITLE))
                             .font_weight(FontWeight::SEMIBOLD)
+                            .when(is_routine, |d| d.font_family(crate::fonts::mono()))
                             .child(name),
                     )
                     .child(
@@ -628,7 +698,8 @@ impl DetailsView {
                     .child(div().flex_1())
                     .child(buttons),
             )
-            .child(
+            .when(is_routine, |d| d.child(self.routine_facts(cx)))
+            .when(!facts.is_empty() || loading || comment.is_some(), |d| d.child(
                 h_flex()
                     .min_h(px(20.))
                     .gap_4()
@@ -643,7 +714,7 @@ impl DetailsView {
                             .child(b)
                     }))
                     .when_some(comment, |d, c| d.child(div().min_w_0().truncate().child(c))),
-            )
+            ))
             .child(
                 h_flex()
                     .mt_1()
@@ -705,12 +776,18 @@ impl DetailsView {
                 Sub::Relations => self.relations(&t, detail, cx),
                 Sub::Ddl => self.ddl_view(cx),
                 Sub::Data => self.data_view(&t, cx),
+                Sub::Triggers => self.triggers_view(&t, cx),
                 _ => skeleton(),
             };
+        }
+        if let Target::Routine(r) = &self.target {
+            return self.source_view(&r.clone(), cx);
         }
         match self.sub {
             Sub::Views => self.object_list(TableKind::View, cx),
             Sub::Tables => self.table_list(None, cx),
+            Sub::Functions => self.functions(cx),
+            Sub::Roles => self.roles_view(cx),
             _ => self.overview(cx),
         }
     }
@@ -1124,22 +1201,44 @@ impl DetailsView {
         // Row counts come from the planner's statistics: none until the
         // tables are analysed. Then say nothing, not "0 rows".
         let rows_known = matches!(&self.stats, Load::Ready(l) if l.iter().any(|(_, s)| s.rows.is_some()));
+        // The sub-tabs already count tables and views: the cards say what
+        // nothing else on the page does.
+        let _ = n;
+        let schemas = self
+            .tables
+            .iter()
+            .filter_map(|t| t.schema.as_deref())
+            .collect::<std::collections::HashSet<_>>()
+            .len();
+        let est = !matches!(self.place.engine, Engine::ClickHouse | Engine::SqlServer);
+        let cards: Vec<(String, String)> = [
+            (has_stats && size > 0).then(|| (bytes(size), "Data and indexes on disk".to_string())),
+            rows_known.then(|| {
+                (
+                    format!("{}{}", if est { "≈ " } else { "" }, count(rows)),
+                    if est { "Rows in all tables (estimate)".into() } else { "Rows in all tables".into() },
+                )
+            }),
+            (schemas > 1).then(|| (schemas.to_string(), "Schemas".to_string())),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
         v_flex()
             .id("overview")
             .size_full()
             .overflow_y_scrollbar()
-            .child(
-                h_flex()
-                    .gap_2p5()
-                    .px_4()
-                    .py_3()
-                    .child(card(
-                        n.to_string(),
-                        if rows_known { format!("Tables · {} rows", count(rows)) } else { "Tables".into() },
-                    ))
-                    .child(card((self.tables.len() - n).to_string(), "Views".into()))
-                    .when(has_stats && size > 0, |d| d.child(card(bytes(size), "Data and indexes on disk".into()))),
-            )
+            .when(cards.is_empty(), |d| d.pt_3())
+            .when(!cards.is_empty(), |d| {
+                d.child(
+                    h_flex()
+                        .debug_selector(|| "overview-cards".into())
+                        .gap_2p5()
+                        .px_4()
+                        .py_3()
+                        .children(cards.into_iter().map(|(v, t)| card(v, t))),
+                )
+            })
             .child(
                 div()
                     .px_4()
@@ -1379,7 +1478,10 @@ impl DetailsView {
 }
 
 impl Render for DetailsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.sub == Sub::Functions {
+            self.ensure_filter(window, cx);
+        }
         let body = self.body(cx);
         v_flex()
             .id("details-tab")
@@ -1398,6 +1500,15 @@ impl Render for DetailsView {
 }
 
 // ---- small pieces -------------------------------------------------------
+
+/// The sub-tab a page opens on.
+fn first_sub(t: &Target) -> Sub {
+    match t {
+        Target::Table(_) => Sub::Columns,
+        Target::Database => Sub::Overview,
+        Target::Routine(_) => Sub::Source,
+    }
+}
 
 /// A cell `w` wide: below 1 a share of the row, else pixels.
 fn cell(w: f32) -> Div {
@@ -1548,11 +1659,6 @@ fn skeleton() -> AnyElement {
         .into_any_element()
 }
 
-/// The word alone, for "5 columns" where the number is drawn apart.
-fn word(n: usize, w: &str) -> String {
-    format!("{w}{}", if n == 1 { "" } else { "s" })
-}
-
 fn plural(n: usize, word: &str) -> String {
     format!("{n} {word}{}", if n == 1 { "" } else { "s" })
 }
@@ -1651,6 +1757,14 @@ impl Workspace {
                 .or_else(|| config.database.clone())
                 .filter(|_| config.engine != Engine::Sqlite),
             read_only: config.is_read_only(),
+            version: match &self.doc.conn {
+                ConnState::Connected { version, .. } => version.clone(),
+                _ => String::new(),
+            },
+            me: match &self.doc.conn {
+                ConnState::Connected { role, .. } => role.as_ref().map(|r| r.name.clone()),
+                _ => None,
+            },
         };
         let tables = self.doc.tables.clone();
         let ws = cx.entity().downgrade();

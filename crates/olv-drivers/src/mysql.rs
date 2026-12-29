@@ -778,6 +778,144 @@ impl Session for MySqlSession {
         Ok(detail)
     }
 
+    async fn routines(&mut self) -> Result<Option<Vec<Routine>>, DriverError> {
+        let rows = self
+            .rows(
+                "select r.routine_schema, r.routine_name, r.routine_type, \
+                        coalesce(r.dtd_identifier, ''), r.is_deterministic, r.security_type, \
+                        coalesce(r.definer, ''), \
+                        coalesce((select group_concat(concat_ws(' ', \
+                              if(r.routine_type = 'PROCEDURE', p.parameter_mode, null), \
+                              p.parameter_name, p.dtd_identifier) \
+                            order by p.ordinal_position separator ', ') \
+                          from information_schema.parameters p \
+                          where p.specific_schema = r.routine_schema \
+                            and p.specific_name = r.routine_name \
+                            and p.routine_type = r.routine_type and p.ordinal_position > 0), '') \
+                 from information_schema.routines r where r.routine_schema = database() \
+                 order by r.routine_name, r.routine_type",
+            )
+            .await?;
+        Ok(Some(
+            rows.into_iter()
+                .map(|r| {
+                    let proc = r[2].eq_ignore_ascii_case("PROCEDURE");
+                    Routine {
+                        schema: Some(r[0].clone()),
+                        name: r[1].clone(),
+                        args: r[7].clone(),
+                        returns: r[3].clone(),
+                        kind: if proc { RoutineKind::Procedure } else { RoutineKind::Function },
+                        language: "SQL".into(),
+                        key: format!("{}\u{1f}{}\u{1f}{}", r[0], r[2], r[1]),
+                        extension: false,
+                        volatility: Some(if r[4] == "YES" { "Deterministic" } else { "Not deterministic" }.into()),
+                        security_definer: r[5].eq_ignore_ascii_case("DEFINER"),
+                        owner: (!r[6].is_empty()).then(|| r[6].clone()),
+                    }
+                })
+                .collect(),
+        ))
+    }
+
+    async fn routine_source(&mut self, routine: &Routine) -> Result<Option<String>, DriverError> {
+        let q = |n: &str| olv_sql::quote_ident(n, olv_sql::QuoteStyle::Backtick);
+        let what = if routine.kind == RoutineKind::Procedure { "PROCEDURE" } else { "FUNCTION" };
+        let name = match &routine.schema {
+            Some(s) => format!("{}.{}", q(s), q(&routine.name)),
+            None => q(&routine.name),
+        };
+        match self.rows(&format!("SHOW CREATE {what} {name}")).await {
+            // Column 3 is NULL (empty here) when this account may not read it.
+            Ok(rows) => match rows.into_iter().next() {
+                Some(r) => Ok(r.get(2).filter(|t| !t.is_empty()).cloned()),
+                None => Err(DriverError::query(format!("{} is not there any more.", routine.signature()))),
+            },
+            Err(e) if e.message.contains("does not exist") => {
+                Err(DriverError::query(format!("{} is not there any more.", routine.signature())))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn triggers(&mut self, table: &TableRef) -> Result<Option<Vec<TriggerInfo>>, DriverError> {
+        let schema = match &table.schema {
+            Some(s) => s.clone(),
+            None => self.cell("select database()").await?.unwrap_or_default(),
+        };
+        let rows = self
+            .bound(
+                "select trigger_name, action_timing, event_manipulation, action_orientation, \
+                        action_statement \
+                 from information_schema.triggers \
+                 where event_object_schema = ? and event_object_table = ? \
+                 order by action_timing, event_manipulation, action_order",
+                (schema, table.name.clone()),
+            )
+            .await?;
+        let q = |n: &str| olv_sql::quote_ident(n, olv_sql::QuoteStyle::Backtick);
+        Ok(Some(
+            rows.into_iter()
+                .map(|r| {
+                    let t = |i: usize| r.get(i).cloned().flatten().unwrap_or_default();
+                    let (name, timing, event, level, body) = (t(0), t(1), t(2), t(3), t(4));
+                    TriggerInfo {
+                        source: format!(
+                            "CREATE TRIGGER {} {timing} {event} ON {} FOR EACH {level}\n{body}",
+                            q(&name),
+                            q(&table.name)
+                        ),
+                        name,
+                        timing: sentence_case(&timing),
+                        events: sentence_case(&event),
+                        level: sentence_case(&level),
+                        calls: None,
+                        enabled: true,
+                    }
+                })
+                .collect(),
+        ))
+    }
+
+    async fn roles(&mut self) -> Result<Option<Vec<RoleInfo>>, DriverError> {
+        let rows = self
+            .rows(
+                "select user, host, account_locked, super_priv, create_priv, create_user_priv, \
+                        cast(max_user_connections as char) \
+                 from mysql.user \
+                 where user not in ('mysql.sys', 'mysql.session', 'mysql.infoschema', 'mariadb.sys') \
+                 order by user, host",
+            )
+            .await?;
+        // Roles granted to accounts (MySQL 8); older servers have no such table.
+        let edges = self
+            .rows("select to_user, to_host, from_user, from_host from mysql.role_edges")
+            .await
+            .unwrap_or_default();
+        Ok(Some(
+            rows.into_iter()
+                .map(|r| {
+                    let name = format!("{}@{}", r[0], r[1]);
+                    let member_of = edges
+                        .iter()
+                        .filter(|e| e[0] == r[0] && e[1] == r[1])
+                        .map(|e| format!("{}@{}", e[2], e[3]))
+                        .collect();
+                    RoleInfo {
+                        name,
+                        can_login: !r[2].eq_ignore_ascii_case("Y"),
+                        superuser: r[3].eq_ignore_ascii_case("Y"),
+                        create_db: r[4].eq_ignore_ascii_case("Y"),
+                        create_role: r[5].eq_ignore_ascii_case("Y"),
+                        member_of,
+                        conn_limit: r[6].parse::<i64>().ok().filter(|n| *n > 0),
+                        valid_until: None,
+                    }
+                })
+                .collect(),
+        ))
+    }
+
     async fn whoami(&mut self) -> Result<Option<Role>, DriverError> {
         // "dev@%": the account as the server matched it.
         let name = self
@@ -1488,6 +1626,57 @@ mod tests {
             e.message
         );
         hold.abort();
+    }
+
+    #[tokio::test]
+    async fn routines_triggers_and_roles() {
+        let Some((cfg, pass)) = config("OLV_TEST_MYSQL") else { return };
+        let mut s = MySqlSession::connect(&cfg, pass.as_deref()).await.unwrap();
+        let mut sink = CollectSink::default();
+        for sql in [
+            "create database if not exists olv_obj",
+            "use olv_obj",
+            "drop table if exists olv_orders",
+            "drop function if exists olv_tax",
+            "drop procedure if exists olv_close",
+            "create table olv_orders (id int primary key, status varchar(20), seen int)",
+            "create function olv_tax(amount decimal(10,2)) returns decimal(10,2) deterministic return amount * 1.18",
+            "create procedure olv_close(in m int, out n int) begin set n = m; end",
+            "create trigger olv_touch before update on olv_orders for each row set new.seen = 1",
+        ] {
+            s.execute(sql, &mut sink).await.unwrap();
+        }
+        s.use_namespace("olv_obj").await.unwrap();
+        let list = s.routines().await.unwrap().unwrap();
+        let names: Vec<_> = list.iter().map(|r| (r.signature(), r.kind)).collect();
+        assert_eq!(
+            names,
+            [
+                ("olv_close(IN m int, OUT n int)".to_string(), RoutineKind::Procedure),
+                ("olv_tax(amount decimal(10,2))".to_string(), RoutineKind::Function),
+            ]
+        );
+        assert_eq!(list[1].returns, "decimal(10,2)");
+        assert_eq!(list[1].volatility.as_deref(), Some("Deterministic"));
+        let src = s.routine_source(&list[1]).await.unwrap().unwrap();
+        assert!(src.contains("amount * 1.18"), "{src}");
+        let t = TableRef { schema: Some("olv_obj".into()), name: "olv_orders".into(), kind: TableKind::Table };
+        let trig = s.triggers(&t).await.unwrap().unwrap();
+        assert_eq!(trig.len(), 1);
+        assert_eq!(
+            (trig[0].name.as_str(), trig[0].timing.as_str(), trig[0].events.as_str(), trig[0].level.as_str()),
+            ("olv_touch", "Before", "Update", "Row")
+        );
+        assert!(trig[0].source.contains("set new.seen = 1"), "{}", trig[0].source);
+        let roles = s.roles().await.unwrap().unwrap();
+        let me = s.whoami().await.unwrap().unwrap().name;
+        assert!(roles.iter().any(|r| r.name == me), "{me} not in {:?}", roles.iter().map(|r| &r.name).collect::<Vec<_>>());
+        assert!(!roles.iter().any(|r| r.name.starts_with("mysql.")));
+        // Gone while open: says so.
+        s.execute("drop function olv_tax", &mut sink).await.unwrap();
+        let e = s.routine_source(&list[1]).await.unwrap_err();
+        assert!(e.message.contains("not there any more"), "{}", e.message);
+        s.execute("drop database olv_obj", &mut sink).await.unwrap();
     }
 
     fn config(var: &str) -> Option<(ConnectionConfig, Option<String>)> {

@@ -440,6 +440,33 @@ impl Session for SqliteSession {
             .collect())
     }
 
+    async fn triggers(&mut self, table: &TableRef) -> Result<Option<Vec<TriggerInfo>>, DriverError> {
+        let mut sink = CollectSink::default();
+        self.run(
+            &format!(
+                "select name, sql from sqlite_master \
+                 where type = 'trigger' and tbl_name = {} collate nocase order by name",
+                literal(&table.name)
+            ),
+            &mut sink,
+        )
+        .await?;
+        Ok(Some(
+            sink.rows
+                .into_iter()
+                .map(|r| {
+                    let name = r[0].to_string();
+                    let sql = match &r[1] {
+                        Value::Null => String::new(),
+                        v => v.to_string(),
+                    };
+                    let (timing, events, level) = sqlite_trigger_shape(&sql);
+                    TriggerInfo { name, timing, events, level, calls: None, enabled: true, source: sql }
+                })
+                .collect(),
+        ))
+    }
+
     async fn referencing(&mut self, table: &TableRef) -> Result<Vec<Incoming>, DriverError> {
         let mut sink = CollectSink::default();
         self.run(
@@ -630,6 +657,40 @@ impl Session for SqliteSession {
 }
 
 /// A SQL string literal: `it's` becomes `'it''s'`.
+/// When, on what and how often, read from a trigger's CREATE text
+/// (SQLite keeps only the text). Defaults are SQLite's own: BEFORE is
+/// implied, and every trigger runs for each row.
+fn sqlite_trigger_shape(sql: &str) -> (String, String, String) {
+    let words: Vec<String> = sql
+        .split(|c: char| c.is_whitespace() || c == '(')
+        .filter(|w| !w.is_empty())
+        .map(str::to_uppercase)
+        .collect();
+    let on = words.iter().position(|w| w == "ON").unwrap_or(words.len());
+    let head = &words[..on];
+    let timing = if head.iter().any(|w| w == "INSTEAD") {
+        "Instead of"
+    } else if head.iter().any(|w| w == "AFTER") {
+        "After"
+    } else {
+        "Before"
+    };
+    let events = if let Some(i) = head.iter().position(|w| w == "UPDATE") {
+        match head.get(i + 1).map(String::as_str) {
+            Some("OF") => {
+                let cols = head[i + 2..].join(" ");
+                format!("Update of {}", cols.to_lowercase())
+            }
+            _ => "Update".into(),
+        }
+    } else if head.iter().any(|w| w == "INSERT") {
+        "Insert".into()
+    } else {
+        "Delete".into()
+    };
+    (timing.into(), events, "Row".into())
+}
+
 fn literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
@@ -697,6 +758,30 @@ mod tests {
     async fn describes_a_table() {
         let mut s = SqliteSession::memory().await.unwrap();
         crate::describe_check::check(&mut s, None).await;
+    }
+
+    #[tokio::test]
+    async fn triggers_read_their_shape() {
+        let mut s = SqliteSession::memory().await.unwrap();
+        for sql in [
+            "create table t (id integer primary key, status text, at text)",
+            "create trigger t_touch after update of status, at on t begin select 1; end",
+            "create trigger t_new before insert on t for each row begin select 1; end",
+            "create view tv as select * from t",
+            "create trigger t_gone instead of delete on tv begin select 1; end",
+        ] {
+            s.execute(sql, &mut CollectSink::default()).await.unwrap();
+        }
+        let t = TableRef { schema: None, name: "t".into(), kind: TableKind::Table };
+        let list = s.triggers(&t).await.unwrap().unwrap();
+        let shape: Vec<_> = list.iter().map(|t| (t.name.as_str(), t.timing.as_str(), t.events.as_str())).collect();
+        assert_eq!(shape, [("t_new", "Before", "Insert"), ("t_touch", "After", "Update of status, at")]);
+        let v = TableRef { schema: None, name: "tv".into(), kind: TableKind::View };
+        let on_view = s.triggers(&v).await.unwrap().unwrap();
+        assert_eq!((on_view[0].timing.as_str(), on_view[0].events.as_str()), ("Instead of", "Delete"));
+        assert!(list[1].source.starts_with("CREATE TRIGGER t_touch") || list[2].source.starts_with("create trigger t_touch"));
+        assert!(s.routines().await.unwrap().is_none(), "SQLite has no stored functions");
+        assert!(s.roles().await.unwrap().is_none(), "SQLite has no users");
     }
 
     async fn seeded() -> SqliteSession {

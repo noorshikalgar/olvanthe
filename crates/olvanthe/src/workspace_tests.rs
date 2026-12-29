@@ -7563,8 +7563,9 @@ fn details_tab_shows_a_table_and_its_relations(cx: &mut TestAppContext) {
     wait_drawn(&mut f, "details-relations");
     click(&mut f, "copy-join-1");
     assert_eq!(clipboard(&mut f).unwrap_or_default(), "join orders on orders.customer_id = customers.id");
+    // Back: orders, on the tab it was left on.
     click(&mut f, "details-back");
-    wait_drawn(&mut f, "details-columns");
+    wait_drawn(&mut f, "details-relations");
     assert_eq!(v.read_with(&f.cx, |v, _| v.title()), "orders");
 
     // DDL and Data are read when first shown.
@@ -7991,4 +7992,110 @@ fn change_structure_on_prod_previews_and_keeps_edits_on_error(cx: &mut TestAppCo
     // Discard ends it.
     click(&mut f, "struct-discard");
     assert!(on_screen(&mut f, "details-change"));
+}
+
+/// A table's triggers: a Triggers tab only where there are some, with when,
+/// on what and how often; SQLite keeps no functions, so the trigger's body
+/// is its own and there is no link to follow.
+#[gpui::test]
+fn a_tables_triggers_have_their_own_tab(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    rusqlite::Connection::open(&f.db)
+        .unwrap()
+        .execute_batch(
+            "create table orders (id integer primary key, status text, seen text);
+             create table notes (id integer primary key);
+             create trigger orders_seen after update of status on orders
+               begin update orders set seen = 'y' where id = new.id; end;",
+        )
+        .unwrap();
+    f.ws.update_in(&mut f.cx, |w, window, cx| w.refresh_tables(window, cx));
+    wait(&mut f, "the new tables", |w| w.doc.tables.iter().any(|t| t.name == "orders"));
+    let table = |f: &mut Fixture, name: &str| {
+        f.ws.read_with(&f.cx, |w, _| w.doc.tables.iter().find(|t| t.name == name).cloned().unwrap())
+    };
+    let notes = table(&mut f, "notes");
+    f.ws.update_in(&mut f.cx, |w, window, cx| {
+        w.open_details(super::details_tab::Target::Table(notes), window, cx)
+    });
+    wait_drawn(&mut f, "details-columns");
+    // Give the trigger read time to land: still no tab for a table with none.
+    for _ in 0..20 {
+        f.cx.executor().advance_clock(crate::io::TICK);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!on_screen(&mut f, "details-sub-Triggers"));
+    let orders = table(&mut f, "orders");
+    let v = f.ws.read_with(&f.cx, |w, _| front_details(w).unwrap());
+    v.update(&mut f.cx, |v, cx| v.go(super::details_tab::Target::Table(orders), cx));
+    wait_drawn(&mut f, "details-sub-Triggers");
+    click(&mut f, "details-sub-Triggers");
+    wait_drawn(&mut f, "details-triggers");
+    // Its CREATE TRIGGER copies whole.
+    click(&mut f, "trigger-copy-orders_seen");
+    assert!(clipboard(&mut f).unwrap_or_default().contains("set seen = 'y'"));
+    // Back keeps the tab it was on: the table before was on Columns.
+    click(&mut f, "details-back");
+    wait_drawn(&mut f, "details-columns");
+}
+
+/// Ravi looks for the function a trigger calls on the lab PostgreSQL:
+/// Functions tab, filter, its page with source and who uses it, the trigger
+/// it fires from, the link back to the function, and the roles with You.
+#[gpui::test]
+fn functions_and_roles_on_a_database(cx: &mut TestAppContext) {
+    let mut f = setup(cx, Environment::Local);
+    if connect_lab_pg(&mut f).is_none() {
+        return;
+    }
+    let s = format!("olv_ui_fn_{}", std::process::id());
+    run_all_confirmed(
+        &mut f,
+        &format!(
+            "drop schema if exists {s} cascade; create schema {s}; \
+             create table {s}.orders (id int primary key, seen timestamptz); \
+             create function {s}.olv_stamp() returns trigger language plpgsql as \
+               $$ begin new.seen := now(); return new; end $$; \
+             create trigger stamp_it before update on {s}.orders \
+               for each row execute function {s}.olv_stamp();"
+        ),
+    );
+    let id = f.ws.read_with(&f.cx, |w, _| w.doc.active.unwrap());
+    f.ws.update_in(&mut f.cx, |w, window, cx| w.open_database_details(id, window, cx));
+    wait_drawn(&mut f, "details-tables");
+    click(&mut f, "details-sub-Functions");
+    wait_drawn(&mut f, "details-functions");
+    // Many functions in the lab: the filter finds it.
+    let v = f.ws.read_with(&f.cx, |w, _| front_details(w).unwrap());
+    let input = v.read_with(&f.cx, |v, _| v.fn_filter.clone().expect("the filter is made on first draw"));
+    f.cx.update(|window, cx| input.update(cx, |i, cx| i.set_value("olv_stamp", window, cx)));
+    wait_drawn(&mut f, "details-fn-olv_stamp()");
+    click(&mut f, "details-fn-olv_stamp()");
+    wait_drawn(&mut f, "details-source");
+    click(&mut f, "fn-copy");
+    assert!(clipboard(&mut f).unwrap_or_default().contains("new.seen := now()"));
+    // Used by: the trigger, on its table's Triggers tab.
+    wait_drawn(&mut f, "fn-caller-orders.stamp_it");
+    click(&mut f, "fn-caller-orders.stamp_it");
+    wait_drawn(&mut f, "details-triggers");
+    // And the trigger's Calls link goes to the function again.
+    click(&mut f, "trigger-calls-stamp_it");
+    wait_drawn(&mut f, "details-source");
+    // Back: the table on Triggers, then the function, then the list.
+    click(&mut f, "details-back");
+    wait_drawn(&mut f, "details-triggers");
+    click(&mut f, "details-back");
+    wait_drawn(&mut f, "details-source");
+    click(&mut f, "details-back");
+    wait_drawn(&mut f, "details-functions");
+    // Roles: the one this tab signed in as is marked.
+    click(&mut f, "details-sub-Roles");
+    wait_drawn(&mut f, "details-roles");
+    let me = f.ws.read_with(&f.cx, |w, _| match &w.doc.conn {
+        ConnState::Connected { role: Some(r), .. } => r.name.clone(),
+        _ => panic!("connected with a role"),
+    });
+    assert!(on_screen(&mut f, Box::leak(format!("role-{me}").into_boxed_str())));
+    f.cx.simulate_keystrokes("ctrl-w");
+    run_all_confirmed(&mut f, &format!("drop schema {s} cascade;"));
 }

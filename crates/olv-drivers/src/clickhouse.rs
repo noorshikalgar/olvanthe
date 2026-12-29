@@ -41,6 +41,7 @@ use crate::{is_loopback, Transport};
 use crate::{
     pageable, CancelHandle, Capabilities, Column, ColumnInfo, ColumnRef, DriverError, ErrorKind,
     IndexInfo, NamespaceKind, Namespaces, ResultSink, Role, Session, Summary, TableDetail,
+    RoleInfo, Routine, RoutineKind,
     TableKind, TableRef, TableStats, Value,
 };
 
@@ -815,6 +816,107 @@ impl Session for ChSession {
         })
     }
 
+    /// User-defined SQL functions: server-wide, ClickHouse has no other kind.
+    async fn routines(&mut self) -> Result<Option<Vec<Routine>>, DriverError> {
+        let rows = self
+            .catalog(
+                "SELECT name, create_query FROM system.functions \
+                 WHERE origin = 'SQLUserDefined' ORDER BY name",
+                &[],
+            )
+            .await?;
+        Ok(Some(
+            rows.into_iter()
+                .map(|r| {
+                    let name = r.first().cloned().flatten().unwrap_or_default();
+                    let src = r.get(1).cloned().flatten().unwrap_or_default();
+                    Routine {
+                        schema: None,
+                        args: ch_lambda_args(&src),
+                        key: name.clone(),
+                        name,
+                        returns: String::new(),
+                        kind: RoutineKind::Function,
+                        language: "SQL".into(),
+                        extension: false,
+                        volatility: None,
+                        security_definer: false,
+                        owner: None,
+                    }
+                })
+                .collect(),
+        ))
+    }
+
+    async fn routine_source(&mut self, routine: &Routine) -> Result<Option<String>, DriverError> {
+        let rows = self
+            .catalog(
+                "SELECT create_query FROM system.functions \
+                 WHERE origin = 'SQLUserDefined' AND name = {n:String}",
+                &[("param_n", &routine.name)],
+            )
+            .await?;
+        match rows.into_iter().next() {
+            Some(r) => Ok(r.first().cloned().flatten().filter(|t| !t.is_empty())),
+            None => Err(DriverError::query(format!("{} is not there any more.", routine.signature()))),
+        }
+    }
+
+    async fn roles(&mut self) -> Result<Option<Vec<RoleInfo>>, DriverError> {
+        let users = self.catalog("SELECT name FROM system.users ORDER BY name", &[]).await?;
+        // Missing when this user may not see access management: users only.
+        let roles = self
+            .catalog("SELECT name FROM system.roles ORDER BY name", &[])
+            .await
+            .unwrap_or_default();
+        let grants = self
+            .catalog(
+                "SELECT ifNull(user_name, ''), ifNull(role_name, ''), granted_role_name \
+                 FROM system.role_grants",
+                &[],
+            )
+            .await
+            .unwrap_or_default();
+        let admins = self
+            .catalog(
+                "SELECT DISTINCT ifNull(user_name, ''), ifNull(role_name, ''), access_type \
+                 FROM system.grants WHERE database IS NULL \
+                 AND access_type IN ('ALL', 'ACCESS MANAGEMENT', 'CREATE DATABASE')",
+                &[],
+            )
+            .await
+            .unwrap_or_default();
+        let cell = |r: &Vec<Option<String>>, i: usize| r.get(i).cloned().flatten().unwrap_or_default();
+        let has = |who: &str, user: bool, what: &[&str]| {
+            admins.iter().any(|g| {
+                let n = if user { cell(g, 0) } else { cell(g, 1) };
+                n == who && what.contains(&cell(g, 2).as_str())
+            })
+        };
+        let mut out = Vec::new();
+        for (list, user) in [(&users, true), (&roles, false)] {
+            for r in list.iter() {
+                let name = cell(r, 0);
+                let member_of = grants
+                    .iter()
+                    .filter(|g| (if user { cell(g, 0) } else { cell(g, 1) }) == name)
+                    .map(|g| cell(g, 2))
+                    .collect();
+                out.push(RoleInfo {
+                    can_login: user,
+                    superuser: has(&name, user, &["ALL"]),
+                    create_db: has(&name, user, &["ALL", "CREATE DATABASE"]),
+                    create_role: has(&name, user, &["ALL", "ACCESS MANAGEMENT"]),
+                    member_of,
+                    conn_limit: None,
+                    valid_until: None,
+                    name,
+                });
+            }
+        }
+        Ok(Some(out))
+    }
+
     async fn whoami(&mut self) -> Result<Option<Role>, DriverError> {
         let row = self
             .catalog(
@@ -1371,6 +1473,18 @@ fn first_word(sql: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// "CREATE FUNCTION f AS (a, b) -> a + b" → "a, b".
+fn ch_lambda_args(create: &str) -> String {
+    let Some(at) = create.find(" AS ").or_else(|| create.find(" as ")) else {
+        return String::new();
+    };
+    let rest = create[at + 4..].trim_start();
+    match rest.strip_prefix('(').and_then(|r| r.split_once(')')) {
+        Some((args, _)) => args.trim().to_owned(),
+        None => rest.split("->").next().unwrap_or_default().trim().to_owned(),
+    }
+}
+
 fn quote(name: &str) -> String {
     olv_sql::quote_ident(name, olv_sql::QuoteStyle::Backtick)
 }
@@ -1523,6 +1637,25 @@ mod tests {
             return None;
         };
         Some(ChSession::connect(&c, Some(&pass)).await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn functions_and_users() {
+        let Some(mut s) = session().await else { return };
+        run(&mut s, "DROP FUNCTION IF EXISTS olv_tax").await.unwrap();
+        run(&mut s, "CREATE FUNCTION olv_tax AS (amount, rate) -> amount * rate").await.unwrap();
+        let list = s.routines().await.unwrap().unwrap();
+        let tax = list.iter().find(|r| r.name == "olv_tax").expect("olv_tax listed").clone();
+        assert_eq!(tax.signature(), "olv_tax(amount, rate)");
+        let src = s.routine_source(&tax).await.unwrap().unwrap();
+        assert!(src.contains("amount * rate"), "{src}");
+        let roles = s.roles().await.unwrap().unwrap();
+        let me = s.whoami().await.unwrap().unwrap().name;
+        assert!(roles.iter().any(|r| r.name == me && r.can_login));
+        assert!(s.triggers(&TableRef { schema: None, name: "x".into(), kind: TableKind::Table }).await.unwrap().is_none());
+        run(&mut s, "DROP FUNCTION olv_tax").await.unwrap();
+        let e = s.routine_source(&tax).await.unwrap_err();
+        assert!(e.message.contains("not there any more"), "{}", e.message);
     }
 
     async fn run(s: &mut ChSession, sql: &str) -> Result<(Summary, CollectSink), DriverError> {

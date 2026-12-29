@@ -833,6 +833,212 @@ impl Session for PgSession {
         }
     }
 
+    async fn routines(&mut self) -> Result<Option<Vec<Routine>>, DriverError> {
+        let rows = self
+            .client
+            .query(
+                "select p.oid::text, n.nspname::text, p.proname::text, \
+                   pg_get_function_identity_arguments(p.oid), pg_get_function_result(p.oid), \
+                   p.prokind::text, l.lanname::text, \
+                   exists(select 1 from pg_depend d where d.classid = 'pg_proc'::regclass \
+                     and d.objid = p.oid and d.deptype = 'e'), \
+                   p.provolatile::text, p.prosecdef, pg_get_userbyid(p.proowner)::text \
+                 from pg_proc p \
+                 join pg_namespace n on n.oid = p.pronamespace \
+                 join pg_language l on l.oid = p.prolang \
+                 where n.nspname not in ('pg_catalog', 'information_schema') \
+                   and n.nspname not like 'pg_toast%' and n.nspname not like 'pg_temp%' \
+                 order by 2, 3, 4",
+                &[],
+            )
+            .await
+            .map_err(|e| map_err(&e))?;
+        Ok(Some(
+            rows.iter()
+                .map(|r| {
+                    let kind = match text(r, 5).as_str() {
+                        "p" => RoutineKind::Procedure,
+                        "a" => RoutineKind::Aggregate,
+                        "w" => RoutineKind::Window,
+                        _ => RoutineKind::Function,
+                    };
+                    Routine {
+                        key: r.get(0),
+                        schema: Some(r.get(1)),
+                        name: r.get(2),
+                        args: text(r, 3),
+                        returns: text(r, 4),
+                        kind,
+                        language: r.get(6),
+                        extension: r.get(7),
+                        volatility: Some(
+                            match text(r, 8).as_str() {
+                                "i" => "Immutable",
+                                "s" => "Stable",
+                                _ => "Volatile",
+                            }
+                            .into(),
+                        ),
+                        security_definer: r.get(9),
+                        owner: r.try_get::<_, Option<String>>(10).ok().flatten(),
+                    }
+                })
+                .collect(),
+        ))
+    }
+
+    async fn routine_source(&mut self, routine: &Routine) -> Result<Option<String>, DriverError> {
+        // pg_get_functiondef cannot print aggregates: they are written from
+        // pg_aggregate the way CREATE AGGREGATE takes them.
+        let sql = if routine.kind == RoutineKind::Aggregate {
+            "select format(E'CREATE AGGREGATE %I.%I(%s) (\\n  SFUNC = %s,\\n  STYPE = %s%s%s\\n);', \
+               n.nspname, p.proname, pg_get_function_identity_arguments(p.oid), \
+               a.aggtransfn::regproc, format_type(a.aggtranstype, null), \
+               case when a.aggfinalfn <> 0 then format(E',\\n  FINALFUNC = %s', a.aggfinalfn::regproc) \
+                 else '' end, \
+               case when a.agginitval is not null then format(E',\\n  INITCOND = %L', a.agginitval) \
+                 else '' end) \
+             from pg_proc p join pg_namespace n on n.oid = p.pronamespace \
+             join pg_aggregate a on a.aggfnoid = p.oid where p.oid = $1::text::oid"
+        } else {
+            "select pg_get_functiondef(p.oid) from pg_proc p where p.oid = $1::text::oid"
+        };
+        let rows = self.client.query(sql, &[&routine.key]).await.map_err(|e| map_err(&e))?;
+        match rows.first() {
+            Some(r) => Ok(Some(text(r, 0)).filter(|s| !s.is_empty())),
+            None => Err(DriverError::query(format!("{} is not there any more.", routine.signature()))),
+        }
+    }
+
+    async fn routine_callers(&mut self, routine: &Routine) -> Result<Vec<(TableRef, String)>, DriverError> {
+        let rows = self
+            .client
+            .query(
+                "select n.nspname::text, c.relname::text, t.tgname::text \
+                 from pg_trigger t join pg_class c on c.oid = t.tgrelid \
+                 join pg_namespace n on n.oid = c.relnamespace \
+                 where t.tgfoid = $1::text::oid and not t.tgisinternal \
+                 order by 1, 2, 3",
+                &[&routine.key],
+            )
+            .await
+            .map_err(|e| map_err(&e))?;
+        Ok(rows
+            .iter()
+            .map(|r| {
+                (
+                    TableRef { schema: Some(r.get(0)), name: r.get(1), kind: TableKind::Table },
+                    r.get(2),
+                )
+            })
+            .collect())
+    }
+
+    async fn triggers(&mut self, table: &TableRef) -> Result<Option<Vec<TriggerInfo>>, DriverError> {
+        let schema = table.schema.clone().unwrap_or_else(|| "public".into());
+        let rows = self
+            .client
+            .query(
+                "select t.tgname::text, pg_get_triggerdef(t.oid, true), t.tgtype::int4, \
+                   t.tgenabled <> 'D', p.oid::text, pn.nspname::text, p.proname::text, \
+                   pg_get_function_identity_arguments(p.oid), \
+                   array(select a.attname::text from unnest(t.tgattr) u(n) \
+                     join pg_attribute a on a.attrelid = t.tgrelid and a.attnum = u.n) \
+                 from pg_trigger t \
+                 join pg_class c on c.oid = t.tgrelid \
+                 join pg_namespace n on n.oid = c.relnamespace \
+                 join pg_proc p on p.oid = t.tgfoid \
+                 join pg_namespace pn on pn.oid = p.pronamespace \
+                 where n.nspname = $1 and c.relname = $2 and not t.tgisinternal \
+                 order by 1",
+                &[&schema, &table.name],
+            )
+            .await
+            .map_err(|e| map_err(&e))?;
+        Ok(Some(
+            rows.iter()
+                .map(|r| {
+                    let ty: i32 = r.get(2);
+                    let cols = texts(r, 8);
+                    let mut events = Vec::new();
+                    if ty & 4 != 0 {
+                        events.push("Insert".to_string());
+                    }
+                    if ty & 16 != 0 {
+                        events.push(if cols.is_empty() {
+                            "Update".to_string()
+                        } else {
+                            format!("Update of {}", cols.join(", "))
+                        });
+                    }
+                    if ty & 8 != 0 {
+                        events.push("Delete".to_string());
+                    }
+                    if ty & 32 != 0 {
+                        events.push("Truncate".to_string());
+                    }
+                    let fn_schema: String = r.get(5);
+                    let label = format!(
+                        "{}{}({})",
+                        if fn_schema == schema { String::new() } else { format!("{fn_schema}.") },
+                        r.get::<_, String>(6),
+                        text(r, 7)
+                    );
+                    TriggerInfo {
+                        name: r.get(0),
+                        timing: if ty & 64 != 0 {
+                            "Instead of"
+                        } else if ty & 2 != 0 {
+                            "Before"
+                        } else {
+                            "After"
+                        }
+                        .into(),
+                        events: events.join(", "),
+                        level: if ty & 1 != 0 { "Row" } else { "Statement" }.into(),
+                        calls: Some((label, r.get(4))),
+                        enabled: r.get(3),
+                        source: text(r, 1),
+                    }
+                })
+                .collect(),
+        ))
+    }
+
+    async fn roles(&mut self) -> Result<Option<Vec<RoleInfo>>, DriverError> {
+        let rows = self
+            .client
+            .query(
+                "select r.rolname::text, r.rolcanlogin, r.rolsuper, r.rolcreatedb, r.rolcreaterole, \
+                   array(select b.rolname::text from pg_auth_members m \
+                     join pg_roles b on b.oid = m.roleid where m.member = r.oid order by 1), \
+                   r.rolconnlimit::int8, \
+                   case when r.rolvaliduntil is null or r.rolvaliduntil = 'infinity' then null \
+                     else to_char(r.rolvaliduntil, 'YYYY-MM-DD') end \
+                 from pg_roles r where r.rolname !~ '^pg_' order by 1",
+                &[],
+            )
+            .await
+            .map_err(|e| map_err(&e))?;
+        Ok(Some(
+            rows.iter()
+                .map(|r| {
+                    let limit: i64 = r.get(6);
+                    RoleInfo {
+                        name: r.get(0),
+                        can_login: r.get(1),
+                        superuser: r.get(2),
+                        create_db: r.get(3),
+                        create_role: r.get(4),
+                        member_of: texts(r, 5),
+                        conn_limit: (limit >= 0).then_some(limit),
+                        valid_until: r.try_get::<_, Option<String>>(7).ok().flatten(),
+                    }
+                })
+                .collect(),
+        ))
+    }
+
     async fn referencing(&mut self, table: &TableRef) -> Result<Vec<Incoming>, DriverError> {
         let schema = table.schema.clone().unwrap_or_else(|| "public".into());
         let rows = self
@@ -1665,6 +1871,103 @@ mod tests {
         r.unwrap();
         assert_eq!(rows.rows, vec![vec![Value::Int(1)]], "the first insert is still there");
         s.commit().await.unwrap();
+    }
+
+    /// Functions with overloads, a procedure, an aggregate, triggers (one
+    /// disabled, one on chosen columns) and a role, as the Details tab reads them.
+    #[tokio::test]
+    async fn routines_triggers_and_roles() {
+        let Some((cfg, pass)) = config() else { return };
+        let mut s = PgSession::connect(&cfg, pass.as_deref()).await.unwrap();
+        let mut sink = CollectSink::default();
+        for sql in [
+            "drop schema if exists olv_obj cascade",
+            "drop role if exists olv_obj_reader",
+            "drop role if exists olv_obj_group",
+            "create schema olv_obj",
+            "create function olv_obj.tax(amount numeric) returns numeric language sql immutable \
+               as 'select amount * 1.18'",
+            "create function olv_obj.tax(amount numeric, region text) returns numeric language sql \
+               as 'select amount * 1.2'",
+            "create procedure olv_obj.close_month() language plpgsql as $$ begin null; end $$",
+            "create aggregate olv_obj.total(numeric) (sfunc = numeric_add, stype = numeric, initcond = '0')",
+            "create function olv_obj.touch() returns trigger language plpgsql security definer \
+               as $$ begin new.updated_at := now(); return new; end $$",
+            "create table olv_obj.orders (id int primary key, status text, updated_at timestamptz)",
+            "create trigger set_updated_at before update on olv_obj.orders \
+               for each row execute function olv_obj.touch()",
+            "create trigger on_status after update of status on olv_obj.orders \
+               for each statement execute function olv_obj.touch()",
+            "alter table olv_obj.orders disable trigger on_status",
+            "create role olv_obj_group",
+            "create role olv_obj_reader login connection limit 3 in role olv_obj_group",
+        ] {
+            s.execute(sql, &mut sink).await.unwrap();
+        }
+        let all = s.routines().await.unwrap().unwrap();
+        let mine: Vec<_> = all.iter().filter(|r| r.schema.as_deref() == Some("olv_obj")).collect();
+        let sigs: Vec<_> = mine.iter().map(|r| r.signature()).collect();
+        assert_eq!(
+            sigs,
+            [
+                "close_month()",
+                "tax(amount numeric)",
+                "tax(amount numeric, region text)",
+                "total(numeric)",
+                "touch()"
+            ]
+        );
+        assert_eq!(mine[0].kind, RoutineKind::Procedure);
+        assert_eq!(mine[1].volatility.as_deref(), Some("Immutable"));
+        assert_eq!(mine[1].returns, "numeric");
+        assert_eq!(mine[3].kind, RoutineKind::Aggregate);
+        assert!(mine[4].security_definer && mine[4].language == "plpgsql" && !mine[4].extension);
+
+        let body = s.routine_source(mine[4]).await.unwrap().unwrap();
+        assert!(body.contains("CREATE OR REPLACE FUNCTION olv_obj.touch()"), "{body}");
+        assert!(body.contains("now()"), "{body}");
+        let agg = s.routine_source(mine[3]).await.unwrap().unwrap();
+        assert!(agg.starts_with("CREATE AGGREGATE olv_obj.total(numeric)"), "{agg}");
+        assert!(agg.contains("INITCOND = '0'"), "{agg}");
+
+        let callers = s.routine_callers(mine[4]).await.unwrap();
+        let names: Vec<_> = callers.iter().map(|(t, n)| format!("{}.{n}", t.name)).collect();
+        assert_eq!(names, ["orders.on_status", "orders.set_updated_at"]);
+
+        let orders = TableRef { schema: Some("olv_obj".into()), name: "orders".into(), kind: TableKind::Table };
+        let trig = s.triggers(&orders).await.unwrap().unwrap();
+        assert_eq!(trig.len(), 2);
+        assert_eq!(
+            (trig[0].name.as_str(), trig[0].timing.as_str(), trig[0].events.as_str(), trig[0].level.as_str()),
+            ("on_status", "After", "Update of status", "Statement")
+        );
+        assert!(!trig[0].enabled);
+        assert_eq!(
+            (trig[1].timing.as_str(), trig[1].events.as_str(), trig[1].level.as_str()),
+            ("Before", "Update", "Row")
+        );
+        assert!(trig[1].enabled);
+        assert_eq!(trig[1].calls.as_ref().unwrap().0, "touch()");
+        assert_eq!(trig[1].calls.as_ref().unwrap().1, mine[4].key);
+        assert!(trig[1].source.starts_with("CREATE TRIGGER set_updated_at"), "{}", trig[1].source);
+
+        let roles = s.roles().await.unwrap().unwrap();
+        let reader = roles.iter().find(|r| r.name == "olv_obj_reader").unwrap();
+        assert!(reader.can_login && !reader.superuser);
+        assert_eq!(reader.conn_limit, Some(3));
+        assert_eq!(reader.member_of, ["olv_obj_group"]);
+        let group = roles.iter().find(|r| r.name == "olv_obj_group").unwrap();
+        assert!(!group.can_login && group.conn_limit.is_none());
+        assert!(!roles.iter().any(|r| r.name.starts_with("pg_")));
+
+        // Gone since the list was read: said plainly.
+        s.execute("drop procedure olv_obj.close_month()", &mut sink).await.unwrap();
+        let e = s.routine_source(mine[0]).await.unwrap_err();
+        assert!(e.message.contains("close_month() is not there any more"), "{}", e.message);
+
+        for sql in ["drop schema olv_obj cascade", "drop role olv_obj_reader", "drop role olv_obj_group"] {
+            s.execute(sql, &mut sink).await.unwrap();
+        }
     }
 
     /// Catalog NULLs (an object dropped mid-read) are skipped, not a panic.

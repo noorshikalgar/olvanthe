@@ -248,6 +248,89 @@ pub struct Incoming {
     pub key: ForeignKey,
 }
 
+/// What a stored routine is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutineKind {
+    Function,
+    Procedure,
+    Aggregate,
+    Window,
+}
+
+impl RoutineKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            RoutineKind::Function => "Function",
+            RoutineKind::Procedure => "Procedure",
+            RoutineKind::Aggregate => "Aggregate",
+            RoutineKind::Window => "Window",
+        }
+    }
+}
+
+/// A stored function or procedure. Overloads (same name, other arguments)
+/// are separate entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Routine {
+    pub schema: Option<String>,
+    pub name: String,
+    /// The arguments as the server prints them: `amount numeric, region text`.
+    pub args: String,
+    /// What it returns (`void` / empty for a procedure).
+    pub returns: String,
+    pub kind: RoutineKind,
+    pub language: String,
+    /// The engine's own key to read it again (PostgreSQL: its oid).
+    pub key: String,
+    /// Made by an extension (PostGIS, pgcrypto): hidden by default.
+    pub extension: bool,
+    /// Immutable / Stable / Volatile where the engine says.
+    pub volatility: Option<String>,
+    /// Runs with its owner's rights, not the caller's.
+    pub security_definer: bool,
+    pub owner: Option<String>,
+}
+
+impl Routine {
+    /// `name(args)`, the way people tell overloads apart.
+    pub fn signature(&self) -> String {
+        format!("{}({})", self.name, self.args)
+    }
+}
+
+/// A trigger on a table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriggerInfo {
+    pub name: String,
+    /// Before / After / Instead of.
+    pub timing: String,
+    /// `Insert, Update of status, Delete`.
+    pub events: String,
+    /// Row / Statement.
+    pub level: String,
+    /// The routine it calls, as shown (`audit.log_change()`), and its key.
+    pub calls: Option<(String, String)>,
+    pub enabled: bool,
+    /// Its `CREATE TRIGGER` as the server prints it.
+    pub source: String,
+}
+
+/// A role (user or group) and what it may do. Read-only: Olvanthe does not
+/// edit roles.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RoleInfo {
+    pub name: String,
+    pub can_login: bool,
+    pub superuser: bool,
+    pub create_db: bool,
+    pub create_role: bool,
+    pub member_of: Vec<String>,
+    /// Most connections at once; `None` for no limit.
+    pub conn_limit: Option<i64>,
+    /// Password valid until, as the server prints it.
+    pub valid_until: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForeignKey {
     pub name: String,
@@ -340,6 +423,16 @@ pub enum Transport {
 }
 
 /// A live connection. One statement runs at a time.
+/// "INSTEAD OF" → "Instead of": catalog words as the app shows them.
+pub(crate) fn sentence_case(s: &str) -> String {
+    let lower = s.trim().to_lowercase();
+    let mut c = lower.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
+}
+
 #[async_trait]
 pub trait Session: Send {
     fn capabilities(&self) -> Capabilities;
@@ -425,6 +518,34 @@ pub trait Session: Send {
     /// diagram's dashed lines. Empty where the engine does not say.
     async fn view_reads(&mut self) -> Result<Vec<(TableRef, TableRef)>, DriverError> {
         Ok(Vec::new())
+    }
+
+    /// Stored functions and procedures. `None`: the engine has none.
+    async fn routines(&mut self) -> Result<Option<Vec<Routine>>, DriverError> {
+        Ok(None)
+    }
+
+    /// The `CREATE` text of one routine. `None`: this login may not read it.
+    async fn routine_source(&mut self, routine: &Routine) -> Result<Option<String>, DriverError> {
+        let _ = routine;
+        Ok(None)
+    }
+
+    /// Triggers that call `routine`, as (table, trigger name).
+    async fn routine_callers(&mut self, routine: &Routine) -> Result<Vec<(TableRef, String)>, DriverError> {
+        let _ = routine;
+        Ok(Vec::new())
+    }
+
+    /// Triggers on `table`. `None`: the engine has no triggers.
+    async fn triggers(&mut self, table: &TableRef) -> Result<Option<Vec<TriggerInfo>>, DriverError> {
+        let _ = table;
+        Ok(None)
+    }
+
+    /// Roles and users. `None`: the engine has no users (SQLite).
+    async fn roles(&mut self) -> Result<Option<Vec<RoleInfo>>, DriverError> {
+        Ok(None)
     }
 
     /// Every column of every table and view, in table then column order.
